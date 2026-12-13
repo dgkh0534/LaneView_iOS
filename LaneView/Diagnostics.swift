@@ -27,7 +27,7 @@ final class TripLog:ObservableObject {
             let h=try FileHandle(forWritingTo:url)
             activeURL=url;recording=true;message="Đang ghi nhật ký";lastFrame = .distantPast
             queue.async{self.handle=h;self.bytes=0;self.failed=false}
-            event("session_start",["version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "5.0.1","os":UIDevice.current.systemVersion])
+            event("session_start",["version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "5.1","os":UIDevice.current.systemVersion])
         }catch{message="Không tạo được nhật ký"}
     }
     func stop(){
@@ -48,7 +48,7 @@ final class TripLog:ObservableObject {
     }
     func observation(_ f:RoadFrame,source:String,speed:Double?,range:Double?){
         guard recording,Date().timeIntervalSince(lastFrame)>=0.8 else{return};lastFrame=Date()
-        var values:[String:Any]=["source":source,"thermal":ProcessInfo.processInfo.thermalState.rawValue,"inference_ms":f.millis.rounded(),"age_ms":(Date().timeIntervalSince(f.captured)*1000).rounded(),"aspect":f.aspect,"orientation":f.orientation,"lane_pair":f.lanes != nil,"partial_lanes":f.partialLanes.count,"vehicles":f.boxes.count,"boxes":f.boxes.map{[$0.x1,$0.y1,$0.x2,$0.y2,$0.score]},"lanes":f.lanes.map{[$0.left.map{[$0.x,$0.y]},$0.right.map{[$0.x,$0.y]}]} ?? f.partialLanes.map{$0.map{[$0.x,$0.y]}}]
+        var values:[String:Any]=["source":source,"backend":f.backend,"thermal":ProcessInfo.processInfo.thermalState.rawValue,"inference_ms":f.millis.rounded(),"age_ms":(Date().timeIntervalSince(f.captured)*1000).rounded(),"aspect":f.aspect,"orientation":f.orientation,"lane_pair":f.lanes != nil,"partial_lanes":f.partialLanes.count,"vehicles":f.boxes.count,"boxes":f.boxes.map{[$0.x1,$0.y1,$0.x2,$0.y2,$0.score]},"lanes":f.lanes.map{[$0.left.map{[$0.x,$0.y]},$0.right.map{[$0.x,$0.y]}]} ?? f.partialLanes.map{$0.map{[$0.x,$0.y]}}]
         if let speed=speed {values["speed_kmh"]=speed};if let range=range {values["estimated_m"]=range}
         event("observation",values)
     }

@@ -11,6 +11,10 @@ struct Dashboard:View {
     @StateObject private var camera=CameraService()
     @StateObject private var rtsp=RTSPService()
     @StateObject private var log=TripLog()
+    @StateObject private var companion=Companion()
+    @AppStorage("laneview.adasOnly") private var adasOnly=true
+    @State private var lastBackend="Chờ AI"
+    private let companionTimer=Timer.publish(every:0.5,on:.main,in:.common).autoconnect()
     @AppStorage("laneview.eco") private var eco=true
     @State private var urlText=UserDefaults.standard.string(forKey:"laneview.lastRTSP") ?? ""
     @AppStorage("laneview.experimentalWarning") private var experimentalWarning=false
@@ -21,10 +25,22 @@ struct Dashboard:View {
     private var profileKey:String {cameraProfileKey(source:source.rawValue,url:source == .wifi ? (rtsp.confirmedURL?.absoluteString ?? "") : activeURL)}
     private var latestFrame:RoadFrame? {source == .phone ? (camera.running ? camera.frame:nil):(rtsp.playing ? rtsp.frame:nil)}
     private var freshFrame:RoadFrame? {latestFrame.flatMap{LivePolicy.fresh($0.captured,at:Date(),limit:1.5) ? $0:nil}}
-    private func estimated(_ f:RoadFrame?)->Double? {guard let f=f,source == .phone || rtsp.confirmedURL != nil,let p=profiles[profileKey] else{return nil};return p.lead(boxes:f.boxes,lane:f.lanes,aspect:f.aspect,orientation:f.orientation)}
+    private func reading(_ f:RoadFrame?)->RangeReading? {
+        guard let f=f,LivePolicy.fresh(f.captured,at:Date(),limit:1.5),source == .phone || rtsp.confirmedURL != nil,let p=profiles[profileKey] else{return nil}
+        return p.reading(boxes:f.boxes,lane:f.lanes,aspect:f.aspect,orientation:f.orientation)
+    }
+    private func estimated(_ f:RoadFrame?)->Double? {reading(f)?.metres}
+    private var reference:Double? {guard let speed=gps.kmh else{return nil};return RoadGeometry.threshold(speed)}
+    private func publishCompanion(){
+        guard companion.enabled else{return}
+        let frame=freshFrame, r=reading(frame)
+        let ref=reference
+        let state=LaneActivity.ContentState(distance:r.map{Int($0.metres.rounded())},margin:r.map{Int(ceil($0.margin))},speed:gps.kmh.map{Int($0.rounded())},reference:ref.map{Int($0)},caution:r.map{v in ref.map{v.lower<$0} ?? false} ?? false,source:sourceName,captured:r==nil ? nil:frame?.captured)
+        companion.publish(state)
+    }
     private func saveProfile(_ p:RangeProfile){profiles[profileKey]=p;persistProfiles();log.event("calibration_saved",["source":sourceName,"check_error_m":p.residual,"min_m":p.marks[0].metres,"max_m":p.marks[2].metres])}
     private func persistProfiles(){if let d=try? JSONEncoder().encode(profiles){UserDefaults.standard.set(d,forKey:"laneview.rangeProfiles")}}
-    private func recordFrame(){if let f=freshFrame {log.observation(f,source:sourceName,speed:gps.kmh,range:estimated(f))}}
+    private func recordFrame(){if let f=freshFrame {if lastBackend != f.backend {lastBackend=f.backend;log.event("ai_backend",["backend":f.backend])};log.observation(f,source:sourceName,speed:gps.kmh,range:estimated(f))};publishCompanion()}
 
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -51,7 +67,14 @@ struct Dashboard:View {
                 let frame=latestFrame.flatMap{LivePolicy.fresh($0.captured,at:Date(),limit:1.5) ? $0:nil}
                 ScrollView { VStack(alignment:.leading,spacing:14){
                     header
-                    if landscape { HStack(alignment:.top,spacing:12){cameraPanel(height: max(150,geo.size.height-170),frame:frame);adasPanel(height:max(110,geo.size.height-240),frame:frame)} }
+                    HStack {Button {adasOnly.toggle()} label:{Label(adasOnly ? "Camera" : "ADAS",systemImage:adasOnly ? "video" : "car.front")}.buttonStyle(.glass);Spacer();Button {if companion.enabled {companion.stop()} else {companion.start();publishCompanion()}} label:{Label(companion.enabled ? "Tắt Live" : "Bật Live",systemImage:"rectangle.connected.to.line.below").font(.caption.weight(.semibold))}.buttonStyle(.glass).disabled(!busy && !companion.enabled)}
+                    Text(companion.message).font(.caption2).foregroundStyle(.secondary)
+                    if adasOnly {
+                        adasPanel(height:max(180,min(340,geo.size.height*0.46)),frame:frame)
+                        if selected && source == .wifi {RTSPPreview(service:rtsp).frame(height:72).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityLabel("Camera JASSO")}
+                        if selected && source == .phone {CameraPreview(service:camera).frame(height:72).clipShape(RoundedRectangle(cornerRadius:12))}
+                    }
+                    else if landscape { HStack(alignment:.top,spacing:12){cameraPanel(height: max(150,geo.size.height-170),frame:frame);adasPanel(height:max(110,geo.size.height-240),frame:frame)} }
                     else {cameraPanel(height:min(260,geo.size.width*0.67),frame:frame);adasPanel(height:190,frame:frame)}
 
                 }.padding(.horizontal,16).padding(.top,8).padding(.bottom,12)}.scrollIndicators(.hidden)
@@ -65,6 +88,8 @@ struct Dashboard:View {
             let state=ProcessInfo.processInfo.thermalState
             log.event("thermal",["state":state.rawValue]);if state == .critical && busy {stopAll();thermalAlert=true}
         }
+        .onAppear{companion.clearOrphans()}
+        .onReceive(companionTimer){_ in publishCompanion()}
         .onChange(of:eco){_,v in camera.setEco(v);rtsp.setEco(v)}
         .onChange(of:camera.frame?.captured){_,_ in recordFrame()}
         .onChange(of:rtsp.frame?.captured){_,_ in recordFrame()}
@@ -91,7 +116,11 @@ struct Dashboard:View {
         HStack{Label("ADAS",systemImage:"sensor").font(.headline);Spacer();if ProcessInfo.processInfo.thermalState == .serious {Label("Giảm tải",systemImage:"thermometer.medium").font(.caption2).foregroundStyle(.orange)};Image(systemName:frame != nil ? "circle.fill":"circle").foregroundStyle(frame != nil ? mint:Color.secondary).accessibilityLabel(frame != nil ? "Có kết quả nhận diện" : "Chưa có kết quả nhận diện")}
         RoadView(frame:frame,emptyMessage:!active ? "Chờ camera" : source == .wifi ? rtsp.aiStatus : camera.aiFailed ? "Nhận diện chưa khả dụng" : "Đang chờ nhận diện").frame(height:height).clipShape(RoundedRectangle(cornerRadius:18))
         HStack(spacing:8){metric("Tốc độ",gps.kmh.map{String(Int($0.rounded()))} ?? "—","km/h");metric("Cự ly ước tính",estimated(frame).map{String(Int($0.rounded()))} ?? "—","m").accessibilityHint("Chỉ hiện khi có hiệu chuẩn và kết quả đủ điều kiện")}
-        if experimentalWarning,let d=estimated(frame),let speed=gps.kmh,let threshold=RoadGeometry.threshold(speed),d<threshold {Label("Cự ly ước tính thấp · kiểm tra thực tế",systemImage:"exclamationmark.triangle").font(.caption).foregroundStyle(.orange)}
+        HStack{metric("Ngưỡng tham chiếu",reference.map{String(Int($0))} ?? "—","m");metric("Biên kiểm tra",reading(frame).map{ "±\(Int(ceil($0.margin)))" } ?? "—","m")}
+        if let r=reading(frame),let threshold=reference,r.lower<threshold {Label("Nên tăng cự ly · số đo tham khảo",systemImage:"exclamationmark.triangle").font(.caption.weight(.semibold)).foregroundStyle(.orange)}
+        if reading(frame)==nil {Text("Chưa có cự ly đủ điều kiện · kiểm tra hiệu chuẩn 6 mốc").font(.caption).foregroundStyle(.secondary)}
+        Text(frame?.backend ?? "AI đang chờ").font(.caption2).foregroundStyle(.secondary)
+        Text("Biên kiểm tra không phải sai số bảo đảm; không dùng để quyết định phanh.").font(.caption2).foregroundStyle(.secondary)
     }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(.white.opacity(0.09),lineWidth:1)}}
     private func metric(_ title:String,_ value:String,_ unit:String)->some View {VStack(alignment:.leading,spacing:4){Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(2);Text(value).font(.system(.title2,design:.rounded,weight:.semibold)).monospacedDigit().contentTransition(.numericText()).minimumScaleFactor(0.55).lineLimit(1).animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:value);if !unit.isEmpty {Text(unit).font(.caption2).foregroundStyle(.secondary)}}.frame(maxWidth:.infinity,alignment:.leading).padding(9).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:13))}
     private var controls:some View {GlassEffectContainer(spacing:12){HStack(spacing:12){Button{settings=true}label:{Label("Nguồn camera",systemImage:"wifi").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glass);Button{if busy{stopAll();if autoLog{log.stop()}}else if source == .phone{startPhone()}else {startWiFi(automatic:lastAutomatic)}}label:{Label(busy ? "Dừng":"Mở camera",systemImage:busy ? "stop.fill":"video.fill").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glassProminent).tint(mint).foregroundStyle(.black)}}}
@@ -115,13 +144,14 @@ struct Dashboard:View {
         Section("Hiệu năng"){Toggle("Ưu tiên mát máy",isOn:$eco);Toggle("Ghi nhật ký khi mở camera",isOn:$autoLog);Text("Giảm tần suất AI khi máy nóng; luồng camera vẫn độc lập. Nhật ký lưu trên máy, không lưu video.").font(.caption).foregroundStyle(.secondary)}
     }.navigationTitle("Nguồn camera").toolbar{ToolbarItem(placement:.confirmationAction){Button("Xong"){settings=false}}}}}
     private var infoSheet:some View {NavigationStack {List {
-        Section {VStack(spacing:9){Image("BrandIcon").resizable().scaledToFit().frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:20));Text("LaneView").font(.title2.weight(.semibold));Text("5.0.1 · Native iOS").font(.caption).foregroundStyle(.secondary);Text("Tác giả: dgkh05").font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity).padding(.vertical,8)}
+        Section {VStack(spacing:9){Image("BrandIcon").resizable().scaledToFit().frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:20));Text("LaneView").font(.title2.weight(.semibold));Text("5.1 · CarPlay Companion").font(.caption).foregroundStyle(.secondary);Text("Tác giả: dgkh05").font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity).padding(.vertical,8)}
         Section("Giới thiệu"){Text("LaneView là ứng dụng thử nghiệm thị giác máy tính hỗ trợ quan sát làn đường và phương tiện, sử dụng camera iPhone hoặc camera hành trình qua Wi-Fi. AI hoạt động cục bộ trên thiết bị.").font(.subheadline);Text("Không thay thế quan sát của người lái, Honda SENSING hoặc hệ thống an toàn được chứng nhận. Chỉ thao tác khi xe đỗ.").font(.footnote).foregroundStyle(.secondary)}
+        Section("CarPlay Companion"){Text("Dùng Waze trên màn hình xe, giữ LaneView mở trên iPhone. Live Activity không bảo đảm cập nhật thời gian thực; chỉ dùng khi xe đỗ để kiểm tra.");Text(companion.message).font(.caption);Text(lastBackend).font(.caption)}
         Section("Hiệu năng"){Toggle("Ưu tiên mát máy",isOn:$eco);Text("\(ProcessInfo.processInfo.thermalState == .nominal ? "Nhiệt độ bình thường" : ProcessInfo.processInfo.thermalState == .fair ? "Máy đang ấm" : "Đang giới hạn tải")").font(.caption).foregroundStyle(.secondary)}
         Section("Honda City RS · Hiệu chuẩn"){
             if let f=freshFrame, (gps.kmh ?? 0)<1 {let key=profileKey;NavigationLink{CalibrationView(sample:f,onSave:{p in guard key==profileKey else{return};saveProfile(p)})}label:{Label("Hiệu chuẩn từ ảnh hiện tại",systemImage:"scope")}}
             else {Text("Mở camera, đỗ xe và chờ ảnh AI để hiệu chuẩn.").font(.footnote).foregroundStyle(.secondary)}
-            if let p=profiles[profileKey] {Text(String(format:"Phạm vi %.1f–%.1f m · sai số mốc giữa %.2f m",p.marks[0].metres,p.marks[2].metres,p.residual)).font(.caption);Button("Xóa hiệu chuẩn nguồn này",role:.destructive){profiles.removeValue(forKey:profileKey);persistProfiles()}}
+            if let p=profiles[profileKey] {Text(String(format:"Phạm vi %.1f–%.1f m · sai số mốc giữa %.2f m",p.marks[0].metres,p.marks[2].metres,p.residual)).font(.caption);Text(p.validation == nil ? "Hồ sơ cũ · cần hiệu chuẩn lại 6 mốc" : "Đã kiểm tra mốc đất · chưa kiểm định xe thật").font(.caption);Button("Xóa hiệu chuẩn nguồn này",role:.destructive){profiles.removeValue(forKey:profileKey);persistProfiles()}}
             Toggle("Cảnh báo thử nghiệm",isOn:$experimentalWarning).disabled((gps.kmh ?? 0)>1);Text("Chỉ bật khi kiểm thử có hành khách. Không dùng cảnh báo để quyết định phanh.").font(.caption).foregroundStyle(.secondary);Text("Kích thước xe tham khảo 4,589 m × 1,748 m × 1,467 m (City RS bản 2023). Đo vị trí lắp camera thực tế; không suy ra từ chiều dài xe.").font(.footnote).foregroundStyle(.secondary)
         }
         Section("Nhật ký kiểm thử"){
@@ -150,8 +180,8 @@ struct Dashboard:View {
         log.event("camera_start",["source":"JASSO","automatic":automatic,"candidates":plan.count,"view_only":viewOnly]);rtsp.start(plan,viewOnly:viewOnly,autoRecovery:autoRecovery)
     }
     private func startPhone(){guard canStart() else{return};stopAll();source = .phone;activeURL="";selected=true;gps.start();UIApplication.shared.isIdleTimerDisabled=true;camera.setEco(eco);if autoLog && !log.recording {log.start()};camera.start();log.event("camera_start",["source":"iPhone"])}
-    private func releaseIdle(){gps.stop();UIApplication.shared.isIdleTimerDisabled=false}
-    private func stopAll(){if busy{log.event("camera_stop",["source":sourceName])};selected=false;camera.stop();rtsp.stop();gps.stop();UIApplication.shared.isIdleTimerDisabled=false}
+    private func releaseIdle(){companion.stop();gps.stop();UIApplication.shared.isIdleTimerDisabled=false}
+    private func stopAll(){companion.stop();if busy{log.event("camera_stop",["source":sourceName])};selected=false;camera.stop();rtsp.stop();gps.stop();UIApplication.shared.isIdleTimerDisabled=false}
 }
 // Camera overlay uses exactly the same aspect-fit geometry as the preview.
 struct CameraDetectionOverlay:View {

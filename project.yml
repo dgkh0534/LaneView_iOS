@@ -5,20 +5,25 @@ options:
 settings:
   base:
     SWIFT_VERSION: '5.0'
-    MARKETING_VERSION: '5.0.1'
-    CURRENT_PROJECT_VERSION: '51'
+    MARKETING_VERSION: '5.1'
+    CURRENT_PROJECT_VERSION: '52'
 targets:
   LaneView:
     type: application
     platform: iOS
     sources:
+      - path: Shared
       - path: LaneView
         excludes: [Resources, Bridge.h]
       - path: LaneView/Resources
         buildPhase: resources
+    dependencies:
+      - target: LaneViewWidget
+        embed: true
     info:
       path: Info.plist
       properties:
+        NSSupportsLiveActivities: true
         CFBundleDisplayName: LaneView
         UILaunchScreen: {}
         NSCameraUsageDescription: LaneView phân tích hình ảnh camera sau khi bạn bật camera.
@@ -34,3 +39,22 @@ targets:
         CODE_SIGN_STYLE: Automatic
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         IPHONEOS_DEPLOYMENT_TARGET: '26.0'
+  LaneViewWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: LaneViewWidget
+      - path: Shared
+    info:
+      path: LaneViewWidget/Info.plist
+      properties:
+        CFBundleDisplayName: LaneView Companion
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: vn.laneview.ios.widget
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: '1'

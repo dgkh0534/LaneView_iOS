@@ -165,10 +165,11 @@ struct GroundMark:Codable,Equatable {let x:Double;let y:Double;let metres:Double
 struct RangeProfile:Codable,Equatable {
     let marks:[GroundMark];let setback:Double;let aspect:Double;let orientation:Int
     let horizon:Double;let scale:Double;let residual:Double
+    var validation:RangeValidation? = nil
     static func fit(_ marks:[GroundMark],setback:Double,aspect:Double,orientation:Int)->RangeProfile? {
         let m=marks.sorted{$0.metres<$1.metres}
         guard m.count==3, setback.isFinite,(0...4.6).contains(setback),aspect.isFinite,aspect>0,
-              m.allSatisfy({$0.x.isFinite && $0.y.isFinite && $0.metres.isFinite && (0.15...0.85).contains($0.x) && (0.05...0.97).contains($0.y) && (2...80).contains($0.metres)}),
+              m.allSatisfy({$0.x.isFinite && $0.y.isFinite && $0.metres.isFinite && (0.15...0.85).contains($0.x) && (0.05...0.97).contains($0.y) && (2...150).contains($0.metres)}),
               m[1].metres-m[0].metres>=2,m[2].metres-m[1].metres>=2,m[2].metres-m[0].metres>=8,
               m[0].y-m[1].y>=0.015,m[1].y-m[2].y>=0.015,m[0].y-m[2].y>=0.08 else{return nil}
         let inv0=1/(m[0].metres+setback),inv2=1/(m[2].metres+setback)

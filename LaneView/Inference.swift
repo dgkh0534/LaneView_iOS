@@ -3,10 +3,11 @@ import CoreImage
 import CoreVideo
 import AVFoundation
 struct RoadFrame {
-    let boxes:[Detection]; let lanes:LanePair?; let partialLanes:[[Point]]; let millis:Double; let captured:Date; let aspect:Double; let orientation:Int; let image:CGImage
+    let boxes:[Detection]; let lanes:LanePair?; let partialLanes:[[Point]]; let millis:Double; let captured:Date; let aspect:Double; let orientation:Int; let image:CGImage; let backend:String
 }
 final class RoadEngine {
-    private let handle:UnsafeMutableRawPointer
+    private var handle:UnsafeMutableRawPointer
+    private let modelPath:String
     private let context=CIContext(options:[.cacheIntermediates:false])
     private var filter=ObservationFilter()
     private var lastCapture:Date?
@@ -19,7 +20,7 @@ final class RoadEngine {
         guard let h=url.path.withCString({ LVORTCreate($0,&error,capacity) }) else {
             throw NSError(domain:"LaneView.Model",code:2,userInfo:[NSLocalizedDescriptionKey:String(cString:error)])
         }
-        handle=h
+        handle=h; modelPath=url.path
     }
     deinit { LVORTDestroy(handle) }
     func analyze(_ buffer:CVPixelBuffer, captured:Date,orientation:Int=0) throws -> RoadFrame {
@@ -49,8 +50,15 @@ final class RoadEngine {
         var detCount=0, laneCount=0
         var error=[CChar](repeating:0,count:1024)
         let capacity=error.count
-        let success=tensor.withUnsafeMutableBufferPointer { ptr in
+        var success=tensor.withUnsafeMutableBufferPointer { ptr in
             LVORTRun(handle,ptr.baseAddress,ptr.count,&det,&detCount,&lane,&laneCount,&error,capacity)
+        }
+        if success != 1, LVORTCoreML(handle) != 0,
+           let cpu=modelPath.withCString({LVORTCreateCPU($0,&error,capacity)}) {
+            LVORTDestroy(handle);handle=cpu
+            success=tensor.withUnsafeMutableBufferPointer { ptr in
+                LVORTRun(handle,ptr.baseAddress,ptr.count,&det,&detCount,&lane,&laneCount,&error,capacity)
+            }
         }
         defer { LVORTFree(det); LVORTFree(lane) }
         guard success==1, let d=det, let l=lane else {
@@ -61,6 +69,6 @@ final class RoadEngine {
         guard rawBoxes.count%6==0,rawLanes.count==2*n else {throw NSError(domain:"LaneView.OutputShape",code:1)}
         let lanes=RoadGeometry.lanes(rawLanes,box:box)
         let (boxes,filteredLane)=filter.apply(boxes:RoadGeometry.boxes(rawBoxes,box:box),lanes:lanes)
-        return RoadFrame(boxes:boxes,lanes:filteredLane,partialLanes:filteredLane == nil ? RoadGeometry.partialTraces(rawLanes,box:box) : [],millis:(CFAbsoluteTimeGetCurrent()-begin)*1000,captured:captured,aspect:aspect,orientation:orientation,image:cg)
+        return RoadFrame(boxes:boxes,lanes:filteredLane,partialLanes:filteredLane == nil ? RoadGeometry.partialTraces(rawLanes,box:box) : [],millis:(CFAbsoluteTimeGetCurrent()-begin)*1000,captured:captured,aspect:aspect,orientation:orientation,image:cg,backend:LVORTCoreML(handle) != 0 ? "Core ML EP · ANE chưa xác minh" : "CPU")
     }
 }

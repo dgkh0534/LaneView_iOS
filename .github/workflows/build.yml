@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v6.1.0
       - run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version
       - run: brew install xcodegen
-      - run: swiftc LaneView/Geometry.swift Tests/main.swift -o /tmp/laneview_tests && /tmp/laneview_tests
+      - run: swiftc LaneView/Geometry.swift LaneView/RangeValidation.swift Tests/main.swift -o /tmp/laneview_tests && /tmp/laneview_tests
       - run: xcodegen generate
       - name: Prepare ONNX Runtime from Microsoft NuGet
         run: |
@@ -31,6 +31,8 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/LaneView.app Payload/
           test -f Payload/LaneView.app/yolop.onnx
           test ! -e Payload/LaneView.app/demo.mp4
+          test -d Payload/LaneView.app/PlugIns/LaneViewWidget.appex
+          /usr/libexec/PlistBuddy -c "Print :NSSupportsLiveActivities" Payload/LaneView.app/Info.plist
           zip -qry LaneView_unsigned.ipa Payload
       - uses: actions/upload-artifact@v6
         with:
