@@ -11,15 +11,28 @@ mkdir -p "$poddir/Headers"
 curl --fail --show-error --silent --location --retry 3 "$base" -o "$work/ort.nupkg"
 # Verify against the documented NuGet catalog digest (SHA-512).
 python3 - "$work" "$version" <<'PYHASH'
-import base64,hashlib,json,pathlib,sys,urllib.request,urllib.parse
+import base64,gzip,hashlib,json,pathlib,sys,urllib.request,urllib.parse
 p=pathlib.Path(sys.argv[1]); version=sys.argv[2]
 def fetch(url):
  if urllib.parse.urlparse(url).scheme!='https': raise SystemExit('Insecure metadata URL')
- with urllib.request.urlopen(url,timeout=45) as f: return json.load(f)
+ request=urllib.request.Request(url,headers={'Accept':'application/json','Accept-Encoding':'gzip','User-Agent':'LaneView-build/4.3'})
+ with urllib.request.urlopen(request,timeout=45) as f:
+  if urllib.parse.urlparse(f.geturl()).scheme!='https': raise SystemExit('Insecure metadata redirect')
+  data=f.read()
+  encoding=f.headers.get('Content-Encoding','').lower().strip()
+ if data.startswith(b'\x1f\x8b'):
+  data=gzip.decompress(data)
+ elif encoding not in ('','identity','gzip'):
+  raise SystemExit(f'Unsupported metadata encoding: {encoding} ({url})')
+ try: return json.loads(data.decode('utf-8-sig'))
+ except (UnicodeError,json.JSONDecodeError) as exc: raise SystemExit(f'Invalid NuGet JSON from {url}: {exc}')
 idx=fetch('https://api.nuget.org/v3/index.json')
 base=next(r['@id'] for r in idx['resources'] if r['@type']=='RegistrationsBaseUrl/3.6.0')
 leaf=fetch(base.rstrip('/')+'/microsoft.ml.onnxruntime/'+version+'.json')
-entry=leaf['catalogEntry']; entry=fetch(entry) if isinstance(entry,str) else entry
+entry=leaf['catalogEntry']
+if isinstance(entry,str): entry=fetch(entry)
+elif 'packageHash' not in entry and '@id' in entry: entry=fetch(entry['@id'])
+if str(entry.get('id','')).lower()!='microsoft.ml.onnxruntime' or entry.get('version')!=version: raise SystemExit('Unexpected NuGet catalog package identity')
 if entry['packageHashAlgorithm'].upper()!='SHA512': raise SystemExit('Unexpected NuGet hash algorithm')
 actual=base64.b64encode(hashlib.sha512((p/'ort.nupkg').read_bytes()).digest()).decode()
 if actual!=entry['packageHash']: raise SystemExit('NuGet SHA-512 mismatch')
@@ -34,7 +47,7 @@ headers="$poddir/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/Headers
 test -f "$headers/onnxruntime_c_api.h"
 cp "$headers/"*.h "$poddir/Headers/"
 # Keep the original CocoaPods build and link settings, only use local files.
-curl --fail --show-error --silent --location --retry 3 "https://cdn.cocoapods.org/Specs/3/a/a/onnxruntime-c/$version/onnxruntime-c.podspec.json" -o "$work/spec.json"
+curl --fail --show-error --silent --location --compressed --retry 3 "https://cdn.cocoapods.org/Specs/3/a/a/onnxruntime-c/$version/onnxruntime-c.podspec.json" -o "$work/spec.json"
 python3 - "$work/spec.json" "$poddir/onnxruntime-c.podspec.json" <<'PYSPEC'
 import json,sys
 with open(sys.argv[1]) as f: s=json.load(f)
