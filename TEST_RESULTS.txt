@@ -1,0 +1,23 @@
+PASS: landscape letterbox
+PASS: portrait letterbox
+PASS: NMS and confidence
+PASS: invalid prediction
+PASS: no phantom lane
+PASS: synthetic perspective lane
+PASS: invalid lane shape
+PASS: RTSP valid URL
+PASS: reject HTTP
+PASS: reject absent host
+PASS: reference boundaries (not displayed live)
+PASS: fresh camera result
+PASS: stale camera result hidden
+PASS: future result rejected
+PASS: stale GPS hidden
+PASS: RTSP connection grace
+PASS: RTSP initial timeout
+PASS: RTSP reconnect grace after long playback
+PASS: RTSP loss timeout
+PASS: Swift syntax parse (not iOS SDK type checking)
+PASS: YAML syntax, version 4.3.0, unchanged ONNX, no bundled demo MP4
+PASS: removed dashboard debug labels (source scan)
+NOT RUN: Xcode SDK typecheck/build, pod install, IPA signing, camera/AI on iPhone, RTSP hardware, UI rendering and FPS

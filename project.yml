@@ -1,0 +1,36 @@
+name: LaneView
+options:
+  deploymentTarget:
+    iOS: '26.0'
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    MARKETING_VERSION: '4.3.0'
+    CURRENT_PROJECT_VERSION: '43'
+targets:
+  LaneView:
+    type: application
+    platform: iOS
+    sources:
+      - path: LaneView
+        excludes: [Resources, Bridge.h]
+      - path: LaneView/Resources
+        buildPhase: resources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: LaneView
+        UILaunchScreen: {}
+        NSCameraUsageDescription: LaneView phân tích hình ảnh camera sau khi bạn bật camera.
+        NSLocationWhenInUseUsageDescription: LaneView hiển thị tốc độ GNSS khi đang mở ứng dụng.
+        NSLocalNetworkUsageDescription: LaneView kết nối camera Wi-Fi JASSO trong mạng cục bộ.
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIRequiresFullScreen: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: vn.laneview.ios
+        TARGETED_DEVICE_FAMILY: '1'
+        SWIFT_OBJC_BRIDGING_HEADER: LaneView/Bridge.h
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        IPHONEOS_DEPLOYMENT_TARGET: '26.0'
