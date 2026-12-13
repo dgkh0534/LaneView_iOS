@@ -3,11 +3,15 @@ import CoreImage
 import CoreVideo
 import AVFoundation
 struct RoadFrame {
-    let boxes:[Detection]; let lanes:LanePair?; let partialLanes:[[Point]]; let millis:Double; let captured:Date; let aspect:Double
+    let boxes:[Detection]; let lanes:LanePair?; let partialLanes:[[Point]]; let millis:Double; let captured:Date; let aspect:Double; let orientation:Int; let image:CGImage
 }
 final class RoadEngine {
     private let handle:UnsafeMutableRawPointer
     private let context=CIContext(options:[.cacheIntermediates:false])
+    private var filter=ObservationFilter()
+    private var lastCapture:Date?
+    private var lastAspect:Double?
+    private var lastOrientation:Int?
     init() throws {
         guard let url=Bundle.main.url(forResource:"yolop",withExtension:"onnx") else {throw NSError(domain:"LaneView.Model",code:1)}
         var error=[CChar](repeating:0,count:1024)
@@ -18,12 +22,19 @@ final class RoadEngine {
         handle=h
     }
     deinit { LVORTDestroy(handle) }
-    func analyze(_ buffer:CVPixelBuffer, captured:Date) throws -> RoadFrame {
+    func analyze(_ buffer:CVPixelBuffer, captured:Date,orientation:Int=0) throws -> RoadFrame {
+        let input=CIImage(cvPixelBuffer:buffer)
+        let k=min(1,640/max(input.extent.width,input.extent.height))
+        let scaled=input.transformed(by:CGAffineTransform(scaleX:k,y:k))
+        guard let cg=context.createCGImage(scaled,from:scaled.extent.integral) else {throw NSError(domain:"LaneView.Frame",code:1)}
+        return try analyze(cg,captured:captured,orientation:orientation)
+    }
+    func analyze(_ cg:CGImage,captured:Date,orientation:Int=0) throws -> RoadFrame {
         let begin=CFAbsoluteTimeGetCurrent(), size=320, n=320*320
-        let width=CVPixelBufferGetWidth(buffer), height=CVPixelBufferGetHeight(buffer)
+        let width=cg.width,height=cg.height,aspect=Double(width)/Double(height)
         let box=Letterbox(width:width,height:height)
-        let image=CIImage(cvPixelBuffer:buffer)
-        guard let cg=context.createCGImage(image,from:image.extent) else {throw NSError(domain:"LaneView.Frame",code:1)}
+        if (lastCapture.map({!LivePolicy.fresh($0,at:captured,limit:1.5)}) ?? true) || (lastAspect.map({abs($0/aspect-1)>0.02}) ?? true) || lastOrientation != orientation {filter.reset()}
+        lastCapture=captured;lastAspect=aspect;lastOrientation=orientation
         var bytes=[UInt8](repeating:114,count:n*4)
         let ok=bytes.withUnsafeMutableBytes { ptr -> Bool in
             guard let ctx=CGContext(data:ptr.baseAddress,width:size,height:size,bitsPerComponent:8,bytesPerRow:size*4,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else{return false}
@@ -49,6 +60,7 @@ final class RoadEngine {
         let rawLanes=Array(UnsafeBufferPointer(start:l,count:laneCount))
         guard rawBoxes.count%6==0,rawLanes.count==2*n else {throw NSError(domain:"LaneView.OutputShape",code:1)}
         let lanes=RoadGeometry.lanes(rawLanes,box:box)
-        return RoadFrame(boxes:RoadGeometry.boxes(rawBoxes,box:box),lanes:lanes,partialLanes:lanes == nil ? RoadGeometry.partialTraces(rawLanes,box:box) : [],millis:(CFAbsoluteTimeGetCurrent()-begin)*1000,captured:captured,aspect:Double(width)/Double(height))
+        let (boxes,filteredLane)=filter.apply(boxes:RoadGeometry.boxes(rawBoxes,box:box),lanes:lanes)
+        return RoadFrame(boxes:boxes,lanes:filteredLane,partialLanes:filteredLane == nil ? RoadGeometry.partialTraces(rawLanes,box:box) : [],millis:(CFAbsoluteTimeGetCurrent()-begin)*1000,captured:captured,aspect:aspect,orientation:orientation,image:cg)
     }
 }

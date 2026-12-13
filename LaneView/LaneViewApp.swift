@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import UIKit
 import AVFoundation
 
@@ -9,44 +10,77 @@ struct Dashboard:View {
     @StateObject private var gps=SpeedService()
     @StateObject private var camera=CameraService()
     @StateObject private var rtsp=RTSPService()
+    @StateObject private var log=TripLog()
+    @AppStorage("laneview.eco") private var eco=true
+    @State private var urlText=UserDefaults.standard.string(forKey:"laneview.lastRTSP") ?? ""
+    @AppStorage("laneview.experimentalWarning") private var experimentalWarning=false
+    @State private var diagnosticImage:URL?
+    @State private var profiles:[String:RangeProfile] = (try? JSONDecoder().decode([String:RangeProfile].self,from:UserDefaults.standard.data(forKey:"laneview.rangeProfiles") ?? Data())) ?? [:]
+    @State private var thermalAlert=false
+    @State private var activeURL=""
+    private var profileKey:String {cameraProfileKey(source:source.rawValue,url:source == .wifi ? (rtsp.confirmedURL?.absoluteString ?? "") : activeURL)}
+    private var latestFrame:RoadFrame? {source == .phone ? (camera.running ? camera.frame:nil):(rtsp.playing ? rtsp.frame:nil)}
+    private var freshFrame:RoadFrame? {latestFrame.flatMap{LivePolicy.fresh($0.captured,at:Date(),limit:1.5) ? $0:nil}}
+    private func estimated(_ f:RoadFrame?)->Double? {guard let f=f,source == .phone || rtsp.confirmedURL != nil,let p=profiles[profileKey] else{return nil};return p.lead(boxes:f.boxes,lane:f.lanes,aspect:f.aspect,orientation:f.orientation)}
+    private func saveProfile(_ p:RangeProfile){profiles[profileKey]=p;persistProfiles();log.event("calibration_saved",["source":sourceName,"check_error_m":p.residual,"min_m":p.marks[0].metres,"max_m":p.marks[2].metres])}
+    private func persistProfiles(){if let d=try? JSONEncoder().encode(profiles){UserDefaults.standard.set(d,forKey:"laneview.rangeProfiles")}}
+    private func recordFrame(){if let f=freshFrame {log.observation(f,source:sourceName,speed:gps.kmh,range:estimated(f))}}
+
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var source:Source = .phone
     @State private var selected=false
     @State private var settings=false
     @State private var showInfo=false
-    @State private var urlText=""
     @State private var urlError=false
+    @AppStorage("laneview.preferTCP") private var preferTCP=true
+    @AppStorage("laneview.autoRecovery") private var autoRecovery=true
+    @AppStorage("laneview.viewOnly") private var viewOnly=false
+    @AppStorage("laneview.rtspCache") private var rtspCache=350
+    @AppStorage("laneview.autoLog") private var autoLog=false
+    @State private var lastAutomatic=true
     private var active:Bool {source == .phone ? camera.running:rtsp.playing}
     private var status:String {source == .phone ? camera.status:rtsp.status}
     private var connecting:Bool {source == .phone ? camera.opening : rtsp.active && !rtsp.playing}
-    private var busy:Bool {active || connecting}
+    private var busy:Bool {source == .phone ? camera.running || camera.opening:rtsp.active}
     private var sourceName:String {source == .phone ? "iPhone" : "JASSO"}
     var body:some View {
         GeometryReader { geo in
             let landscape=geo.size.width>geo.size.height
-            TimelineView(.periodic(from:.now,by:0.25)){ tick in
-                let frame=source == .phone && camera.running ? camera.frame.flatMap{LivePolicy.fresh($0.captured,at:tick.date,limit:1.5) ? $0:nil}:nil
+            TimelineView(.periodic(from:.now,by:0.5)){ tick in
+                let frame=latestFrame.flatMap{LivePolicy.fresh($0.captured,at:Date(),limit:1.5) ? $0:nil}
                 ScrollView { VStack(alignment:.leading,spacing:14){
                     header
                     if landscape { HStack(alignment:.top,spacing:12){cameraPanel(height: max(150,geo.size.height-170),frame:frame);adasPanel(height:max(110,geo.size.height-240),frame:frame)} }
-                    else {cameraPanel(height:min(235,geo.size.width*0.57),frame:frame);adasPanel(height:165,frame:frame)}
+                    else {cameraPanel(height:min(260,geo.size.width*0.67),frame:frame);adasPanel(height:190,frame:frame)}
 
                 }.padding(.horizontal,16).padding(.top,8).padding(.bottom,12)}.scrollIndicators(.hidden)
             }
         }.background {ZStack {Color(red:0.035,green:0.065,blue:0.09);RadialGradient(colors:[mint.opacity(0.15),.clear],center:.topTrailing,startRadius:10,endRadius:370)}.ignoresSafeArea()}
         .safeAreaInset(edge:.bottom,spacing:0){controls.padding(.horizontal,16).padding(.vertical,9)}
         .sheet(isPresented:$settings){sourceSheet.presentationDetents([.medium,.large]).presentationDragIndicator(.visible)}
-        .sheet(isPresented:$showInfo){NavigationStack {List {Section("Kiểm tra thực tế"){Text("Chỉ kiểm thử khi xe đỗ hoặc có hành khách thao tác. Camera sau iPhone chạy YOLOP cục bộ. JASSO chỉ xem RTSP. Không ghi hình, không gửi ảnh ra máy chủ.");Text("ADAS biểu diễn vị trí tương đối trong ảnh, không phải bản đồ mặt đường. Biên chưa đủ cặp được vẽ nét đứt; biểu tượng xe không xác định hướng. Khung camera chỉ hiển thị kết quả rất mới.");Text("Cự ly chưa được hiệu chuẩn. Dấu — nghĩa là không có số đo. Không dùng ứng dụng để quyết định phanh hoặc giữ khoảng cách.")};Section("Phiên bản"){Text("LaneView 4.4 · Native SwiftUI");Text("iOS 26 trở lên · Liquid Glass");Text("Không có CarPlay, WidgetKit hay video mẫu.")}}.navigationTitle("Thông tin").toolbar{ToolbarItem(placement:.confirmationAction){Button("Xong"){showInfo=false}}}}}
-        .onChange(of:phase){_,p in if p == .background {stopAll()} }
+        .sheet(isPresented:$showInfo){infoSheet}
+        .alert("iPhone quá nóng",isPresented:$thermalAlert){Button("OK",role:.cancel){}}message:{Text("Camera và AI đã dừng. Để iPhone nguội rồi mở lại khi xe đỗ.")}
+        .onReceive(NotificationCenter.default.publisher(for:ProcessInfo.thermalStateDidChangeNotification).receive(on:RunLoop.main)){_ in
+            let state=ProcessInfo.processInfo.thermalState
+            log.event("thermal",["state":state.rawValue]);if state == .critical && busy {stopAll();thermalAlert=true}
+        }
+        .onChange(of:eco){_,v in camera.setEco(v);rtsp.setEco(v)}
+        .onChange(of:camera.frame?.captured){_,_ in recordFrame()}
+        .onChange(of:rtsp.frame?.captured){_,_ in recordFrame()}
+        .onChange(of:camera.aiStatus){_,v in if source == .phone {log.event("ai_status",["source":"iPhone","state":v])}}
+        .onChange(of:rtsp.aiStatus){_,v in if source == .wifi {log.event("ai_status",["source":"JASSO","state":v])}}
+        .onChange(of:rtsp.status){_,v in if source == .wifi {log.event("camera_status",["source":"JASSO","state":v])}}
+        .onChange(of:camera.status){_,v in if source == .phone {log.event("camera_status",["source":"iPhone","state":v])}}
+        .onChange(of:phase){_,p in if p == .background {stopAll();log.stop()} }
         .onChange(of:camera.opening){_,opening in if !opening && !camera.running && source == .phone {releaseIdle()}}
         .onChange(of:camera.running){_,running in if !running && !camera.opening && source == .phone {releaseIdle()}}
-        .onChange(of:rtsp.active){_,active in if !active && source == .wifi {releaseIdle()}}
+        .onChange(of:rtsp.active){_,active in if !active && source == .wifi && !rtsp.active {releaseIdle()}}
         .onDisappear{stopAll()}
     }
-    private var header:some View {HStack(spacing:11){Image(systemName:"road.lanes").font(.title2.weight(.semibold)).foregroundStyle(mint).frame(width:46,height:46).glassEffect(.regular,in:.rect(cornerRadius:15));VStack(alignment:.leading,spacing:2){Text("LaneView").font(.system(.title2,design:.default,weight:.semibold));Text(sourceName).font(.caption).foregroundStyle(.secondary)};Spacer();Button{showInfo=true}label:{Image(systemName:"info").font(.headline).frame(width:28,height:28)}.buttonStyle(.glass).accessibilityLabel("Thông tin")}}
+    private var header:some View {HStack(spacing:11){Image("BrandIcon").resizable().scaledToFit().frame(width:46,height:46).clipShape(RoundedRectangle(cornerRadius:13));VStack(alignment:.leading,spacing:2){Text("LaneView").font(.system(.title2,design:.default,weight:.semibold));Text(sourceName).font(.caption).foregroundStyle(.secondary)};Spacer();Button{showInfo=true}label:{Image(systemName:"info").font(.headline).frame(width:28,height:28)}.buttonStyle(.glass).accessibilityLabel("Thông tin")}}
     private func cameraPanel(height:CGFloat,frame:RoadFrame?)->some View {VStack(alignment:.leading,spacing:10){
-        HStack{Label("Camera",systemImage:"video").font(.headline);Spacer();HStack(spacing:5){Circle().fill(active ? mint:Color.gray).frame(width:7,height:7);Text(active ? "Trực tiếp" : connecting ? "Đang mở" : "Tắt").font(.caption2.weight(.semibold)).tracking(0.7)}.padding(.horizontal,10).padding(.vertical,6).glassEffect(.regular,in:.capsule)}
+        HStack{Label("Camera",systemImage:"video").font(.headline);Spacer();HStack(spacing:5){Circle().fill(active ? mint:Color.gray).frame(width:7,height:7);Text(active ? (source == .wifi && rtsp.confirmedURL == nil && !viewOnly ? "Đang kiểm tra" : "Trực tiếp") : connecting ? "Đang mở" : "Tắt").font(.caption2.weight(.semibold)).tracking(0.7)}.padding(.horizontal,10).padding(.vertical,6).glassEffect(.regular,in:.capsule)}
         ZStack {Color.black
             if selected && source == .phone {CameraPreview(service:camera);if let f=frame,LivePolicy.fresh(f.captured,at:Date(),limit:0.35){CameraDetectionOverlay(frame:f).allowsHitTesting(false)}}
             else if selected && source == .wifi {RTSPPreview(service:rtsp)}
@@ -54,17 +88,70 @@ struct Dashboard:View {
         }.frame(height:height).clipShape(RoundedRectangle(cornerRadius:19))
     }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(.white.opacity(0.09),lineWidth:1)}}
     private func adasPanel(height:CGFloat,frame:RoadFrame?)->some View {VStack(alignment:.leading,spacing:10){
-        HStack{Label("ADAS",systemImage:"sensor").font(.headline);Spacer();Image(systemName:frame != nil ? "circle.fill":"circle").foregroundStyle(frame != nil ? mint:Color.secondary).accessibilityLabel(frame != nil ? "Có kết quả nhận diện" : "Chưa có kết quả nhận diện")}
-        RoadView(frame:frame,emptyMessage:source == .wifi ? "Chưa hỗ trợ ADAS qua Wi-Fi" : active && camera.aiFailed ? "Nhận diện chưa khả dụng" : active ? "Đang chờ nhận diện" : "Chờ camera").frame(height:height).clipShape(RoundedRectangle(cornerRadius:18))
-        HStack(spacing:8){metric("Tốc độ",gps.kmh.map{String(Int($0.rounded()))} ?? "—","km/h");metric("Cự ly","—","m").accessibilityHint("Chưa có số đo cự ly thực")}
+        HStack{Label("ADAS",systemImage:"sensor").font(.headline);Spacer();if ProcessInfo.processInfo.thermalState == .serious {Label("Giảm tải",systemImage:"thermometer.medium").font(.caption2).foregroundStyle(.orange)};Image(systemName:frame != nil ? "circle.fill":"circle").foregroundStyle(frame != nil ? mint:Color.secondary).accessibilityLabel(frame != nil ? "Có kết quả nhận diện" : "Chưa có kết quả nhận diện")}
+        RoadView(frame:frame,emptyMessage:!active ? "Chờ camera" : source == .wifi ? rtsp.aiStatus : camera.aiFailed ? "Nhận diện chưa khả dụng" : "Đang chờ nhận diện").frame(height:height).clipShape(RoundedRectangle(cornerRadius:18))
+        HStack(spacing:8){metric("Tốc độ",gps.kmh.map{String(Int($0.rounded()))} ?? "—","km/h");metric("Cự ly ước tính",estimated(frame).map{String(Int($0.rounded()))} ?? "—","m").accessibilityHint("Chỉ hiện khi có hiệu chuẩn và kết quả đủ điều kiện")}
+        if experimentalWarning,let d=estimated(frame),let speed=gps.kmh,let threshold=RoadGeometry.threshold(speed),d<threshold {Label("Cự ly ước tính thấp · kiểm tra thực tế",systemImage:"exclamationmark.triangle").font(.caption).foregroundStyle(.orange)}
     }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(.white.opacity(0.09),lineWidth:1)}}
     private func metric(_ title:String,_ value:String,_ unit:String)->some View {VStack(alignment:.leading,spacing:4){Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(2);Text(value).font(.system(.title2,design:.rounded,weight:.semibold)).monospacedDigit().contentTransition(.numericText()).minimumScaleFactor(0.55).lineLimit(1).animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:value);if !unit.isEmpty {Text(unit).font(.caption2).foregroundStyle(.secondary)}}.frame(maxWidth:.infinity,alignment:.leading).padding(9).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:13))}
-    private var controls:some View {GlassEffectContainer(spacing:12){HStack(spacing:12){Button{settings=true}label:{Label("Nguồn camera",systemImage:"wifi").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glass);Button{if busy{stopAll()}else if source == .phone{startPhone()}else if let url=RoadGeometry.validRTSP(urlText){startWiFi(url)}else{settings=true}}label:{Label(busy ? "Dừng":"Mở camera",systemImage:busy ? "stop.fill":"video.fill").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glassProminent).tint(mint).foregroundStyle(.black)}}}
-    private var sourceSheet:some View {NavigationStack{Form{Section("Nguồn trực tiếp"){Button{startPhone();settings=false}label:{Label("Camera sau iPhone",systemImage:"iphone")};Text("Kết nối Wi-Fi JASSO trong Cài đặt iOS trước. Nhập URL RTSP đầy đủ đã xác minh.").font(.footnote).foregroundStyle(.secondary);TextField("rtsp://…",text:$urlText).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL);if urlError{Text("URL RTSP không hợp lệ.").foregroundStyle(.red).font(.footnote)};Button{guard let url=RoadGeometry.validRTSP(urlText) else {urlError=true;return};urlError=false;startWiFi(url);settings=false}label:{Label("Kết nối JASSO",systemImage:"wifi")};Button("Mở Cài đặt iPhone"){if let u=URL(string:UIApplication.openSettingsURLString){UIApplication.shared.open(u)}}};Section("GPS"){Text(gps.detail).font(.footnote)}}.navigationTitle("Nguồn camera").toolbar{ToolbarItem(placement:.confirmationAction){Button("Xong"){settings=false}}}}}
-    private func startWiFi(_ url:URL){stopAll();source = .wifi;selected=true;gps.start();UIApplication.shared.isIdleTimerDisabled=true;rtsp.start(url)}
-    private func startPhone(){stopAll();source = .phone;selected=true;gps.start();UIApplication.shared.isIdleTimerDisabled=true;camera.start()}
+    private var controls:some View {GlassEffectContainer(spacing:12){HStack(spacing:12){Button{settings=true}label:{Label("Nguồn camera",systemImage:"wifi").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glass);Button{if busy{stopAll();if autoLog{log.stop()}}else if source == .phone{startPhone()}else {startWiFi(automatic:lastAutomatic)}}label:{Label(busy ? "Dừng":"Mở camera",systemImage:busy ? "stop.fill":"video.fill").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glassProminent).tint(mint).foregroundStyle(.black)}}}
+    private var sourceSheet:some View {NavigationStack{Form{
+        Section("Nguồn trực tiếp"){
+            Button{startPhone();settings=false}label:{Label("Camera sau iPhone",systemImage:"iphone")}
+            Text("Kết nối Wi-Fi của JASSO trong Cài đặt iOS và cho phép Mạng cục bộ. Có thể để trống URL để thử địa chỉ dự kiến 192.168.1.1:554. Chỉ thao tác khi xe đỗ.").font(.footnote).foregroundStyle(.secondary)
+            TextField("rtsp://192.168.1.1:554/…",text:$urlText).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+            if urlError{Text("URL RTSP không hợp lệ. Dùng rtsp://địa-chỉ:port/đường-dẫn.").foregroundStyle(.red).font(.footnote)}
+            Button{startWiFi(automatic:true)}label:{Label("Tự động kết nối JASSO",systemImage:"wifi")}
+            Button{startWiFi(automatic:false)}label:{Label("Kết nối URL đã nhập",systemImage:"link")}
+            Button("Mở Cài đặt iPhone"){if let u=URL(string:UIApplication.openSettingsURLString){UIApplication.shared.open(u)}}
+        }
+        Section("Kết nối nâng cao"){
+            Toggle("Ưu tiên TCP",isOn:$preferTCP)
+            Toggle("Tự kết nối lại",isOn:$autoRecovery)
+            Toggle("Chỉ xem video",isOn:$viewOnly)
+            Picker("Bộ đệm",selection:$rtspCache){Text("350 ms · Thấp").tag(350);Text("700 ms · Ổn định").tag(700);Text("1.200 ms · Mạng yếu").tag(1200)}
+            Text("Tự động thử URL đã lưu, URL nhập, /, /live, /stream trên cùng địa chỉ và cổng. Không dò mạng, không thử mật khẩu. Chỉ xem video giúp chẩn đoán khi AI không lấy được ảnh.").font(.caption).foregroundStyle(.secondary)
+        }
+        Section("Hiệu năng"){Toggle("Ưu tiên mát máy",isOn:$eco);Toggle("Ghi nhật ký khi mở camera",isOn:$autoLog);Text("Giảm tần suất AI khi máy nóng; luồng camera vẫn độc lập. Nhật ký lưu trên máy, không lưu video.").font(.caption).foregroundStyle(.secondary)}
+    }.navigationTitle("Nguồn camera").toolbar{ToolbarItem(placement:.confirmationAction){Button("Xong"){settings=false}}}}}
+    private var infoSheet:some View {NavigationStack {List {
+        Section {VStack(spacing:9){Image("BrandIcon").resizable().scaledToFit().frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:20));Text("LaneView").font(.title2.weight(.semibold));Text("5.0.1 · Native iOS").font(.caption).foregroundStyle(.secondary);Text("Tác giả: dgkh05").font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity).padding(.vertical,8)}
+        Section("Giới thiệu"){Text("LaneView là ứng dụng thử nghiệm thị giác máy tính hỗ trợ quan sát làn đường và phương tiện, sử dụng camera iPhone hoặc camera hành trình qua Wi-Fi. AI hoạt động cục bộ trên thiết bị.").font(.subheadline);Text("Không thay thế quan sát của người lái, Honda SENSING hoặc hệ thống an toàn được chứng nhận. Chỉ thao tác khi xe đỗ.").font(.footnote).foregroundStyle(.secondary)}
+        Section("Hiệu năng"){Toggle("Ưu tiên mát máy",isOn:$eco);Text("\(ProcessInfo.processInfo.thermalState == .nominal ? "Nhiệt độ bình thường" : ProcessInfo.processInfo.thermalState == .fair ? "Máy đang ấm" : "Đang giới hạn tải")").font(.caption).foregroundStyle(.secondary)}
+        Section("Honda City RS · Hiệu chuẩn"){
+            if let f=freshFrame, (gps.kmh ?? 0)<1 {let key=profileKey;NavigationLink{CalibrationView(sample:f,onSave:{p in guard key==profileKey else{return};saveProfile(p)})}label:{Label("Hiệu chuẩn từ ảnh hiện tại",systemImage:"scope")}}
+            else {Text("Mở camera, đỗ xe và chờ ảnh AI để hiệu chuẩn.").font(.footnote).foregroundStyle(.secondary)}
+            if let p=profiles[profileKey] {Text(String(format:"Phạm vi %.1f–%.1f m · sai số mốc giữa %.2f m",p.marks[0].metres,p.marks[2].metres,p.residual)).font(.caption);Button("Xóa hiệu chuẩn nguồn này",role:.destructive){profiles.removeValue(forKey:profileKey);persistProfiles()}}
+            Toggle("Cảnh báo thử nghiệm",isOn:$experimentalWarning).disabled((gps.kmh ?? 0)>1);Text("Chỉ bật khi kiểm thử có hành khách. Không dùng cảnh báo để quyết định phanh.").font(.caption).foregroundStyle(.secondary);Text("Kích thước xe tham khảo 4,589 m × 1,748 m × 1,467 m (City RS bản 2023). Đo vị trí lắp camera thực tế; không suy ra từ chiều dài xe.").font(.footnote).foregroundStyle(.secondary)
+        }
+        Section("Nhật ký kiểm thử"){
+            Button{if log.recording {log.stop()}else{log.start();log.event("camera_status",["source":sourceName,"state":status])}}label:{Label(log.recording ? "Dừng và lưu nhật ký":"Bắt đầu ghi nhật ký",systemImage:log.recording ? "stop.circle":"record.circle")}
+            Text(log.message).font(.caption).foregroundStyle(.secondary)
+            if let url=log.latest,!log.recording {ShareLink(item:url){Label("Xuất nhật ký gần nhất",systemImage:"square.and.arrow.up")}}
+            if let f=freshFrame {Button{saveDiagnosticImage(f)}label:{Label("Lưu ảnh thử nghiệm hiện tại",systemImage:"camera")}}
+            if let url=diagnosticImage {ShareLink(item:url){Label("Chia sẻ ảnh thử nghiệm",systemImage:"photo")}}
+            Text("Lưu số đo, kết quả AI, nhiệt độ và lỗi kết nối trên máy; không tự lưu video, âm thanh, tọa độ hay URL camera. Ảnh chỉ lưu khi bạn chọn. Tối đa 2 MB mỗi phiên, 5 phiên.").font(.caption).foregroundStyle(.secondary)
+        }
+        Section("Cập nhật"){if let u=URL(string:"https://github.com/dgkh0534/LaneView_iOS/actions") {Link("Bản build trên GitHub",destination:u)};Text("Cài đè IPA bằng Sideloadly với cùng Apple ID và Bundle ID.").font(.caption).foregroundStyle(.secondary)}
+    }.navigationTitle("Thông tin").navigationBarTitleDisplayMode(.inline).toolbar{ToolbarItem(placement:.confirmationAction){Button("Xong"){showInfo=false}}}}}
+    private func saveDiagnosticImage(_ f:RoadFrame){
+        guard let data=UIImage(cgImage:f.image).jpegData(compressionQuality:0.85) else{return}
+        let url=FileManager.default.temporaryDirectory.appendingPathComponent("LaneView-test.jpg")
+        do {try data.write(to:url,options:.atomic);diagnosticImage=url}catch{diagnosticImage=nil}
+    }
+    private func canStart()->Bool {if ProcessInfo.processInfo.thermalState == .critical {thermalAlert=true;return false};return true}
+    private func startWiFi(automatic:Bool){
+        guard canStart() else{return}
+        let plan=SmartConnectPolicy.candidates(input:urlText,saved:UserDefaults.standard.string(forKey:"laneview.lastRTSP"),automatic:automatic,preferTCP:preferTCP,cache:rtspCache)
+        guard !plan.isEmpty else{urlError=true;settings=true;return}
+        urlError=false;lastAutomatic=automatic;stopAll();source = .wifi;activeURL="";selected=true;settings=false;gps.start();UIApplication.shared.isIdleTimerDisabled=true;rtsp.setEco(eco)
+        rtsp.onDiagnostic={ [weak log] event,values in log?.event(event,values) }
+        if autoLog && !log.recording {log.start()}
+        log.event("camera_start",["source":"JASSO","automatic":automatic,"candidates":plan.count,"view_only":viewOnly]);rtsp.start(plan,viewOnly:viewOnly,autoRecovery:autoRecovery)
+    }
+    private func startPhone(){guard canStart() else{return};stopAll();source = .phone;activeURL="";selected=true;gps.start();UIApplication.shared.isIdleTimerDisabled=true;camera.setEco(eco);if autoLog && !log.recording {log.start()};camera.start();log.event("camera_start",["source":"iPhone"])}
     private func releaseIdle(){gps.stop();UIApplication.shared.isIdleTimerDisabled=false}
-    private func stopAll(){selected=false;camera.stop();rtsp.stop();gps.stop();UIApplication.shared.isIdleTimerDisabled=false}
+    private func stopAll(){if busy{log.event("camera_stop",["source":sourceName])};selected=false;camera.stop();rtsp.stop();gps.stop();UIApplication.shared.isIdleTimerDisabled=false}
 }
 // Camera overlay uses exactly the same aspect-fit geometry as the preview.
 struct CameraDetectionOverlay:View {
@@ -91,7 +178,11 @@ struct RoadView:View {
                 let pad:CGFloat=14
                 let w=max(1,size.width-pad*2),h=max(1,size.height-pad*2)
                 func p(_ q:Point)->CGPoint {CGPoint(x:pad+q.x*w,y:pad+q.y*h)}
-                func trace(_ points:[Point])->Path {var path=Path();for (i,q) in points.enumerated(){if i==0{path.move(to:p(q))}else{path.addLine(to:p(q))}};return path}
+                func trace(_ points:[Point])->Path {
+                    var path=Path();guard let first=points.first else{return path};path.move(to:p(first))
+                    if points.count>2 {for i in 1..<(points.count-1) {let a=p(points[i]),b=p(points[i+1]);path.addQuadCurve(to:CGPoint(x:(a.x+b.x)/2,y:(a.y+b.y)/2),control:a)}}
+                    if let last=points.last {path.addLine(to:p(last))};return path
+                }
                 if let lane=f.lanes {
                     var area=Path();let points=lane.left+Array(lane.right.reversed())
                     for (i,q) in points.enumerated(){if i==0{area.move(to:p(q))}else{area.addLine(to:p(q))}};area.closeSubpath()
@@ -107,7 +198,7 @@ struct RoadView:View {
                     let r=CGRect(x:center.x-width/2,y:center.y-10,width:width,height:20)
                     ctx.fill(Path(roundedRect:r,cornerRadius:6),with:.color(Color(red:0.12,green:0.20,blue:0.24)))
                     ctx.stroke(Path(roundedRect:r,cornerRadius:6),with:.color(.white.opacity(0.8)),lineWidth:0.8)
-                    ctx.draw(Text(Image(systemName:"car.fill")).font(.system(size:12,weight:.medium)).foregroundColor(.white),at:center)
+                    ctx.draw(Text(Image(systemName:"car.fill")).font(.system(size:14,weight:.medium)).foregroundColor(.white),at:center)
                 }
             }
             if f.boxes.isEmpty && f.lanes==nil && f.partialLanes.isEmpty {Text("Chưa nhận diện được đối tượng").font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)}

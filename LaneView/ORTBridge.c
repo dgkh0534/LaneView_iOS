@@ -30,7 +30,10 @@ void *LVORTCreate(const char *path,char *error,size_t cap) {
     if(!h) {msg(error,cap,"Out of memory");return NULL;} h->api=api;
     if(failed(api,api->CreateEnv(ORT_LOGGING_LEVEL_WARNING,"LaneView",&h->env),error,cap)) goto fail;
     if(failed(api,api->CreateSessionOptions(&options),error,cap)) goto fail;
-    if(failed(api,api->SetIntraOpNumThreads(options,3),error,cap)) goto fail;
+    if(failed(api,api->SetIntraOpNumThreads(options,2),error,cap)) goto fail;
+    if(failed(api,api->SetInterOpNumThreads(options,1),error,cap)) goto fail;
+    if(failed(api,api->AddSessionConfigEntry(options,"session.intra_op.allow_spinning","0"),error,cap)) goto fail;
+    if(failed(api,api->AddSessionConfigEntry(options,"session.inter_op.allow_spinning","0"),error,cap)) goto fail;
     if(failed(api,api->CreateSession(h->env,path,options,&h->session),error,cap)) goto fail;
     if(failed(api,api->CreateCpuMemoryInfo(OrtArenaAllocator,OrtMemTypeDefault,&h->memory),error,cap)) goto fail;
     api->ReleaseSessionOptions(options);return h;

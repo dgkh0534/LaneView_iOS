@@ -1,0 +1,59 @@
+LaneView 5.0 field test candidate
+PASS: landscape letterbox
+PASS: portrait letterbox
+PASS: NMS and confidence
+PASS: invalid prediction
+PASS: no phantom lane
+PASS: synthetic perspective lane
+PASS: invalid lane shape
+PASS: RTSP valid URL
+PASS: reject HTTP
+PASS: reject absent host
+PASS: reference boundaries (not displayed live)
+PASS: fresh camera result
+PASS: stale camera result hidden
+PASS: future result rejected
+PASS: stale GPS hidden
+PASS: RTSP connection grace
+PASS: RTSP initial timeout
+PASS: RTSP reconnect grace after long playback
+PASS: RTSP loss timeout
+PASS: no partial traces on empty mask
+PASS: single boundary not promoted to lane pair
+PASS: one observed boundary retained
+PASS: partial invalid shape
+PASS: short noise rejected
+PASS: eco phone cap
+PASS: eco RTSP cap
+PASS: serious thermal throttle
+PASS: critical thermal pause
+PASS: adaptive inference duty cycle
+PASS: weak new target needs confirmation
+PASS: matched target smoothed
+PASS: missing target never held
+PASS: missing target resets confirmation
+PASS: strong observation visible immediately
+PASS: reset clears old camera history
+PASS: curved lane follow from near to far
+PASS: straight geometry accepted
+PASS: strong curve rejected for distance
+PASS: independent middle calibration check
+PASS: metric interpolation on synthetic ground
+PASS: no far extrapolation
+PASS: no near extrapolation
+PASS: off-axis vehicle rejected
+PASS: aspect mismatch rejected
+PASS: orientation mismatch rejected
+PASS: bad midpoint rejected
+PASS: invalid offset rejected
+PASS: in-lane contact distance
+PASS: no distance without lane pair
+PASS: no distance for weak target
+PASS: profile storage roundtrip
+
+51/51 pure Swift tests PASS (synthetic, Linux).
+Swift frontend syntax parse: PASS (all Swift source files, no Apple SDK typechecking).
+Ruby Podfile syntax: PASS.
+Project YAML / version / Bundle ID: PASS.
+App icon RGB 1024x1024: PASS.
+Xcode build, IPA signing, live iPhone, JASSO snapshots, real thermal/accuracy: NOT TESTED.

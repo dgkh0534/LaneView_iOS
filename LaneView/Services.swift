@@ -10,16 +10,16 @@ final class SpeedService: NSObject, ObservableObject, CLLocationManagerDelegate 
     private var timer: Timer?
     override init() {
         super.init(); manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.activityType = .automotiveNavigation
         manager.distanceFilter = kCLDistanceFilterNone
-        manager.pausesLocationUpdatesAutomatically = false
+        manager.pausesLocationUpdatesAutomatically = true
     }
     func start() {
         manager.requestWhenInUseAuthorization()
         timer?.invalidate(); timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            if self.lastFix.map({ !LivePolicy.fresh($0,at:Date(),limit:2) }) ?? true { self.kmh = nil; if self.manager.authorizationStatus == .authorizedWhenInUse || self.manager.authorizationStatus == .authorizedAlways { self.detail = "Đang chờ GPS" } }
+            if self.lastFix.map({ !LivePolicy.fresh($0,at:Date(),limit:2) }) ?? true { if self.kmh != nil {self.kmh = nil}; if self.manager.authorizationStatus == .authorizedWhenInUse || self.manager.authorizationStatus == .authorizedAlways { if self.detail != "Đang chờ GPS" {self.detail = "Đang chờ GPS"} } }
         }; updateAuthorization()
     }
     func stop() { timer?.invalidate(); timer = nil; manager.stopUpdatingLocation(); lastFix = nil; kmh = nil; detail = "GPS đã tắt" }
@@ -49,7 +49,7 @@ final class CameraService:NSObject,ObservableObject,AVCaptureVideoDataOutputSamp
     @Published private(set) var aiFailed=false
     @Published private(set) var aiStatus="Chờ camera"
     private let queue=DispatchQueue(label:"vn.laneview.capture")
-    private let inferenceQueue=DispatchQueue(label:"vn.laneview.inference",qos:.userInitiated)
+    private let inferenceQueue=DispatchQueue(label:"vn.laneview.inference",qos:.utility)
     private let output=AVCaptureVideoDataOutput()
     private var configured=false,requested=false,busy=false
     private var generation=0
@@ -59,6 +59,8 @@ final class CameraService:NSObject,ObservableObject,AVCaptureVideoDataOutputSamp
     private var angle:CGFloat=90
     private var lastSubmit=Date.distantPast
     private var retryAfter=Date.distantPast
+    private var eco=true, lastMillis=0.0
+    func setEco(_ value:Bool){queue.async{self.eco=value}}
     private var observers:[NSObjectProtocol]=[]
     override init(){super.init(); let center=NotificationCenter.default
         observers.append(center.addObserver(forName:AVCaptureSession.runtimeErrorNotification,object:session,queue:.main){[weak self] _ in self?.stop(message:"Lỗi camera · mở lại để thử")})
@@ -67,7 +69,7 @@ final class CameraService:NSObject,ObservableObject,AVCaptureVideoDataOutputSamp
     deinit {for o in observers {NotificationCenter.default.removeObserver(o)}}
     func start(){
         uiEpoch += 1; let epoch=uiEpoch; status="Đang mở camera…";frame=nil;aiFailed=false;opening=true;aiStatus="Đang chờ ảnh thật"
-        queue.async { self.requested=true; self.requestEpoch=epoch; self.retryAfter = .distantPast; self.generation += 1; let token=self.generation
+        queue.async { self.requested=true; self.requestEpoch=epoch; self.retryAfter = .distantPast; self.lastMillis=0; self.generation += 1; let token=self.generation
             AVCaptureDevice.requestAccess(for:.video){ allowed in self.queue.async {
                 guard self.requested,token==self.generation else{return}
                 guard allowed else{self.requested=false;self.report("Chưa cấp quyền camera",false,epoch);return}
@@ -77,23 +79,28 @@ final class CameraService:NSObject,ObservableObject,AVCaptureVideoDataOutputSamp
                     self.output.videoSettings=[kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA]
                     self.output.alwaysDiscardsLateVideoFrames=true
                     guard self.session.canAddInput(i),self.session.canAddOutput(self.output) else{self.session.commitConfiguration();self.requested=false;self.report("Không cấu hình được camera",false,epoch);return}
-                    self.session.addInput(i);self.session.addOutput(self.output);self.output.setSampleBufferDelegate(self,queue:self.queue);self.session.commitConfiguration();self.configured=true
+                    self.session.addInput(i);self.session.addOutput(self.output);
+                    if d.activeFormat.videoSupportedFrameRateRanges.contains(where:{$0.minFrameRate<=24 && $0.maxFrameRate>=24}), (try? d.lockForConfiguration()) != nil {
+                        d.activeVideoMinFrameDuration=CMTime(value:1,timescale:24);d.activeVideoMaxFrameDuration=CMTime(value:1,timescale:24);d.unlockForConfiguration()
+                    };self.output.setSampleBufferDelegate(self,queue:self.queue);self.session.commitConfiguration();self.configured=true
                 }
                 self.applyAngle(); if !self.session.isRunning {self.session.startRunning()};if !self.session.isRunning {self.requested=false};self.report(self.session.isRunning ? "Camera iPhone" : "Không mở được camera",self.session.isRunning,epoch)
             }}
         }
     }
-    func stop(message:String="Camera đang tắt") {uiEpoch += 1;frame=nil;opening=false;running=false;aiFailed=false;status=message;aiStatus="Chờ camera";queue.async{self.requested=false;self.generation+=1;if self.session.isRunning{self.session.stopRunning()}}}
+    func stop(message:String="Camera đang tắt") {uiEpoch += 1;frame=nil;opening=false;running=false;aiFailed=false;status=message;aiStatus="Chờ camera";queue.async{self.requested=false;self.generation+=1;if self.session.isRunning{self.session.stopRunning()};self.inferenceQueue.async{self.engine=nil}}}
     func rotate(_ value:CGFloat){queue.async{guard self.angle != value else{return};self.angle=value;if self.session.isRunning {self.generation+=1};self.applyAngle();DispatchQueue.main.async{self.frame=nil}}}
     private func applyAngle(){if let c=output.connection(with:.video),c.isVideoRotationAngleSupported(angle){c.videoRotationAngle=angle}}
     private func report(_ message:String,_ active:Bool,_ token:Int){DispatchQueue.main.async{guard self.uiEpoch==token else{return};self.status=message;self.running=active;self.opening=false}}
     func captureOutput(_ output:AVCaptureOutput,didOutput sampleBuffer:CMSampleBuffer,from connection:AVCaptureConnection){
-        let now=Date();guard requested,!busy,now>=retryAfter,now.timeIntervalSince(lastSubmit)>=0.10,let buffer=CMSampleBufferGetImageBuffer(sampleBuffer) else{return}
-        busy=true;lastSubmit=now;let token=generation;let epoch=requestEpoch
+        let now=Date(),info=ProcessInfo.processInfo
+        guard let interval=PowerBudget.interval(eco:eco || info.isLowPowerModeEnabled,thermal:info.thermalState.rawValue,millis:lastMillis,network:false),requested,!busy,now>=retryAfter,now.timeIntervalSince(lastSubmit)>=interval,let buffer=CMSampleBufferGetImageBuffer(sampleBuffer) else{return}
+        busy=true;lastSubmit=now;let token=generation;let epoch=requestEpoch;let orientation=Int(angle)
         inferenceQueue.async {
-            let result:Result<RoadFrame,Error>=Result{if self.engine==nil{self.engine=try RoadEngine()};return try self.engine!.analyze(buffer,captured:now)}
-            self.queue.async {self.busy=false;if case .failure=result {self.retryAfter=Date().addingTimeInterval(3)};guard self.requested,token==self.generation else{return}
-                DispatchQueue.main.async {guard self.running,self.uiEpoch==epoch else{return};switch result {case .success(let f):self.frame=f;self.aiFailed=false;self.aiStatus="Đã phân tích ảnh thật";case .failure:self.frame=nil;self.aiFailed=true;self.aiStatus="AI chưa khả dụng"}}
+            let result:Result<RoadFrame,Error>=Result{if self.engine==nil{self.engine=try RoadEngine()};return try self.engine!.analyze(buffer,captured:now,orientation:orientation)}
+            if case .failure=result {self.engine=nil}
+            self.queue.async {self.busy=false;if case .success(let f)=result {self.lastMillis=f.millis};if case .failure=result {self.retryAfter=Date().addingTimeInterval(3)};guard self.requested,token==self.generation else{return}
+                DispatchQueue.main.async {guard self.running,self.uiEpoch==epoch else{return};switch result {case .success(let f):self.frame=f;if self.aiFailed{self.aiFailed=false};if self.aiStatus != "Đã phân tích ảnh thật"{self.aiStatus="Đã phân tích ảnh thật"};case .failure(let error):self.frame=nil;if !self.aiFailed{self.aiFailed=true};self.aiStatus="AI chưa khả dụng (\((error as NSError).code))"}}
             }
         }
     }
@@ -107,5 +114,5 @@ struct CameraPreview:UIViewRepresentable {
         override func layoutSubviews(){super.layoutSubviews();let o=window?.windowScene?.interfaceOrientation ?? .portrait;let a:CGFloat=o == .landscapeLeft ? 0:o == .landscapeRight ? 180:90;if let c=videoLayer.connection,c.isVideoRotationAngleSupported(a){c.videoRotationAngle=a};onRotate?(a)}
     }
     func makeUIView(context:Context)->Preview {let v=Preview();v.videoLayer.session=service.session;v.videoLayer.videoGravity = .resizeAspect;v.onRotate={service.rotate($0)};return v}
-    func updateUIView(_ uiView:Preview,context:Context){uiView.setNeedsLayout()}
+    func updateUIView(_ uiView:Preview,context:Context){}
 }
