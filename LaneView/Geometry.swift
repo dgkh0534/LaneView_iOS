@@ -53,6 +53,37 @@ struct RoadGeometry {
         guard l.count>=7,let first=l.first,let last=l.last,last.y-first.y>=0.24,last.y>=0.78,let rf=r.first,let rl=r.last,rl.x-last.x>(rf.x-first.x)*1.05 else {return nil}
         return LanePair(left:l,right:r)
     }
+    // Partial image-space traces only. Never extrapolate or declare an ego lane.
+    static func partialTraces(_ raw:[Float], box:Letterbox, size:Int=320)->[[Point]] {
+        guard raw.count == size*size*2, box.x >= 0, box.y >= 0,
+              box.x+box.w <= size, box.y+box.h <= size else {return []}
+        let n=size*size
+        var rows:[[Double]]=[]
+        for step in 0...17 {
+            let ny=0.40+Double(step)*0.03, y=min(size-1,box.y+Int(ny*Double(box.h)))
+            var runs:[Double]=[]; var start:Int?=nil
+            for x in box.x...min(size,box.x+box.w) {
+                let active=x<box.x+box.w && raw[n+y*size+x].isFinite && raw[y*size+x].isFinite && raw[n+y*size+x]>raw[y*size+x]
+                if active {if start==nil {start=x}}
+                else if let a=start {if x-a<=max(2,Int(Double(box.w)*0.085)) {runs.append(box.normX(Double(a+x-1)/2))};start=nil}
+            }
+            rows.append(runs)
+        }
+        var output:[[Point]]=[]
+        for left in [true,false] {
+            var run:[Point]=[]
+            func finish(){if run.count>=5 {output.append(run)};run=[]}
+            for (step,values) in rows.enumerated() {
+                let candidates=values.filter{left ? $0<0.47 : $0>0.53}
+                let target=run.last?.x ?? 0.5
+                guard let x=candidates.min(by:{abs($0-target)<abs($1-target)}) else {finish();continue}
+                if let last=run.last,abs(x-last.x)>0.12 {finish()}
+                run.append(Point(x:x,y:0.40+Double(step)*0.03))
+            }
+            finish()
+        }
+        return output
+    }
     static func threshold(_ speed:Double)->Double? { guard speed.isFinite,speed>=60,speed<=120 else{return nil};return speed==60 ? 35 : speed<=80 ? 55 : speed<=100 ? 70 : 100 }
     static func validRTSP(_ input:String)->URL? { let text=input.trimmingCharacters(in:.whitespacesAndNewlines); guard let c=URLComponents(string:text),c.scheme?.lowercased()=="rtsp",let host=c.host,!host.isEmpty,c.port.map({(1...65535).contains($0)}) ?? true else{return nil};return c.url }
 }

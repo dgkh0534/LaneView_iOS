@@ -3,7 +3,7 @@ import CoreImage
 import CoreVideo
 import AVFoundation
 struct RoadFrame {
-    let boxes:[Detection]; let lanes:LanePair?; let millis:Double; let captured:Date; let aspect:Double
+    let boxes:[Detection]; let lanes:LanePair?; let partialLanes:[[Point]]; let millis:Double; let captured:Date; let aspect:Double
 }
 final class RoadEngine {
     private let handle:UnsafeMutableRawPointer
@@ -48,6 +48,7 @@ final class RoadEngine {
         let rawBoxes=Array(UnsafeBufferPointer(start:d,count:detCount))
         let rawLanes=Array(UnsafeBufferPointer(start:l,count:laneCount))
         guard rawBoxes.count%6==0,rawLanes.count==2*n else {throw NSError(domain:"LaneView.OutputShape",code:1)}
-        return RoadFrame(boxes:RoadGeometry.boxes(rawBoxes,box:box),lanes:RoadGeometry.lanes(rawLanes,box:box),millis:(CFAbsoluteTimeGetCurrent()-begin)*1000,captured:captured,aspect:Double(width)/Double(height))
+        let lanes=RoadGeometry.lanes(rawLanes,box:box)
+        return RoadFrame(boxes:RoadGeometry.boxes(rawBoxes,box:box),lanes:lanes,partialLanes:lanes == nil ? RoadGeometry.partialTraces(rawLanes,box:box) : [],millis:(CFAbsoluteTimeGetCurrent()-begin)*1000,captured:captured,aspect:Double(width)/Double(height))
     }
 }

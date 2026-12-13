@@ -1,0 +1,24 @@
+PASS: landscape letterbox
+PASS: portrait letterbox
+PASS: NMS and confidence
+PASS: invalid prediction
+PASS: no phantom lane
+PASS: synthetic perspective lane
+PASS: invalid lane shape
+PASS: RTSP valid URL
+PASS: reject HTTP
+PASS: reject absent host
+PASS: reference boundaries (not displayed live)
+PASS: fresh camera result
+PASS: stale camera result hidden
+PASS: future result rejected
+PASS: stale GPS hidden
+PASS: RTSP connection grace
+PASS: RTSP initial timeout
+PASS: RTSP reconnect grace after long playback
+PASS: RTSP loss timeout
+PASS: no partial traces on empty mask
+PASS: single boundary not promoted to lane pair
+PASS: one observed boundary retained
+PASS: partial invalid shape
+PASS: short noise rejected

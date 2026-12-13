@@ -23,3 +23,13 @@ check(!LivePolicy.timedOut(start:t,lastPlaying:nil,at:t.addingTimeInterval(14)),
 check(LivePolicy.timedOut(start:t,lastPlaying:nil,at:t.addingTimeInterval(15)),"RTSP initial timeout")
 check(!LivePolicy.timedOut(start:t,lastPlaying:t.addingTimeInterval(300),at:t.addingTimeInterval(310)),"RTSP reconnect grace after long playback")
 check(LivePolicy.timedOut(start:t,lastPlaying:t.addingTimeInterval(300),at:t.addingTimeInterval(315)),"RTSP loss timeout")
+
+check(RoadGeometry.partialTraces([Float](repeating:0,count:204800),box:wide).isEmpty,"no partial traces on empty mask")
+var oneSide=[Float](repeating:0,count:204800)
+for y in 0..<wide.h {let x=Int(140-70*Double(y)/Double(wide.h));for dx in -1...1{oneSide[102400+(y+wide.y)*320+x+dx]=1}}
+check(RoadGeometry.lanes(oneSide,box:wide)==nil,"single boundary not promoted to lane pair")
+check(RoadGeometry.partialTraces(oneSide,box:wide).count==1,"one observed boundary retained")
+check(RoadGeometry.partialTraces([1,2],box:wide).isEmpty,"partial invalid shape")
+var shortMask=[Float](repeating:0,count:204800)
+for y in 0..<10 {shortMask[102400+(wide.y+90+y)*320+100]=1}
+check(RoadGeometry.partialTraces(shortMask,box:wide).isEmpty,"short noise rejected")
