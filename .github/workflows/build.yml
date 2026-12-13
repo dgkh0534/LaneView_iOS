@@ -1,4 +1,4 @@
-﻿name: Build unsigned iOS IPA
+name: Build unsigned iOS IPA
 on:
   workflow_dispatch:
   push:
@@ -15,10 +15,17 @@ jobs:
       - run: brew install xcodegen
       - run: swiftc LaneView/Geometry.swift Tests/main.swift -o /tmp/laneview_tests && /tmp/laneview_tests
       - run: xcodegen generate
-      - run: pod install
+      - name: Prepare ONNX Runtime from Microsoft NuGet
+        run: |
+          set -o pipefail
+          bash Scripts/prepare_ort.sh 2>&1 | tee ort-setup.log
+      - name: Install CocoaPods
+        run: |
+          set -o pipefail
+          pod install 2>&1 | tee pods.log
       - run: |
           set -o pipefail
-          xcodebuild -workspace LaneView.xcworkspace -scheme LaneView -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+          xcodebuild -workspace LaneView.xcworkspace -scheme LaneView -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build 2>&1 | tee build.log
       - run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneView.app Payload/
@@ -33,5 +40,8 @@ jobs:
         if: always()
         with:
           name: build-log
-          path: build.log
-
+          path: |
+            ort-setup.log
+            pods.log
+            build.log
+          if-no-files-found: ignore

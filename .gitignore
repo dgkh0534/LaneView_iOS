@@ -5,3 +5,6 @@ Pods/
 *.xcodeproj
 Payload/
 *.ipa
+
+Vendor/
+*.log
