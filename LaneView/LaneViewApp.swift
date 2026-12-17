@@ -375,13 +375,7 @@ struct Dashboard:View {
                 .scaledToFit()
                 .frame(width:36,height:36)
                 .clipShape(RoundedRectangle(cornerRadius:8))
-            VStack(alignment:.leading,spacing:2) {
-                brandWordmark
-                Text(hudOnly ? "HUD · GPS" : mapOnly ? "BẢN ĐỒ · APPLE MAPS" : sourceName.uppercased())
-                    .font(.system(size:10,weight:.medium))
-                    .tracking(1.1)
-                    .foregroundStyle(.white.opacity(0.45))
-            }
+            brandWordmark
             Spacer()
             if showCamera {
                 Button(action:toggleHUD) {

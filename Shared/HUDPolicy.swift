@@ -80,3 +80,113 @@ enum WazeLinks {
         return nil
     }
 }
+
+/// Automotive-grade stationary drift suppression and adaptive EMA smoothing for GPS speed.
+/// Eliminates phantom 2–6 km/h indoor/parked drift while preserving instant response when driving.
+struct GPSSpeedFilter {
+    private(set) var isStationary: Bool = true
+    private var smoothedKmh: Double = 0
+    private var movingConfirmCount: Int = 0
+    private var slowConfirmCount: Int = 0
+
+    mutating func reset() {
+        isStationary = true
+        smoothedKmh = 0
+        movingConfirmCount = 0
+        slowConfirmCount = 0
+    }
+
+    mutating func update(
+        speedMs: Double,
+        speedAccuracy: Double,
+        horizontalAccuracy: Double,
+        courseAccuracy: Double,
+        distanceFromAnchor: Double?
+    ) -> Double {
+        guard speedMs.isFinite, speedAccuracy.isFinite, horizontalAccuracy.isFinite,
+              speedMs >= 0 else {
+            reset()
+            return 0
+        }
+
+        // Hard GNSS noise floor (< 2.0 km/h always snaps cleanly to 0).
+        if speedMs < 0.55 {
+            isStationary = true
+            smoothedKmh = 0
+            movingConfirmCount = 0
+            slowConfirmCount = 0
+            return 0
+        }
+
+        let rawKmh = speedMs * 3.6
+        let poorSignalToNoise = speedMs <= max(1.10, speedAccuracy * 1.45)
+        let weakIndoorFix = speedMs < 2.20 && horizontalAccuracy > 12.0
+        let wildCourse = speedMs < 1.95 && courseAccuracy >= 0 && courseAccuracy > 45.0
+        let noRealDisplacement: Bool
+        if let dist = distanceFromAnchor, dist.isFinite {
+            let minMove = max(4.0, horizontalAccuracy * 0.55)
+            noRealDisplacement = speedMs < 2.80 && dist < minMove
+        } else {
+            noRealDisplacement = false
+        }
+
+        if isStationary {
+            let isLikelyDrift = (speedMs < 1.65 && poorSignalToNoise) || weakIndoorFix || wildCourse || noRealDisplacement
+            if isLikelyDrift {
+                movingConfirmCount = 0
+                smoothedKmh = 0
+                return 0
+            }
+
+            // Immediate unlock on unmistakable driving fix (>= 11.5 km/h, tight fix, real displacement).
+            let strongDrive = speedMs >= 3.20 && speedAccuracy <= 1.0 && horizontalAccuracy <= 14.0 &&
+                (distanceFromAnchor.map { $0 >= 3.0 } ?? true)
+            if strongDrive {
+                isStationary = false
+                movingConfirmCount = 0
+                slowConfirmCount = 0
+                smoothedKmh = rawKmh
+                return smoothedKmh
+            }
+
+            // Require 2 consecutive clean moving fixes before breaking stationary lock.
+            movingConfirmCount += 1
+            if movingConfirmCount >= 2 {
+                isStationary = false
+                movingConfirmCount = 0
+                slowConfirmCount = 0
+                smoothedKmh = rawKmh
+                return smoothedKmh
+            }
+            smoothedKmh = 0
+            return 0
+        }
+
+        // Currently driving: detect clean stop at traffic lights / parking.
+        if speedMs < 0.65 {
+            isStationary = true
+            smoothedKmh = 0
+            movingConfirmCount = 0
+            slowConfirmCount = 0
+            return 0
+        }
+        if speedMs < 1.15 && speedMs <= speedAccuracy * 1.25 {
+            slowConfirmCount += 1
+            if slowConfirmCount >= 2 {
+                isStationary = true
+                smoothedKmh = 0
+                movingConfirmCount = 0
+                slowConfirmCount = 0
+                return 0
+            }
+        } else {
+            slowConfirmCount = 0
+        }
+
+        // Responsive EMA smoothing: fast during acceleration/braking, calm during steady cruise.
+        let delta = abs(rawKmh - smoothedKmh)
+        let alpha = delta >= 4.0 ? 0.72 : 0.45
+        smoothedKmh = smoothedKmh == 0 ? rawKmh : (smoothedKmh + alpha * (rawKmh - smoothedKmh))
+        return smoothedKmh
+    }
+}

@@ -10,11 +10,13 @@ final class SpeedService: NSObject, ObservableObject, CLLocationManagerDelegate 
     @Published private(set) var running = false
     private let manager = CLLocationManager()
     private var timer: Timer?
+    private var speedFilter = GPSSpeedFilter()
+    private var stationaryAnchor: CLLocation?
     var onUpdate: (() -> Void)?
 
     override init() {
         super.init(); manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         manager.activityType = .automotiveNavigation
         manager.distanceFilter = kCLDistanceFilterNone
         manager.pausesLocationUpdatesAutomatically = true
@@ -61,6 +63,8 @@ final class SpeedService: NSObject, ObservableObject, CLLocationManagerDelegate 
 
     private func invalidate(_ message: String) {
         let changed = kmh != nil || fixDate != nil || detail != message
+        speedFilter.reset()
+        stationaryAnchor = nil
         kmh = nil; fixDate = nil; detail = message
         if changed { onUpdate?() }
     }
@@ -103,8 +107,24 @@ final class SpeedService: NSObject, ObservableObject, CLLocationManagerDelegate 
                                  captured: l.timestamp, now: Date()) != nil else {
             invalidate("Tín hiệu GPS yếu"); return
         }
+        if speedFilter.isStationary && stationaryAnchor == nil {
+            stationaryAnchor = l
+        }
+        let distFromAnchor = stationaryAnchor.map { l.distance(from: $0) }
+        let filteredKmh = speedFilter.update(
+            speedMs: l.speed,
+            speedAccuracy: l.speedAccuracy,
+            horizontalAccuracy: l.horizontalAccuracy,
+            courseAccuracy: l.courseAccuracy,
+            distanceFromAnchor: distFromAnchor
+        )
+        if speedFilter.isStationary {
+            if stationaryAnchor == nil { stationaryAnchor = l }
+        } else {
+            stationaryAnchor = nil
+        }
         needsSettings = false
-        fixDate = l.timestamp; kmh = l.speed * 3.6; detail = "Tốc độ GPS"
+        fixDate = l.timestamp; kmh = filteredKmh; detail = "Tốc độ GPS"
         onUpdate?()
     }
 
