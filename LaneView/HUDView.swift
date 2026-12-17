@@ -21,7 +21,7 @@ struct DriverHUD: View {
     private var gpsSubtitle: String {
         guard speed != nil, let ts = speedTimestamp else { return gpsStatus }
         let timeText = ts.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
-        return "Tốc độ GPS · \(timeText)"
+        return timeText
     }
 
     private func openWaze() {
@@ -85,17 +85,11 @@ struct DriverHUD: View {
 
             Rectangle().fill(hairline).frame(height: 1)
 
-            // Asymmetric 2-column lead distance telemetry row
+            // Clean single-line lead distance row
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("XE PHÍA TRƯỚC")
-                        .font(.caption2.weight(.semibold))
-                        .tracking(1.2)
-                        .foregroundStyle(.white.opacity(0.48))
-                    Text(distance != nil ? "Khoảng cách ước tính" : cameraActive ? "Chưa đo" : "Camera chưa bật")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.66))
-                }
+                Text("Xe phía trước")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.62))
                 Spacer(minLength: 8)
                 HStack(alignment: .lastTextBaseline, spacing: 4) {
                     Text(distance.map { String($0) } ?? "—")
@@ -110,13 +104,6 @@ struct DriverHUD: View {
                 }
             }
             .padding(.vertical, 20)
-
-            if caution && distance != nil {
-                Text("Nên tăng khoảng cách")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.orange)
-                    .padding(.bottom, 14)
-            }
 
             if locationNeedsSettings || (enabled && liveActivityDenied) {
                 Rectangle().fill(hairline).frame(height: 1)

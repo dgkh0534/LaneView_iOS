@@ -150,6 +150,7 @@ final class CameraService:NSObject,ObservableObject,AVCaptureVideoDataOutputSamp
     @Published private(set) var opening=false
     @Published private(set) var aiFailed=false
     @Published private(set) var aiStatus="Chờ camera"
+    @Published private(set) var lensFOVDegrees:Double?=nil
     private let queue=DispatchQueue(label:"vn.laneview.capture")
     private let inferenceQueue=DispatchQueue(label:"vn.laneview.inference",qos:.utility)
     private let output=AVCaptureVideoDataOutput()
@@ -205,7 +206,7 @@ final class CameraService:NSObject,ObservableObject,AVCaptureVideoDataOutputSamp
                     activeSession.addInput(i);activeSession.addOutput(self.output);
                     if d.activeFormat.videoSupportedFrameRateRanges.contains(where:{$0.minFrameRate<=24 && $0.maxFrameRate>=24}), (try? d.lockForConfiguration()) != nil {
                         d.activeVideoMinFrameDuration=CMTime(value:1,timescale:24);d.activeVideoMaxFrameDuration=CMTime(value:1,timescale:24);d.unlockForConfiguration()
-                    };self.output.setSampleBufferDelegate(self,queue:self.queue);activeSession.commitConfiguration();self.configured=true
+                    };self.output.setSampleBufferDelegate(self,queue:self.queue);activeSession.commitConfiguration();self.configured=true;let fov=Double(d.activeFormat.videoFieldOfView);if fov.isFinite,(30...140).contains(fov){DispatchQueue.main.async{self.lensFOVDegrees=fov}}
                 }
                 self.applyAngle(); if !activeSession.isRunning {activeSession.startRunning()};if !activeSession.isRunning {self.requested=false};self.report(activeSession.isRunning ? "Camera iPhone" : "Không mở được camera",activeSession.isRunning,epoch)
             }}

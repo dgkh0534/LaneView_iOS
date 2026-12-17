@@ -21,6 +21,14 @@ struct Dashboard:View {
             case .camera: return "Camera"
             }
         }
+        var systemImage:String {
+            switch self {
+            case .hud: return "speedometer"
+            case .map: return "map"
+            case .adas: return "road.lanes"
+            case .camera: return "video"
+            }
+        }
     }
     @StateObject private var gps=SpeedService()
     @StateObject private var camera=CameraService()
@@ -39,6 +47,11 @@ struct Dashboard:View {
     @AppStorage("laneview.experimentalWarning") private var experimentalWarning=false
     @State private var diagnosticImage:URL?
     @State private var profiles:[String:RangeProfile] = (try? JSONDecoder().decode([String:RangeProfile].self,from:UserDefaults.standard.data(forKey:"laneview.rangeProfiles") ?? Data())) ?? [:]
+    @State private var autoProfiles:[String:AutoCalibProfile] = (try? JSONDecoder().decode([String:AutoCalibProfile].self,from:UserDefaults.standard.data(forKey:"laneview.autoCalibProfiles") ?? Data())) ?? [:]
+    @State private var autoCalib=AutoCalibrator()
+    @AppStorage("laneview.autoCalibEnabled") private var autoCalibEnabled=true
+    @AppStorage("laneview.autoCameraHeight") private var autoCameraHeight=1.25
+    @AppStorage("laneview.autoSetback") private var autoSetback=1.80
     @State private var thermalAlert=false
     @State private var activeURL=""
     @State private var copiedDiscoveryLog=false
@@ -61,10 +74,24 @@ struct Dashboard:View {
     private var latestFrame:RoadFrame? {source == .phone ? (camera.running ? camera.frame:nil):(rtsp.playing ? rtsp.frame:nil)}
     private func freshFrame(at now:Date)->RoadFrame? {latestFrame.flatMap{LivePolicy.fresh($0.captured,at:now,limit:1.5) ? $0:nil}}
     private var currentFreshFrame:RoadFrame? {freshFrame(at:Date())}
+    private func activeAutoProfile(for f:RoadFrame?)->AutoCalibProfile? {
+        guard let p=autoProfiles[profileKey] else{return nil}
+        if let f=f, (p.orientation != f.orientation || abs(f.aspect/p.aspect-1)>=0.03) { return nil }
+        return p
+    }
+    private func hasActiveCalibration(for f:RoadFrame?)->Bool {
+        profiles[profileKey]?.validation != nil || activeAutoProfile(for:f) != nil
+    }
     private func reading(_ f:RoadFrame?,at now:Date=Date())->RangeReading? {
         // Never compute calibrated metric distance from coasted/held targets or lanes.
-        guard let f=f,LivePolicy.fresh(f.captured,at:now,limit:1.5),!f.leadCoasted,!f.laneCoasted,source == .phone || rtsp.confirmedURL != nil,let p=profiles[profileKey] else{return nil}
-        return p.reading(boxes:f.boxes,lane:f.lanes,aspect:f.aspect,orientation:f.orientation)
+        guard let f=f,LivePolicy.fresh(f.captured,at:now,limit:1.5),!f.leadCoasted,!f.laneCoasted,source == .phone || rtsp.confirmedURL != nil else{return nil}
+        if let p=profiles[profileKey], p.validation != nil {
+            return p.reading(boxes:f.boxes,lane:f.lanes,aspect:f.aspect,orientation:f.orientation)
+        }
+        if let ap=activeAutoProfile(for:f) {
+            return ap.reading(boxes:f.boxes,lane:f.lanes,aspect:f.aspect,orientation:f.orientation)
+        }
+        return nil
     }
     private func estimated(_ f:RoadFrame?)->Double? {reading(f)?.metres}
     private var reference:Double? {guard gps.currentSpeed != nil,let speed=gps.kmh else{return nil};return RoadGeometry.threshold(speed)}
@@ -80,7 +107,23 @@ struct Dashboard:View {
         let now=Date()
         let frame=freshFrame(at:now), r=reading(frame,at:now)
         let ref=reference
-        let state=LaneActivity.ContentState(distance:r.map{Int($0.metres.rounded())},margin:r.map{Int(ceil($0.margin))},speed:speed,reference:ref.map{Int($0)},caution:r.map{v in ref.map{v.lower<$0} ?? false} ?? false,source:r==nil ? "GPS" : sourceName,captured:r==nil ? nil:frame?.captured,speedCaptured:gps.currentFixDate,statusNote:note)
+        let laneLive = frame?.lanes != nil
+        let leadLive = r != nil || (frame?.boxes.contains(where: { $0.score >= 0.55 && $0.center > 0.25 && $0.center < 0.75 }) ?? false)
+        let calibPct: Int? = (!hasActiveCalibration(for: frame) && autoCalibEnabled && active && autoCalib.progress > 0) ? Int((autoCalib.progress * 100).rounded()) : nil
+        let state=LaneActivity.ContentState(
+            distance:r.map{Int($0.metres.rounded())},
+            margin:r.map{Int(ceil($0.margin))},
+            speed:speed,
+            reference:ref.map{Int($0)},
+            caution:r.map{v in ref.map{v.lower<$0} ?? false} ?? false,
+            source:r==nil ? "GPS" : sourceName,
+            captured:(r != nil || laneLive || leadLive) ? frame?.captured : nil,
+            speedCaptured:gps.currentFixDate,
+            statusNote:note,
+            laneActive:laneLive,
+            leadPresent:leadLive,
+            calibProgress:calibPct
+        )
         companion.publish(state, force: force)
     }
     private func toggleHUD() {
@@ -95,9 +138,38 @@ struct Dashboard:View {
         gps.start(background: companion.enabled || keepBackground)
         publishCompanion(force: true)
     }
-    private func saveProfile(_ p:RangeProfile){profiles[profileKey]=p;persistProfiles();log.event("calibration_saved",["source":sourceName,"check_error_m":p.residual,"min_m":p.marks[0].metres,"max_m":p.marks[2].metres])}
+    private func saveProfile(_ p:RangeProfile){profiles[profileKey]=p;persistProfiles();autoCalib.reset();log.event("calibration_saved",["source":sourceName,"check_error_m":p.residual,"min_m":p.marks[0].metres,"max_m":p.marks[2].metres])}
     private func persistProfiles(){if let d=try? JSONEncoder().encode(profiles){UserDefaults.standard.set(d,forKey:"laneview.rangeProfiles")}}
-    private func recordFrame(){if let f=currentFreshFrame {if lastBackend != f.backend {lastBackend=f.backend;log.event("ai_backend",["backend":f.backend])};log.observation(f,source:sourceName,speed:gps.kmh,range:estimated(f))};publishCompanion()}
+    private func persistAutoProfiles(){if let d=try? JSONEncoder().encode(autoProfiles){UserDefaults.standard.set(d,forKey:"laneview.autoCalibProfiles")}}
+    private func updateAutoProfileGeometry(){
+        guard let existing=autoProfiles[profileKey] else{return}
+        autoProfiles[profileKey]=existing.updatedGeometry(cameraHeight:autoCameraHeight,setback:autoSetback)
+        persistAutoProfiles()
+    }
+    private func recordFrame(){
+        if let f=currentFreshFrame {
+            if lastBackend != f.backend {lastBackend=f.backend;log.event("ai_backend",["backend":f.backend])}
+            if autoCalibEnabled, profiles[profileKey]?.validation == nil, activeAutoProfile(for:f) == nil, (source == .phone || rtsp.confirmedURL != nil) {
+                if let done=autoCalib.observe(
+                    lane:f.lanes,
+                    coasted:f.laneCoasted || f.leadCoasted,
+                    speedKmh:gps.kmh,
+                    aspect:f.aspect,
+                    orientation:f.orientation,
+                    source:source.rawValue,
+                    cameraHeight:autoCameraHeight,
+                    setback:autoSetback,
+                    deviceLongEdgeFOVDeg:source == .phone ? camera.lensFOVDegrees : nil
+                ) {
+                    autoProfiles[profileKey]=done
+                    persistAutoProfiles()
+                    log.event("auto_calibration_saved",["source":sourceName,"horizon":done.horizon,"mad":done.horizonMAD])
+                }
+            }
+            log.observation(f,source:sourceName,speed:gps.kmh,range:estimated(f))
+        }
+        publishCompanion()
+    }
 
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -129,9 +201,9 @@ struct Dashboard:View {
                 let evalTime = active ? freshnessTick : Date()
                 let frame=freshFrame(at:evalTime)
                 ScrollView { VStack(alignment:.leading,spacing:18){
-                    VStack(alignment:.leading,spacing:14) {
+                    VStack(alignment:.leading,spacing:12) {
                         header
-                        modeTabs
+                        Rectangle().fill(hairlineColor).frame(height:1)
                     }
                     if !companion.enabled && companion.message.hasPrefix("Không") {
                         Text(companion.message).font(.caption).foregroundStyle(.orange)
@@ -249,6 +321,9 @@ struct Dashboard:View {
         .onChange(of:gps.fixDate){_,_ in publishCompanion()}
         .onChange(of:gps.detail){_,_ in publishCompanion()}
         .onChange(of:eco){_,v in camera.setEco(v);rtsp.setEco(v)}
+        .onChange(of:source){_,_ in autoCalib.reset()}
+        .onChange(of:autoCameraHeight){_,_ in updateAutoProfileGeometry()}
+        .onChange(of:autoSetback){_,_ in updateAutoProfileGeometry()}
         .onChange(of:camera.frame?.captured){_,_ in recordFrame()}
         .onChange(of:rtsp.frame?.captured){_,_ in recordFrame()}
         .onChange(of:camera.aiStatus){_,v in if source == .phone {log.event("ai_status",["source":"iPhone","state":v])}}
@@ -301,68 +376,73 @@ struct Dashboard:View {
         .onDisappear{autoHealingWiFi=false;discovery.cancel();stopAll();gps.onUpdate=nil;companion.onEnded=nil}
     }
     private var modeTabs:some View {
-        VStack(spacing:0) {
-            HStack(spacing:0) {
-                ForEach(ViewMode.allCases,id:\.rawValue) { item in
-                    let isSelected = (mode == item)
-                    Button {
-                        var transaction=Transaction(animation:nil)
-                        transaction.disablesAnimations=true
-                        withTransaction(transaction){mode = item}
-                    } label: {
-                        VStack(spacing:9) {
-                            Text(item.title)
-                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.46))
-                                .lineLimit(1)
-                            Rectangle()
-                                .fill(isSelected ? Color.white : Color.clear)
-                                .frame(height:2)
-                        }
-                        .frame(maxWidth:.infinity)
-                        .contentShape(Rectangle())
+        HStack(spacing:0) {
+            ForEach(ViewMode.allCases,id:\.rawValue) { item in
+                let isSelected = (mode == item)
+                Button {
+                    var transaction=Transaction(animation:nil)
+                    transaction.disablesAnimations=true
+                    withTransaction(transaction){mode = item}
+                } label: {
+                    VStack(spacing:6) {
+                        Rectangle()
+                            .fill(isSelected ? Color.white : Color.clear)
+                            .frame(width:32,height:2)
+                        Image(systemName:item.systemImage)
+                            .font(.system(size:16,weight:isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.42))
+                        Text(item.title)
+                            .font(.system(size:11,weight:isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.46))
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.bottom,4)
+                    .frame(maxWidth:.infinity)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
-            Rectangle().fill(hairlineColor).frame(height:1)
         }
     }
     private var bottomBar:some View {
-        VStack(spacing:10) {
-            if showCamera { controls }
-            renewalFooter
+        VStack(spacing:0) {
+            if showCamera {
+                controls
+                    .padding(.horizontal,20)
+                    .padding(.top,12)
+                    .padding(.bottom,10)
+                Rectangle().fill(hairlineColor).frame(height:1)
+            }
+            modeTabs
+                .padding(.horizontal,8)
+                .padding(.bottom,4)
         }
-        .padding(.horizontal,20)
-        .padding(.top,showCamera ? 12 : 8)
-        .padding(.bottom,6)
         .background { obsidianBg.ignoresSafeArea(edges:.bottom) }
         .overlay(alignment:.top) {
             Rectangle().fill(hairlineColor).frame(height:1)
         }
         .fixedSize(horizontal:false,vertical:true)
     }
-    private var renewalFooter:some View {
+    private var renewalInfoRow:some View {
         TimelineView(.periodic(from:.now,by:30)) { tick in
             let urgent=signingExpiry.map{SigningExpiry.shouldRenew(until:$0,now:tick.date)} ?? false
-            HStack(spacing:6) {
-                if urgent {
-                    Circle().fill(Color.orange).frame(width:5,height:5)
-                }
+            HStack {
+                Text("Hạn ký Sideloadly")
+                    .font(.subheadline)
+                Spacer()
                 if let expiry=signingExpiry {
                     let daysText = SigningExpiry.remainingDays(until:expiry,now:tick.date)
                     Text(urgent ? "\(daysText) · Cắm cáp gia hạn" : daysText)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(urgent ? Color.orange : Color.white.opacity(0.48))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(urgent ? Color.orange : .secondary)
                         .monospacedDigit()
                 } else {
-                    Text("Hết hạn ký: Không xác định")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.42))
+                    Text("Không xác định")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(.vertical,2)
-            .frame(maxWidth:.infinity)
-            .accessibilityElement(children:.combine)
         }
     }
     private var brandWordmark:some View {
@@ -396,10 +476,16 @@ struct Dashboard:View {
                 .accessibilityLabel(companion.hudActive ? "Tắt HUD" : "Bật HUD")
             }
             Button{showInfo=true} label: {
+                let urgent = signingExpiry.map { SigningExpiry.shouldRenew(until: $0, now: Date()) } ?? false
                 Image(systemName:"info.circle")
                     .font(.system(size:18,weight:.regular))
                     .foregroundStyle(.white.opacity(0.68))
                     .frame(width:30,height:30)
+                    .overlay(alignment:.topTrailing) {
+                        if urgent {
+                            Circle().fill(Color.orange).frame(width:6,height:6).offset(x:-2,y:3)
+                        }
+                    }
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Thông tin")
@@ -490,12 +576,12 @@ struct Dashboard:View {
                 .clipShape(RoundedRectangle(cornerRadius:8))
                 .overlay { RoundedRectangle(cornerRadius:8).strokeBorder(hairlineColor,lineWidth:1) }
             Rectangle().fill(hairlineColor).frame(height:1)
-            // Asymmetric 2-column open typographic readout (no boxed metric tiles)
-            HStack(alignment:.top,spacing:0) {
-                telemetryColumn(title:"TỐC ĐỘ GPS",value:gps.currentSpeed.map{String($0)} ?? "—",unit:"km/h",alignment:.leading)
+            // Clean 2-column numeric readout (units km/h and m are self-explanatory, no caption clutter)
+            HStack(alignment:.center,spacing:0) {
+                telemetryValue(value:gps.currentSpeed.map{String($0)} ?? "—",unit:"km/h",alignment:.leading,accessibilityName:"Tốc độ GPS")
                     .frame(maxWidth:.infinity,alignment:.leading)
-                Rectangle().fill(hairlineColor).frame(width:1,height:48).padding(.horizontal,16)
-                telemetryColumn(title:"KHOẢNG CÁCH",value:range.map{String(Int($0.metres.rounded()))} ?? "—",unit:"m",alignment:.trailing)
+                Rectangle().fill(hairlineColor).frame(width:1,height:34).padding(.horizontal,16)
+                telemetryValue(value:range.map{String(Int($0.metres.rounded()))} ?? "—",unit:"m",alignment:.trailing,accessibilityName:"Khoảng cách")
                     .frame(width:132,alignment:.trailing)
                     .accessibilityHint("Số đo thử nghiệm, không dùng để quyết định phanh")
             }
@@ -509,37 +595,56 @@ struct Dashboard:View {
                 .font(.subheadline)
                 .accessibilityHint("Theo tốc độ trong điều kiện thuận lợi; biển báo và điều kiện thực tế được ưu tiên")
             }
-            if range==nil && active {
-                Text(profiles[profileKey]?.validation == nil ? "Cần hiệu chuẩn" : "Chưa đo được khoảng cách")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.48))
+            if range==nil && active && !hasActiveCalibration(for:frame) {
+                if autoCalibEnabled && autoCalib.progress > 0 {
+                    HStack(spacing:10) {
+                        Text("Tự hiệu chuẩn")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.56))
+                            .lineLimit(1)
+                        GeometryReader { bar in
+                            ZStack(alignment:.leading) {
+                                Capsule().fill(Color.white.opacity(0.12))
+                                Capsule().fill(mint)
+                                    .frame(width:max(3,bar.size.width*CGFloat(autoCalib.progress)))
+                            }
+                        }
+                        .frame(height:3)
+                        Text("\(Int((autoCalib.progress*100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.76))
+                    }
+                    .frame(height:18)
+                } else {
+                    Text(autoCalibEnabled ? autoCalib.lastHint : "Chưa hiệu chuẩn")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.48))
+                        .lineLimit(1)
+                }
             }
         }
         .frame(maxWidth:.infinity,alignment:.leading)
     }
-    private func telemetryColumn(title:String,value:String,unit:String,alignment:HorizontalAlignment)->some View {
-        VStack(alignment:alignment,spacing:4) {
-            Text(title)
-                .font(.caption2.weight(.semibold))
-                .tracking(1.0)
-                .foregroundStyle(.white.opacity(0.45))
+    private func telemetryValue(value:String,unit:String,alignment:HorizontalAlignment,accessibilityName:String)->some View {
+        HStack(alignment:.lastTextBaseline,spacing:5) {
+            if alignment == .trailing { Spacer(minLength:0) }
+            Text(value)
+                .font(.system(size:32,weight:.medium,design:.default))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .minimumScaleFactor(0.6)
                 .lineLimit(1)
-            HStack(alignment:.lastTextBaseline,spacing:4) {
-                Text(value)
-                    .font(.system(size:32,weight:.medium,design:.default))
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-                    .minimumScaleFactor(0.6)
-                    .lineLimit(1)
-                    .foregroundStyle(.white)
-                    .animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:value)
-                if !unit.isEmpty {
-                    Text(unit)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.48))
-                }
+                .foregroundStyle(.white)
+                .animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:value)
+            if !unit.isEmpty {
+                Text(unit)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.48))
             }
+            if alignment == .leading { Spacer(minLength:0) }
         }
+        .accessibilityElement(children:.combine)
+        .accessibilityLabel("\(accessibilityName) \(value) \(unit)")
     }
     private var controls:some View {
         GeometryReader { rowGeo in
@@ -644,16 +749,65 @@ struct Dashboard:View {
     }.navigationTitle("Nguồn camera").toolbar{ToolbarItem(placement:.confirmationAction){Button("Xong"){settings=false}}}}}
     private var infoSheet:some View {NavigationStack {List {
         Section {VStack(spacing:9){Image("BrandIcon").resizable().scaledToFit().frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:20));HondaSensingWordmark(height:16);Text("\(appVersion) · HUD").font(.caption).foregroundStyle(.secondary);Text("dgkh05").font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity).padding(.vertical,8)}
-        Section("Giới thiệu"){Text("LaneView hỗ trợ quan sát tốc độ GPS, bản đồ Apple Maps trên iPhone, làn đường và phương tiện bằng camera iPhone hoặc JASSO.").font(.subheadline);Text("Không thay thế quan sát của người lái, Honda SENSING hoặc hệ thống an toàn được chứng nhận. Chỉ thao tác khi xe đỗ.").font(.footnote).foregroundStyle(.secondary)}
+        Section("Giới thiệu"){renewalInfoRow;Text("LaneView hỗ trợ quan sát tốc độ GPS, bản đồ Apple Maps trên iPhone, làn đường và phương tiện bằng camera iPhone hoặc JASSO.").font(.subheadline);Text("Không thay thế quan sát của người lái, Honda SENSING hoặc hệ thống an toàn được chứng nhận. Chỉ thao tác khi xe đỗ.").font(.footnote).foregroundStyle(.secondary)}
         Section("Chạy nền & CarPlay"){Toggle("Chạy nền khi thoát màn hình chính",isOn:$keepBackground);Text("Khi bật, GPS và Live Activity HUD vẫn chạy nền lúc thoát ra màn hình chính hoặc mở Waze; camera iPhone/JASSO tạm nghỉ theo giới hạn iOS rồi tự mở lại khi quay về LaneView. Để hiện trên CarPlay: vào Cài đặt → Cài đặt chung → CarPlay → chọn xe → bật Tiện ích (thêm LaneView HUD) và Hoạt động trực tiếp, sau đó bấm Bật HUD trong ứng dụng.");Text(companion.message).font(.caption);Text(lastBackend).font(.caption)}
         Section("Hiệu năng"){Toggle("Ưu tiên mát máy",isOn:$eco);Text("\(thermalState == .nominal ? "Nhiệt độ bình thường" : thermalState == .fair ? "Máy đang ấm" : "Đang giới hạn tải")").font(.caption).foregroundStyle(.secondary)}
         Section("Honda City RS · Hiệu chuẩn"){
-            Text("Mức tối thiểu tính theo tốc độ trong điều kiện thuận lợi. Tuân thủ biển báo và tăng khoảng cách khi đường xấu. Số đo và phần dự phòng chỉ là thử nghiệm, không bảo đảm độ chính xác hay dùng để quyết định phanh.").font(.footnote).foregroundStyle(.secondary)
-            if let r=reading(currentFreshFrame){Text("Dự phòng thử nghiệm: \(Int(ceil(r.margin))) m").font(.caption).foregroundStyle(.secondary)}
-            if let f=currentFreshFrame, (gps.currentSpeed ?? 0)<1 {let key=profileKey;NavigationLink{CalibrationView(sample:f,onSave:{p in guard key==profileKey else{return};saveProfile(p)})}label:{Label("Hiệu chuẩn từ ảnh hiện tại",systemImage:"scope")}}
-            else {Text("Mở camera, đỗ xe và chờ ảnh AI để hiệu chuẩn.").font(.footnote).foregroundStyle(.secondary)}
-            if let p=profiles[profileKey] {Text(String(format:"Phạm vi %.1f–%.1f m · sai số mốc giữa %.2f m",p.marks[0].metres,p.marks[2].metres,p.residual)).font(.caption);Text(p.validation == nil ? "Hồ sơ cũ · cần hiệu chuẩn lại 6 mốc" : "Đã kiểm tra mốc đất · chưa kiểm định xe thật").font(.caption);Button("Xóa hiệu chuẩn nguồn này",role:.destructive){profiles.removeValue(forKey:profileKey);persistProfiles()}}
-            Toggle("Cảnh báo thử nghiệm",isOn:$experimentalWarning).disabled((gps.currentSpeed ?? 0)>1);Text("Chỉ bật khi kiểm thử có hành khách. Không dùng cảnh báo để quyết định phanh.").font(.caption).foregroundStyle(.secondary);Text("Kích thước xe tham khảo 4,589 m × 1,748 m × 1,467 m (City RS bản 2023). Đo vị trí lắp camera thực tế; không suy ra từ chiều dài xe.").font(.footnote).foregroundStyle(.secondary)
+            Toggle("Tự hiệu chuẩn khi chạy",isOn:$autoCalibEnabled)
+            if autoCalibEnabled {
+                Stepper(value:$autoCameraHeight,in:0.90...2.20,step:0.05) {
+                    HStack {
+                        Text("Độ cao camera")
+                        Spacer()
+                        Text(String(format:"%.2f m",autoCameraHeight)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                Stepper(value:$autoSetback,in:0.50...3.00,step:0.10) {
+                    HStack {
+                        Text("Lùi tới cản trước")
+                        Spacer()
+                        Text(String(format:"%.1f m",autoSetback)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let p=profiles[profileKey], p.validation != nil {
+                HStack {
+                    Text("Trạng thái")
+                    Spacer()
+                    Text(String(format:"6 mốc · %.0f–%.0f m",p.marks[0].metres,p.marks[2].metres)).foregroundStyle(.secondary)
+                }.font(.subheadline)
+            } else if let ap=autoProfiles[profileKey] {
+                HStack {
+                    Text("Trạng thái")
+                    Spacer()
+                    Text("Tự hiệu chuẩn · chân trời \(Int((ap.horizon*100).rounded()))%").foregroundStyle(.secondary)
+                }.font(.subheadline)
+            } else if autoCalibEnabled && autoCalib.progress > 0 {
+                HStack {
+                    Text("Trạng thái")
+                    Spacer()
+                    Text("Đang gom làn · \(Int((autoCalib.progress*100).rounded()))%").foregroundStyle(.secondary)
+                }.font(.subheadline)
+            } else {
+                HStack {
+                    Text("Trạng thái")
+                    Spacer()
+                    Text("Chưa hiệu chuẩn").foregroundStyle(.secondary)
+                }.font(.subheadline)
+            }
+            if let f=currentFreshFrame, (gps.currentSpeed ?? 0)<1 {
+                let key=profileKey
+                NavigationLink{CalibrationView(sample:f,onSave:{p in guard key==profileKey else{return};saveProfile(p)})}label:{Label("Hiệu chuẩn thủ công (6 mốc)",systemImage:"scope")}
+            }
+            if autoProfiles[profileKey] != nil || profiles[profileKey] != nil || autoCalib.progress > 0 {
+                Button("Hiệu chuẩn lại nguồn này",role:.destructive){
+                    profiles.removeValue(forKey:profileKey);persistProfiles()
+                    autoProfiles.removeValue(forKey:profileKey);persistAutoProfiles()
+                    autoCalib.reset()
+                }
+            }
+            Toggle("Cảnh báo thử nghiệm",isOn:$experimentalWarning).disabled((gps.currentSpeed ?? 0)>1)
+            Text("Tự hiệu chuẩn gom đường chân trời khi chạy thẳng >15 km/h; kết quả là ước lượng tham khảo, không thay thế quan sát hay phanh. Hiệu chuẩn 6 mốc bằng thước sẽ luôn được ưu tiên nếu có.").font(.footnote).foregroundStyle(.secondary)
         }
         Section("Nhật ký kiểm thử"){
             Button{if log.recording {log.stop()}else{log.start();log.event("camera_status",["source":sourceName,"state":status])}}label:{Label(log.recording ? "Dừng và lưu nhật ký":"Bắt đầu ghi nhật ký",systemImage:log.recording ? "stop.circle":"record.circle")}
