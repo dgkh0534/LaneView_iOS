@@ -6,10 +6,22 @@ import WidgetKit
 
 private let mint=Color(red:0.65,green:0.92,blue:0.82)
 private let sensingBlue=Color(red:0.42,green:0.82,blue:1.0)
+private let obsidianBg=Color(red:0.035,green:0.04,blue:0.048)
+private let hairlineColor=Color.white.opacity(0.11)
 @main struct LaneViewApp:App {var body:some Scene {WindowGroup {Dashboard().preferredColorScheme(.dark)}}}
 struct Dashboard:View {
     enum Source:String {case phone, wifi}
-    enum ViewMode:Int {case hud = 0, map = 1, adas = 2, camera = 3}
+    enum ViewMode:Int, CaseIterable {
+        case hud = 0, map = 1, adas = 2, camera = 3
+        var title:String {
+            switch self {
+            case .hud: return "HUD"
+            case .map: return "Bản đồ"
+            case .adas: return "ADAS"
+            case .camera: return "Camera"
+            }
+        }
+    }
     @StateObject private var gps=SpeedService()
     @StateObject private var camera=CameraService()
     @StateObject private var rtsp=RTSPService()
@@ -116,26 +128,13 @@ struct Dashboard:View {
                 let landscape=geo.size.width>geo.size.height
                 let evalTime = active ? freshnessTick : Date()
                 let frame=freshFrame(at:evalTime)
-                ScrollView { VStack(alignment:.leading,spacing:14){
-                    header
-                    Picker("Chế độ xem",selection:Binding(get:{mode.rawValue},set:{raw in
-                        var transaction=Transaction(animation:nil)
-                        transaction.disablesAnimations=true
-                        withTransaction(transaction){mode = ViewMode(rawValue:raw) ?? .hud}
-                    })) {
-                        Text("HUD").tag(ViewMode.hud.rawValue)
-                        Text("Bản đồ").tag(ViewMode.map.rawValue)
-                        Text("ADAS").tag(ViewMode.adas.rawValue)
-                        Text("Camera").tag(ViewMode.camera.rawValue)
-                    }.pickerStyle(.segmented)
+                ScrollView { VStack(alignment:.leading,spacing:18){
+                    VStack(alignment:.leading,spacing:14) {
+                        header
+                        modeTabs
+                    }
                     if !companion.enabled && companion.message.hasPrefix("Không") {
                         Text(companion.message).font(.caption).foregroundStyle(.orange)
-                    }
-                    if showCamera {
-                        Button(action:toggleHUD) {
-                            Label(companion.hudActive ? "Tắt HUD" : "Bật HUD",systemImage:"speedometer")
-                                .font(.caption.weight(.semibold))
-                        }.buttonStyle(.glass).foregroundStyle(.white)
                     }
                     if hudOnly {
                         let r=reading(frame,at:evalTime)
@@ -183,12 +182,12 @@ struct Dashboard:View {
                             .accessibilityHidden(mode != .camera)
                         if showCamera { adasPanel(height:adasOnly ? max(240,min(460,geo.size.height*0.56)) : sideBySide ? max(145,geo.size.height-230) : max(150,min(220,geo.size.height*0.26)),frame:frame) }
                     }.frame(height:showCamera ? nil : 0,alignment:.top).clipped()
-                }.padding(.horizontal,16).padding(.top,8).padding(.bottom,12)}
+                }.padding(.horizontal,20).padding(.top,10).padding(.bottom,16)}
                     .scrollIndicators(.hidden)
                     .clipped()
             }.frame(maxWidth:.infinity,maxHeight:.infinity).clipped()
             bottomBar
-        }.background { Color(red:0.045,green:0.06,blue:0.075).ignoresSafeArea() }
+        }.background { obsidianBg.ignoresSafeArea() }
         .sheet(isPresented:$settings){sourceSheet.presentationDetents([.medium,.large]).presentationDragIndicator(.visible)}
         .sheet(isPresented:$showInfo){infoSheet}
         .alert("iPhone quá nóng",isPresented:$thermalAlert){Button("OK",role:.cancel){}}message:{Text("HUD, camera và AI đã dừng. Để iPhone nguội rồi mở lại khi xe đỗ.")}
@@ -301,86 +300,291 @@ struct Dashboard:View {
         .onChange(of:rtsp.active){_,active in if !active && source == .wifi && !rtsp.active && !discovery.scanning && !autoHealingWiFi {if UIApplication.shared.applicationState == .active { userStartedCamera = false }; releaseIdle()}}
         .onDisappear{autoHealingWiFi=false;discovery.cancel();stopAll();gps.onUpdate=nil;companion.onEnded=nil}
     }
+    private var modeTabs:some View {
+        VStack(spacing:0) {
+            HStack(spacing:0) {
+                ForEach(ViewMode.allCases,id:\.rawValue) { item in
+                    let isSelected = (mode == item)
+                    Button {
+                        var transaction=Transaction(animation:nil)
+                        transaction.disablesAnimations=true
+                        withTransaction(transaction){mode = item}
+                    } label: {
+                        VStack(spacing:9) {
+                            Text(item.title)
+                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.46))
+                                .lineLimit(1)
+                            Rectangle()
+                                .fill(isSelected ? Color.white : Color.clear)
+                                .frame(height:2)
+                        }
+                        .frame(maxWidth:.infinity)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Rectangle().fill(hairlineColor).frame(height:1)
+        }
+    }
     private var bottomBar:some View {
-        VStack(spacing:8) {
+        VStack(spacing:10) {
             if showCamera { controls }
             renewalFooter
         }
-        .padding(.horizontal,16)
-        .padding(.top,showCamera ? 8 : 6)
-        .padding(.bottom,4)
-        .background {
-            Rectangle().fill(Color(red:0.045,green:0.06,blue:0.075))
-                .overlay { if showCamera { Rectangle().fill(.regularMaterial) } }
-                .ignoresSafeArea(edges:.bottom)
-        }
+        .padding(.horizontal,20)
+        .padding(.top,showCamera ? 12 : 8)
+        .padding(.bottom,6)
+        .background { obsidianBg.ignoresSafeArea(edges:.bottom) }
         .overlay(alignment:.top) {
-            if showCamera { Rectangle().fill(.white.opacity(0.08)).frame(height:1) }
+            Rectangle().fill(hairlineColor).frame(height:1)
         }
         .fixedSize(horizontal:false,vertical:true)
     }
     private var renewalFooter:some View {
         TimelineView(.periodic(from:.now,by:30)) { tick in
             let urgent=signingExpiry.map{SigningExpiry.shouldRenew(until:$0,now:tick.date)} ?? false
-            HStack(spacing:7) {
-                Image(systemName:urgent ? "clock.badge.exclamationmark" : "clock")
-                    .font(.caption)
-                    .foregroundStyle(urgent ? Color.orange : Color.white.opacity(0.55))
+            HStack(spacing:6) {
+                if urgent {
+                    Circle().fill(Color.orange).frame(width:5,height:5)
+                }
                 if let expiry=signingExpiry {
                     let daysText = SigningExpiry.remainingDays(until:expiry,now:tick.date)
                     Text(urgent ? "\(daysText) · Cắm cáp gia hạn" : daysText)
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(urgent ? Color.orange : Color.white.opacity(0.66))
+                        .foregroundStyle(urgent ? Color.orange : Color.white.opacity(0.48))
                         .monospacedDigit()
                 } else {
                     Text("Hết hạn ký: Không xác định")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.58))
+                        .font(.caption2).foregroundStyle(.white.opacity(0.42))
                 }
             }
-            .padding(.vertical,4)
+            .padding(.vertical,2)
             .frame(maxWidth:.infinity)
             .accessibilityElement(children:.combine)
         }
     }
-    private var brandWordmark:some View {HStack(spacing:0){Text("LANE").font(.system(size:19,weight:.bold,design:.default)).fontWidth(.expanded).italic().tracking(0.8).foregroundStyle(.white);Text("VIEW").font(.system(size:19,weight:.light,design:.default)).fontWidth(.expanded).italic().tracking(1.1).foregroundStyle(sensingBlue)}.accessibilityElement(children:.combine).accessibilityLabel("LaneView")}
-    private var header:some View {HStack(spacing:11){Image("BrandIcon").resizable().scaledToFit().frame(width:46,height:46).clipShape(RoundedRectangle(cornerRadius:13));VStack(alignment:.leading,spacing:2){brandWordmark;Text(hudOnly ? "HUD · GPS" : mapOnly ? "Bản đồ · Apple Maps" : sourceName).font(.caption).foregroundStyle(.secondary)};Spacer();Button{showInfo=true}label:{Image(systemName:"info").font(.headline).frame(width:28,height:28)}.buttonStyle(.glass).foregroundStyle(.white).accessibilityLabel("Thông tin")}}
-    private func cameraPanel(height:CGFloat,frame:RoadFrame?)->some View {VStack(alignment:.leading,spacing:10){
-        HStack {
-            Label("Camera",systemImage:"video").font(.headline)
+    private var brandWordmark:some View {
+        HondaSensingWordmark(height:13)
+    }
+    private var header:some View {
+        HStack(spacing:11) {
+            Image("BrandIcon")
+                .resizable()
+                .scaledToFit()
+                .frame(width:36,height:36)
+                .clipShape(RoundedRectangle(cornerRadius:8))
+            VStack(alignment:.leading,spacing:2) {
+                brandWordmark
+                Text(hudOnly ? "HUD · GPS" : mapOnly ? "BẢN ĐỒ · APPLE MAPS" : sourceName.uppercased())
+                    .font(.system(size:10,weight:.medium))
+                    .tracking(1.1)
+                    .foregroundStyle(.white.opacity(0.45))
+            }
             Spacer()
-            Circle()
-                .fill(active ? mint : connecting ? Color.yellow : Color.gray)
-                .frame(width:9,height:9)
-                .padding(5)
-                .accessibilityLabel(active ? "Camera đang hoạt động" : connecting ? "Camera đang kết nối" : "Camera đang tắt")
+            if showCamera {
+                Button(action:toggleHUD) {
+                    HStack(spacing:5) {
+                        Image(systemName:"power")
+                            .font(.system(size:14,weight:.semibold))
+                            .foregroundStyle(companion.hudActive ? mint : Color.white.opacity(0.40))
+                        Text("HUD")
+                            .font(.system(size:12,weight:.semibold))
+                            .tracking(0.8)
+                            .foregroundStyle(companion.hudActive ? .white : Color.white.opacity(0.46))
+                    }
+                    .padding(.horizontal,4)
+                    .padding(.vertical,6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(companion.hudActive ? "Tắt HUD" : "Bật HUD")
+            }
+            Button{showInfo=true} label: {
+                Image(systemName:"info.circle")
+                    .font(.system(size:18,weight:.regular))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .frame(width:30,height:30)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Thông tin")
         }
-        ZStack {Color.black
-            if selected && source == .phone {
-                CameraPreview(service:camera)
-                if let f=frame,LivePolicy.fresh(f.captured,at:Date(),limit:0.85){CameraDetectionOverlay(frame:f).allowsHitTesting(false)}
+    }
+    private func cameraPanel(height:CGFloat,frame:RoadFrame?)->some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text("CAMERA")
+                    .font(.caption2.weight(.semibold))
+                    .tracking(1.2)
+                    .foregroundStyle(.white.opacity(0.52))
+                Spacer()
+                Circle()
+                    .fill(active ? mint : connecting ? Color.yellow : Color.white.opacity(0.20))
+                    .frame(width:8,height:8)
+                    .accessibilityLabel(active ? "Camera đang hoạt động" : connecting ? "Camera đang kết nối" : "Camera đang tắt")
             }
-            else if selected && source == .wifi {
-                RTSPPreview(service:rtsp)
-                if let f=frame,LivePolicy.fresh(f.captured,at:Date(),limit:1.0){CameraDetectionOverlay(frame:f).allowsHitTesting(false)}
+            ZStack {
+                Color.black
+                if selected && source == .phone {
+                    CameraPreview(service:camera)
+                    if let f=frame,LivePolicy.fresh(f.captured,at:Date(),limit:0.85){CameraDetectionOverlay(frame:f).allowsHitTesting(false)}
+                } else if selected && source == .wifi {
+                    RTSPPreview(service:rtsp)
+                    if let f=frame,LivePolicy.fresh(f.captured,at:Date(),limit:1.0){CameraDetectionOverlay(frame:f).allowsHitTesting(false)}
+                }
+                if !active {
+                    VStack(spacing:10) {
+                        if connecting {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName:"video.slash")
+                                .font(.system(size:26,weight:.light))
+                                .foregroundStyle(.white.opacity(0.38))
+                        }
+                        Text(selected ? status : "Chưa bật camera")
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .padding(.horizontal,12)
+                        if selected && source == .phone && !connecting && AVCaptureDevice.authorizationStatus(for:.video) == .denied {
+                            Button("Cấp quyền camera") {
+                                if let u=URL(string:UIApplication.openSettingsURLString){UIApplication.shared.open(u)}
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal,12)
+                            .padding(.vertical,6)
+                            .overlay { RoundedRectangle(cornerRadius:6).strokeBorder(.white.opacity(0.24),lineWidth:1) }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
-            if !active {VStack(spacing:10){if connecting {ProgressView().tint(.white)} else {Image(systemName:"video.slash").font(.system(size:32,weight:.light))};Text(selected ? status : "Camera đang tắt").font(.subheadline).multilineTextAlignment(.center).padding(.horizontal,8);if selected && source == .phone && !connecting && AVCaptureDevice.authorizationStatus(for:.video) == .denied {Button("Cấp quyền camera"){if let u=URL(string:UIApplication.openSettingsURLString){UIApplication.shared.open(u)}}.buttonStyle(.glass).foregroundStyle(.white)}}.foregroundStyle(.secondary)}
-        }.frame(height:height).clipShape(RoundedRectangle(cornerRadius:19))
-    }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(.white.opacity(0.09),lineWidth:1)}}
+            .frame(height:height)
+            .clipShape(RoundedRectangle(cornerRadius:8))
+            .overlay { RoundedRectangle(cornerRadius:8).strokeBorder(hairlineColor,lineWidth:1) }
+            if mode == .camera {
+                Rectangle().fill(hairlineColor).frame(height:1).padding(.top,6)
+            }
+        }
+        .frame(maxWidth:.infinity,alignment:.leading)
+    }
     private func adasPanel(height:CGFloat,frame:RoadFrame?)->some View {
         let range=reading(frame)
         let minimum=reference
-        return VStack(alignment:.leading,spacing:10){
-            HStack{Label("ADAS",systemImage:"sensor").font(.headline);Spacer();if thermalState == .serious {Label("Giảm tải",systemImage:"thermometer.medium").font(.caption2).foregroundStyle(.orange)};Image(systemName:frame != nil ? "circle.fill":"circle").foregroundStyle(frame != nil ? mint:Color.secondary).accessibilityLabel(frame != nil ? "Có kết quả nhận diện" : "Chưa có kết quả nhận diện")}
-            RoadView(frame:frame,cameraActive:active,speedKmh:gps.currentSpeed,distanceMetres:range.map{Int($0.metres.rounded())}).frame(height:height).clipShape(RoundedRectangle(cornerRadius:18))
-            HStack(spacing:8){metric("Tốc độ GPS",gps.currentSpeed.map{String($0)} ?? "—","km/h");metric("Khoảng cách ước tính",range.map{String(Int($0.metres.rounded()))} ?? "—","m").accessibilityHint("Số đo thử nghiệm, không dùng để quyết định phanh")}
-            if let minimum=minimum {
-                HStack {Text("Khoảng cách tối thiểu").foregroundStyle(.secondary);Spacer();Text("\(Int(minimum)) m").monospacedDigit().fontWeight(.semibold)}.font(.subheadline).accessibilityHint("Theo tốc độ trong điều kiện thuận lợi; biển báo và điều kiện thực tế được ưu tiên")
+        return VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text("ADAS")
+                    .font(.caption2.weight(.semibold))
+                    .tracking(1.2)
+                    .foregroundStyle(.white.opacity(0.52))
+                Spacer()
+                if thermalState == .serious {
+                    Text("GIẢM TẢI")
+                        .font(.caption2.weight(.semibold))
+                        .tracking(1.0)
+                        .foregroundStyle(.orange)
+                }
+                Circle()
+                    .fill(frame != nil ? mint : Color.white.opacity(0.20))
+                    .frame(width:8,height:8)
+                    .accessibilityLabel(frame != nil ? "Có kết quả nhận diện" : "Chưa có kết quả nhận diện")
             }
-            if range==nil && active {Text(profiles[profileKey]?.validation == nil ? "Cần hiệu chuẩn" : "Chưa đo được khoảng cách").font(.caption).foregroundStyle(.secondary)}
-        }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(.white.opacity(0.09),lineWidth:1)}
+            RoadView(frame:frame,cameraActive:active,speedKmh:gps.currentSpeed,distanceMetres:range.map{Int($0.metres.rounded())})
+                .frame(height:height)
+                .clipShape(RoundedRectangle(cornerRadius:8))
+                .overlay { RoundedRectangle(cornerRadius:8).strokeBorder(hairlineColor,lineWidth:1) }
+            Rectangle().fill(hairlineColor).frame(height:1)
+            // Asymmetric 2-column open typographic readout (no boxed metric tiles)
+            HStack(alignment:.top,spacing:0) {
+                telemetryColumn(title:"TỐC ĐỘ GPS",value:gps.currentSpeed.map{String($0)} ?? "—",unit:"km/h",alignment:.leading)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                Rectangle().fill(hairlineColor).frame(width:1,height:48).padding(.horizontal,16)
+                telemetryColumn(title:"KHOẢNG CÁCH",value:range.map{String(Int($0.metres.rounded()))} ?? "—",unit:"m",alignment:.trailing)
+                    .frame(width:132,alignment:.trailing)
+                    .accessibilityHint("Số đo thử nghiệm, không dùng để quyết định phanh")
+            }
+            if let minimum=minimum {
+                Rectangle().fill(hairlineColor).frame(height:1)
+                HStack {
+                    Text("Khoảng cách tối thiểu").foregroundStyle(.white.opacity(0.52))
+                    Spacer()
+                    Text("\(Int(minimum)) m").monospacedDigit().fontWeight(.semibold).foregroundStyle(.white)
+                }
+                .font(.subheadline)
+                .accessibilityHint("Theo tốc độ trong điều kiện thuận lợi; biển báo và điều kiện thực tế được ưu tiên")
+            }
+            if range==nil && active {
+                Text(profiles[profileKey]?.validation == nil ? "Cần hiệu chuẩn" : "Chưa đo được khoảng cách")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+        }
+        .frame(maxWidth:.infinity,alignment:.leading)
     }
-    private func metric(_ title:String,_ value:String,_ unit:String)->some View {VStack(alignment:.leading,spacing:4){Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(2);Text(value).font(.system(.title2,design:.default,weight:.semibold)).monospacedDigit().contentTransition(.numericText()).minimumScaleFactor(0.55).lineLimit(1).animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:value);if !unit.isEmpty {Text(unit).font(.caption2).foregroundStyle(.secondary)}}.frame(maxWidth:.infinity,alignment:.leading).padding(9).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:13))}
-    private var controls:some View {GlassEffectContainer(spacing:12){HStack(spacing:12){Button{settings=true}label:{Label("Nguồn camera",systemImage:"wifi").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glass).foregroundStyle(.white);Button{if busy{autoHealingWiFi=false;discovery.cancel();userStartedCamera=false;resumeAfterBackground=nil;stopCamera();if autoLog{log.stop()}}else if source == .phone{startPhone()}else {startWiFi(automatic:lastAutomatic)}}label:{Label(busy ? "Dừng":"Mở camera",systemImage:busy ? "stop.fill":"video.fill").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glassProminent).tint(.white).foregroundStyle(.black)}}}
+    private func telemetryColumn(title:String,value:String,unit:String,alignment:HorizontalAlignment)->some View {
+        VStack(alignment:alignment,spacing:4) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .tracking(1.0)
+                .foregroundStyle(.white.opacity(0.45))
+                .lineLimit(1)
+            HStack(alignment:.lastTextBaseline,spacing:4) {
+                Text(value)
+                    .font(.system(size:32,weight:.medium,design:.default))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .minimumScaleFactor(0.6)
+                    .lineLimit(1)
+                    .foregroundStyle(.white)
+                    .animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:value)
+                if !unit.isEmpty {
+                    Text(unit)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.48))
+                }
+            }
+        }
+    }
+    private var controls:some View {
+        GeometryReader { rowGeo in
+            let gap:CGFloat = 10
+            let secondaryW = max(110, (rowGeo.size.width - gap) * 0.36)
+            HStack(spacing:gap) {
+                Button { settings=true } label: {
+                    Text("Nguồn")
+                        .font(.subheadline.weight(.medium))
+                        .frame(width:secondaryW,height:46)
+                        .foregroundStyle(.white)
+                        .overlay {
+                            RoundedRectangle(cornerRadius:8)
+                                .strokeBorder(.white.opacity(0.24),lineWidth:1)
+                        }
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    if busy {
+                        autoHealingWiFi=false;discovery.cancel();userStartedCamera=false;resumeAfterBackground=nil;stopCamera();if autoLog{log.stop()}
+                    } else if source == .phone {
+                        startPhone()
+                    } else {
+                        startWiFi(automatic:lastAutomatic)
+                    }
+                } label: {
+                    Text(busy ? "Dừng" : "Mở camera")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth:.infinity)
+                        .frame(height:46)
+                        .background(Color.white,in:RoundedRectangle(cornerRadius:8))
+                        .foregroundStyle(.black)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(height:46)
+    }
     private var sourceSheet:some View {NavigationStack{Form{
         Section("Nguồn trực tiếp"){
             Button{startPhone();settings=false}label:{Label("Camera sau iPhone",systemImage:"iphone")}
@@ -445,7 +649,7 @@ struct Dashboard:View {
         Section("Hiệu năng"){Toggle("Chạy nền khi thoát màn hình chính",isOn:$keepBackground);Toggle("Ưu tiên mát máy",isOn:$eco);Toggle("Ghi nhật ký khi mở camera",isOn:$autoLog);Text("Giữ GPS và HUD Live Activity chạy nền khi ra màn hình chính; camera tự mở lại khi quay về ứng dụng.").font(.caption).foregroundStyle(.secondary)}
     }.navigationTitle("Nguồn camera").toolbar{ToolbarItem(placement:.confirmationAction){Button("Xong"){settings=false}}}}}
     private var infoSheet:some View {NavigationStack {List {
-        Section {VStack(spacing:9){Image("BrandIcon").resizable().scaledToFit().frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:20));brandWordmark;Text("\(appVersion) · HUD").font(.caption).foregroundStyle(.secondary);Text("dgkh05").font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity).padding(.vertical,8)}
+        Section {VStack(spacing:9){Image("BrandIcon").resizable().scaledToFit().frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:20));HondaSensingWordmark(height:16);Text("\(appVersion) · HUD").font(.caption).foregroundStyle(.secondary);Text("dgkh05").font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity).padding(.vertical,8)}
         Section("Giới thiệu"){Text("LaneView hỗ trợ quan sát tốc độ GPS, bản đồ Apple Maps trên iPhone, làn đường và phương tiện bằng camera iPhone hoặc JASSO.").font(.subheadline);Text("Không thay thế quan sát của người lái, Honda SENSING hoặc hệ thống an toàn được chứng nhận. Chỉ thao tác khi xe đỗ.").font(.footnote).foregroundStyle(.secondary)}
         Section("Chạy nền & CarPlay"){Toggle("Chạy nền khi thoát màn hình chính",isOn:$keepBackground);Text("Khi bật, GPS và Live Activity HUD vẫn chạy nền lúc thoát ra màn hình chính hoặc mở Waze; camera iPhone/JASSO tạm nghỉ theo giới hạn iOS rồi tự mở lại khi quay về LaneView. Để hiện trên CarPlay: vào Cài đặt → Cài đặt chung → CarPlay → chọn xe → bật Tiện ích (thêm LaneView HUD) và Hoạt động trực tiếp, sau đó bấm Bật HUD trong ứng dụng.");Text(companion.message).font(.caption);Text(lastBackend).font(.caption)}
         Section("Hiệu năng"){Toggle("Ưu tiên mát máy",isOn:$eco);Text("\(thermalState == .nominal ? "Nhiệt độ bình thường" : thermalState == .fair ? "Máy đang ấm" : "Đang giới hạn tải")").font(.caption).foregroundStyle(.secondary)}
@@ -584,4 +788,80 @@ struct CameraDetectionOverlay:View {
             ctx.stroke(brackets,with:.color(sensingBlue),style:StrokeStyle(lineWidth:2.4,lineCap:.round,lineJoin:.round))
         }
     }.accessibilityHidden(true)}
+}
+
+private struct HondaSensingWordmark: View {
+    let height: CGFloat
+    var primary: Color = .white
+    var accent: Color = sensingBlue
+
+    var body: some View {
+        Canvas { ctx, size in
+            let s = size.height / 26.0
+            let pt: (CGFloat, CGFloat) -> CGPoint = { CGPoint(x: $0 * s, y: $1 * s) }
+            let style = StrokeStyle(lineWidth: 4.3 * s, lineCap: .square, lineJoin: .round)
+
+            var lane = Path()
+            // L
+            lane.move(to: pt(4, 4))
+            lane.addLine(to: pt(4, 19))
+            lane.addQuadCurve(to: pt(8, 22), control: pt(4, 22))
+            lane.addLine(to: pt(33, 22))
+            // A
+            lane.move(to: pt(43, 22))
+            lane.addLine(to: pt(49, 6.5))
+            lane.addQuadCurve(to: pt(53.5, 4), control: pt(50, 4))
+            lane.addLine(to: pt(66.5, 4))
+            lane.addQuadCurve(to: pt(71, 6.5), control: pt(70, 4))
+            lane.addLine(to: pt(77, 22))
+            lane.move(to: pt(46.5, 15))
+            lane.addLine(to: pt(73.5, 15))
+            // N
+            lane.move(to: pt(88, 22))
+            lane.addLine(to: pt(88, 4.5))
+            lane.addLine(to: pt(119, 21.5))
+            lane.addLine(to: pt(119, 4))
+            // E
+            lane.move(to: pt(160, 4))
+            lane.addLine(to: pt(134, 4))
+            lane.addQuadCurve(to: pt(130.5, 7), control: pt(130.5, 4))
+            lane.addLine(to: pt(130.5, 19))
+            lane.addQuadCurve(to: pt(134, 22), control: pt(130.5, 22))
+            lane.addLine(to: pt(160, 22))
+            lane.move(to: pt(130.5, 13))
+            lane.addLine(to: pt(155, 13))
+
+            var view = Path()
+            // V
+            view.move(to: pt(173, 4))
+            view.addLine(to: pt(187.5, 22))
+            view.addLine(to: pt(191.5, 22))
+            view.addLine(to: pt(206, 4))
+            // I
+            view.move(to: pt(217, 4))
+            view.addLine(to: pt(217, 22))
+            // E
+            view.move(to: pt(258, 4))
+            view.addLine(to: pt(232, 4))
+            view.addQuadCurve(to: pt(228.5, 7), control: pt(228.5, 4))
+            view.addLine(to: pt(228.5, 19))
+            view.addQuadCurve(to: pt(232, 22), control: pt(228.5, 22))
+            view.addLine(to: pt(258, 22))
+            view.move(to: pt(228.5, 13))
+            view.addLine(to: pt(253, 13))
+            // W
+            view.move(to: pt(268, 4))
+            view.addLine(to: pt(274, 22))
+            view.addLine(to: pt(277.5, 22))
+            view.addLine(to: pt(285, 9))
+            view.addLine(to: pt(292.5, 22))
+            view.addLine(to: pt(296, 22))
+            view.addLine(to: pt(302, 4))
+
+            ctx.stroke(lane, with: .color(primary), style: style)
+            ctx.stroke(view, with: .color(accent), style: style)
+        }
+        .frame(width: height * (306.0 / 26.0), height: height)
+        .accessibilityLabel("LaneView")
+    }
 }

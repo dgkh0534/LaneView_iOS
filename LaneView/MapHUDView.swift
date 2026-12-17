@@ -2,7 +2,7 @@ import SwiftUI
 import MapKit
 import UIKit
 
-/// Native Apple Maps (MapKit) view on iPhone with live GPS speed badge,
+/// Native Apple Maps (MapKit) view on iPhone with live GPS speed readout,
 /// parked destination search, driving route preview, and direct handoff to Waze.
 /// Mounted lazily only when the user opens the Map tab so HUD-only stays cool.
 struct MapHUDView: View {
@@ -18,6 +18,8 @@ struct MapHUDView: View {
     let toggleHUD: () -> Void
 
     private let accent = Color(red: 0.65, green: 0.92, blue: 0.82)
+    private let hairline = Color.white.opacity(0.11)
+    private let mapSurface = Color(red: 0.04, green: 0.045, blue: 0.055)
 
     @State private var cameraPosition: MapCameraPosition = .userLocation(followsHeading: true, fallback: .automatic)
     @State private var showTraffic = true
@@ -161,24 +163,10 @@ struct MapHUDView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Label("Apple Maps", systemImage: "map").font(.headline)
-                Spacer()
-                if thermalThrottled {
-                    Label("Giảm tải", systemImage: "thermometer.medium")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.orange)
-                }
-                Circle()
-                    .fill(enabled ? accent : Color.secondary.opacity(0.35))
-                    .frame(width: 9, height: 9)
-                    .accessibilityLabel(enabled ? (liveActivityActive ? "HUD đang bật" : "HUD trong ứng dụng") : "HUD đang tắt")
-            }
-
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").font(.subheadline).foregroundStyle(.secondary)
-                TextField("Tìm điểm đến (chỉ thao tác khi xe đỗ)…", text: $searchText)
+        VStack(alignment: .leading, spacing: 0) {
+            // Minimal hairline-underlined search bar + dot-only HUD status (no boxed card)
+            HStack(spacing: 10) {
+                TextField("Tìm điểm đến (khi xe đỗ)…", text: $searchText)
                     .font(.subheadline)
                     .textInputAutocapitalization(.words)
                     .submitLabel(.search)
@@ -186,22 +174,34 @@ struct MapHUDView: View {
                 if searching {
                     ProgressView().controlSize(.small).tint(.white)
                 } else if !searchText.isEmpty {
-                    Button {
-                        clearRoute()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }.accessibilityLabel("Xóa tìm kiếm")
+                    Button(action: clearRoute) {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Xóa tìm kiếm")
                 }
                 if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !searching {
                     Button("Tìm", action: runSearch)
                         .font(.caption.weight(.semibold))
-                        .buttonStyle(.glass)
                         .foregroundStyle(.white)
+                        .buttonStyle(.plain)
                 }
+                if thermalThrottled {
+                    Text("GIẢM TẢI")
+                        .font(.caption2.weight(.semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(.orange)
+                }
+                Circle()
+                    .fill(enabled ? accent : Color.white.opacity(0.20))
+                    .frame(width: 8, height: 8)
+                    .accessibilityLabel(enabled ? (liveActivityActive ? "HUD đang bật" : "HUD trong ứng dụng") : "HUD đang tắt")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+            .padding(.vertical, 10)
+
+            Rectangle().fill(hairline).frame(height: 1)
 
             if !searchResults.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
@@ -217,22 +217,20 @@ struct MapHUDView: View {
                                 if let addr = item.address?.shortAddress ?? item.address?.fullAddress, !addr.isEmpty {
                                     Text(addr)
                                         .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(.white.opacity(0.52))
                                         .lineLimit(1)
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 10)
                         }
-                        if item != searchResults.last {
-                            Divider().opacity(0.35)
-                        }
+                        .buttonStyle(.plain)
+                        Rectangle().fill(hairline).frame(height: 1)
                     }
                 }
-                .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
             }
 
+            // Crisp full-width map canvas with matte solid overlays (zero frosted glass)
             Map(position: $cameraPosition) {
                 UserAnnotation()
                 if let item = selectedItem {
@@ -253,70 +251,63 @@ struct MapHUDView: View {
                 MapScaleView()
             }
             .frame(height: mapHeight)
-            .clipShape(RoundedRectangle(cornerRadius: 20))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+            }
             .overlay(alignment: .topLeading) {
                 VStack(alignment: .leading, spacing: 1) {
-                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(speed.map { String($0) } ?? "—")
-                            .font(.system(size: 32, weight: .semibold)).monospacedDigit()
+                            .font(.system(size: 30, weight: .medium)).monospacedDigit()
                             .foregroundStyle(.white)
-                        Text("km/h").font(.caption2.weight(.medium)).foregroundStyle(.white.opacity(0.72))
+                        Text("km/h")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.62))
                     }
                     Text(gpsSubtitle)
                         .font(.caption2).monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(.white.opacity(0.62))
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(mapSurface.opacity(0.90), in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+                }
                 .padding(10)
             }
             .overlay(alignment: .bottomLeading) {
                 HStack(spacing: 6) {
-                    Button {
-                        showTraffic.toggle()
-                    } label: {
-                        Label("Giao thông", systemImage: showTraffic ? "car.2.fill" : "car.2")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .buttonStyle(.glass)
-                    .foregroundStyle(showTraffic ? .white : .secondary)
-
-                    Button {
-                        satellite.toggle()
-                    } label: {
-                        Label(satellite ? "Bản đồ" : "Vệ tinh", systemImage: satellite ? "map" : "globe.asia.australia")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .buttonStyle(.glass)
-                    .foregroundStyle(.white)
-
-                    Button {
+                    mapOptionButton("Giao thông", active: showTraffic) { showTraffic.toggle() }
+                    mapOptionButton(satellite ? "Bản đồ" : "Vệ tinh", active: satellite) { satellite.toggle() }
+                    mapOptionButton("Theo xe", active: false) {
                         cameraPosition = .userLocation(followsHeading: true, fallback: .automatic)
-                    } label: {
-                        Label("Theo xe", systemImage: "location.north.line.fill")
-                            .font(.caption2.weight(.semibold))
                     }
-                    .buttonStyle(.glass)
-                    .foregroundStyle(.white)
                 }
                 .padding(10)
             }
+            .padding(.top, 14)
+            .padding(.bottom, 16)
 
             if let item = selectedItem {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
+                Rectangle().fill(hairline).frame(height: 1)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(item.name ?? "Điểm đến")
                             .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
                             .lineLimit(1)
                         if let route = route {
                             Text("\(formatDistance(route.distance)) · \(formatETA(route.expectedTravelTime))")
-                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                .font(.caption).monospacedDigit().foregroundStyle(.white.opacity(0.58))
                         } else if let routeError = routeError {
                             Text(routeError).font(.caption).foregroundStyle(.orange)
                         } else {
-                            Text("Đang tính lộ trình…").font(.caption).foregroundStyle(.secondary)
+                            Text("Đang tính lộ trình…").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                     }
                     Spacer(minLength: 4)
@@ -326,65 +317,102 @@ struct MapHUDView: View {
                         ])
                     }
                     .font(.caption.weight(.semibold))
-                    .buttonStyle(.glass)
                     .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.22), lineWidth: 1) }
+                    .buttonStyle(.plain)
 
                     Button("Xóa", action: clearRoute)
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.glass)
-                        .foregroundStyle(.white)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .buttonStyle(.plain)
                 }
-                .padding(10)
-                .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
+                .padding(.vertical, 14)
             } else if let routeError = routeError {
-                Text(routeError).font(.caption).foregroundStyle(.orange)
+                Text(routeError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(.bottom, 12)
             }
 
             if locationNeedsSettings || (enabled && liveActivityDenied) {
-                HStack(spacing: 10) {
+                Rectangle().fill(hairline).frame(height: 1)
+                HStack(spacing: 12) {
                     Text(locationNeedsSettings ? gpsStatus : "Live Activities đang tắt — không hiện trên CarPlay/Màn hình khóa")
-                        .font(.caption).foregroundStyle(.orange)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                     Spacer(minLength: 4)
                     Button("Cài đặt", action: openSettings)
                         .font(.caption.weight(.semibold))
-                        .buttonStyle(.glass)
                         .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.24), lineWidth: 1) }
+                        .buttonStyle(.plain)
                 }
+                .padding(.vertical, 12)
             }
 
-            HStack(spacing: 10) {
-                Button(action: toggleHUD) {
-                    Label(enabled ? "Tắt HUD" : "Bật HUD", systemImage: enabled ? "stop.circle" : "play.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.glassProminent)
-                .tint(.white)
-                .foregroundStyle(.black)
+            Rectangle().fill(hairline).frame(height: 1)
 
-                Button(action: openWaze) {
-                    Label(selectedItem == nil ? "Mở Waze" : "Đi bằng Waze", systemImage: "location.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+            // Asymmetric flat OEM action row
+            GeometryReader { rowGeo in
+                let gap: CGFloat = 10
+                let primaryW = max(135, (rowGeo.size.width - gap) * 0.58)
+                HStack(spacing: gap) {
+                    Button(action: toggleHUD) {
+                        Text(enabled ? "Tắt HUD" : "Bật HUD")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: primaryW, height: 46)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                            .foregroundStyle(.black)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: openWaze) {
+                        Text(selectedItem == nil ? "Mở Waze" : "Đi bằng Waze")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .foregroundStyle(.white)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(.white.opacity(0.24), lineWidth: 1)
+                            }
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.glass)
-                .foregroundStyle(.white)
             }
+            .frame(height: 46)
+            .padding(.top, 16)
 
-            Text("Apple Maps chạy độc lập trên iPhone (không gồm cảnh báo camera của Waze). Bật HUD rồi mở Waze để chạy song song trên CarPlay.")
+            Text("Apple Maps chạy trên iPhone. Bật HUD rồi mở Waze để chạy song song trên CarPlay.")
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.white.opacity(0.42))
+                .padding(.top, 12)
         }
-        .padding(16)
-        .frame(maxWidth: 520)
-        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 30))
-        .overlay { RoundedRectangle(cornerRadius: 30).strokeBorder(.white.opacity(0.08), lineWidth: 1) }
+        .frame(maxWidth: 560, alignment: .leading)
         .frame(maxWidth: .infinity)
         .onDisappear {
             searchTask?.cancel()
             routeTask?.cancel()
         }
+    }
+
+    private func mapOptionButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(active ? .black : .white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(active ? Color.white : mapSurface.opacity(0.90), in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(.white.opacity(active ? 0.0 : 0.18), lineWidth: 1)
+                }
+        }
+        .buttonStyle(.plain)
     }
 }

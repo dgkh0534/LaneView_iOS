@@ -16,6 +16,7 @@ struct DriverHUD: View {
     let toggle: () -> Void
 
     private let accent = Color(red: 0.65, green: 0.92, blue: 0.82)
+    private let hairline = Color.white.opacity(0.11)
 
     private var gpsSubtitle: String {
         guard speed != nil, let ts = speedTimestamp else { return gpsStatus }
@@ -42,70 +43,142 @@ struct DriverHUD: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 8) {
-                Label("HUD", systemImage: "speedometer").font(.headline)
-                Spacer()
+        VStack(alignment: .leading, spacing: 0) {
+            // Top editorial metadata strip (no card box, dot-only status)
+            HStack(alignment: .center, spacing: 10) {
+                Text(gpsSubtitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Spacer(minLength: 8)
                 if thermalThrottled {
-                    Label("Giảm tải", systemImage: "thermometer.medium")
-                        .font(.caption2.weight(.medium))
+                    Text("GIẢM TẢI")
+                        .font(.caption2.weight(.semibold))
+                        .tracking(1.0)
                         .foregroundStyle(.orange)
                 }
                 Circle()
-                    .fill(enabled ? accent : Color.secondary.opacity(0.35))
-                    .frame(width: 9, height: 9)
+                    .fill(enabled ? accent : Color.white.opacity(0.20))
+                    .frame(width: 8, height: 8)
                     .accessibilityLabel(enabled ? (liveActivityActive ? "HUD đang bật" : "HUD trong ứng dụng") : "HUD đang tắt")
             }
-            VStack(spacing: 5) {
+            .padding(.top, 10)
+            .padding(.bottom, 18)
+
+            // Hero speed display — generous whitespace & typographic contrast
+            HStack(alignment: .lastTextBaseline, spacing: 10) {
                 Text(speed.map { String($0) } ?? "—")
-                    .font(.system(size: 104, weight: .medium)).monospacedDigit()
-                    .minimumScaleFactor(0.5).lineLimit(1)
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 112, weight: .light, design: .default))
+                    .monospacedDigit()
+                    .minimumScaleFactor(0.48)
+                    .lineLimit(1)
+                    .foregroundStyle(speed != nil ? .white : .white.opacity(0.32))
                     .accessibilityLabel(speed.map { "\($0) kilomet mỗi giờ" } ?? "Chưa có tốc độ")
-                Text("km/h").font(.title3.weight(.medium)).foregroundStyle(.secondary)
-                Text(gpsSubtitle).font(.caption).foregroundStyle(.secondary).monospacedDigit()
-            }.frame(maxWidth: .infinity).padding(.vertical, 12)
-            Divider()
-            HStack(alignment: .center) {
-                Image(systemName: "car.rear.fill").font(.title2).foregroundStyle(accent)
+                Text("km/h")
+                    .font(.title3.weight(.regular))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .padding(.bottom, 12)
+                Spacer(minLength: 0)
+            }
+            .padding(.bottom, 26)
+
+            Rectangle().fill(hairline).frame(height: 1)
+
+            // Asymmetric 2-column lead distance telemetry row
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Xe phía trước").font(.subheadline.weight(.medium))
+                    Text("XE PHÍA TRƯỚC")
+                        .font(.caption2.weight(.semibold))
+                        .tracking(1.2)
+                        .foregroundStyle(.white.opacity(0.48))
                     Text(distance != nil ? "Khoảng cách ước tính" : cameraActive ? "Chưa đo" : "Camera chưa bật")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.66))
                 }
-                Spacer(minLength: 4)
-                Text(distance.map { "\($0) m" } ?? "—").font(.title2.weight(.semibold)).monospacedDigit()
-                    .foregroundStyle(caution && distance != nil ? Color.orange : Color.primary)
+                Spacer(minLength: 8)
+                HStack(alignment: .lastTextBaseline, spacing: 4) {
+                    Text(distance.map { String($0) } ?? "—")
+                        .font(.system(size: 34, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(caution && distance != nil ? Color.orange : .white)
+                    if distance != nil {
+                        Text("m")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.48))
+                    }
+                }
             }
+            .padding(.vertical, 20)
+
             if caution && distance != nil {
-                Text("Nên tăng khoảng cách").font(.caption.weight(.medium)).foregroundStyle(.orange)
+                Text("Nên tăng khoảng cách")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .padding(.bottom, 14)
             }
+
             if locationNeedsSettings || (enabled && liveActivityDenied) {
-                HStack(spacing: 10) {
+                Rectangle().fill(hairline).frame(height: 1)
+                HStack(spacing: 12) {
                     Text(locationNeedsSettings ? gpsStatus : "Live Activities đang tắt — không hiện trên CarPlay/Màn hình khóa")
-                        .font(.caption).foregroundStyle(.orange)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                     Spacer(minLength: 4)
                     Button("Cài đặt", action: openSettings)
                         .font(.caption.weight(.semibold))
-                        .buttonStyle(.glass)
                         .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(.white.opacity(0.24), lineWidth: 1)
+                        }
+                }
+                .padding(.vertical, 14)
+            }
+
+            Rectangle().fill(hairline).frame(height: 1)
+
+            // Asymmetric flat OEM action row (solid white primary + hairline secondary, no glassmorphism)
+            GeometryReader { rowGeo in
+                let gap: CGFloat = 10
+                let primaryW = max(140, (rowGeo.size.width - gap) * 0.62)
+                HStack(spacing: gap) {
+                    Button(action: toggle) {
+                        Text(enabled ? "Tắt HUD" : "Bật HUD")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: primaryW, height: 48)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                            .foregroundStyle(.black)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: openWaze) {
+                        Text("Mở Waze")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 48)
+                            .foregroundStyle(.white)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(.white.opacity(0.24), lineWidth: 1)
+                            }
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            Button(action: toggle) {
-                Label(enabled ? "Tắt HUD" : "Bật HUD", systemImage: enabled ? "stop.circle" : "play.circle.fill")
-                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 9)
-            }.buttonStyle(.glassProminent).tint(.white).foregroundStyle(.black)
-            Button(action: openWaze) {
-                Label("Mở Waze", systemImage: "location.fill")
-                    .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-            }.buttonStyle(.glass).foregroundStyle(.white)
+            .frame(height: 48)
+            .padding(.top, 22)
+
             if !enabled {
-                Text("Bật HUD để theo dõi tốc độ GPS trong Live Activity khi mở Waze.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("Bật HUD để theo dõi tốc độ GPS trên Live Activity khi mở Waze.")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.45))
+                    .padding(.top, 14)
             }
-        }.padding(18).frame(maxWidth: 480)
-            .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 30))
-            .overlay { RoundedRectangle(cornerRadius: 30).strokeBorder(.white.opacity(0.08), lineWidth: 1) }
-            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: 520, alignment: .leading)
+        .frame(maxWidth: .infinity)
     }
 }
