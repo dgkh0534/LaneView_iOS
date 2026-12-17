@@ -52,8 +52,29 @@ enum WazeLinks {
         canOpenApp ? appScheme : appStore
     }
 
+    static func navigationURL(latitude: Double, longitude: Double, canOpenApp: Bool) -> URL {
+        guard latitude.isFinite, longitude.isFinite,
+              (-90...90).contains(latitude), (-180...180).contains(longitude) else {
+            return preferredLaunchURL(canOpenApp: canOpenApp)
+        }
+        let posix = Locale(identifier: "en_US_POSIX")
+        let lat = String(format: "%.6f", locale: posix, latitude)
+        let lon = String(format: "%.6f", locale: posix, longitude)
+        let raw = canOpenApp
+            ? "waze://?ll=\(lat),\(lon)&navigate=yes"
+            : "https://waze.com/ul?ll=\(lat),\(lon)&navigate=yes"
+        return URL(string: raw) ?? preferredLaunchURL(canOpenApp: canOpenApp)
+    }
+
     static func fallbackURL(after attempted: URL) -> URL? {
-        if attempted == appScheme || attempted == appStore {
+        if attempted.scheme == "waze" {
+            if let query = attempted.query, !query.isEmpty,
+               let web = URL(string: "https://waze.com/ul?\(query)") {
+                return web
+            }
+            return universalLink
+        }
+        if attempted == appStore {
             return universalLink
         }
         return nil

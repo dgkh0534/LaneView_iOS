@@ -87,16 +87,17 @@ struct DriverHUD: View {
                     Button("Cài đặt", action: openSettings)
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.glass)
+                        .foregroundStyle(.white)
                 }
             }
             Button(action: toggle) {
                 Label(enabled ? "Tắt HUD" : "Bật HUD", systemImage: enabled ? "stop.circle" : "play.circle.fill")
                     .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 9)
-            }.buttonStyle(.glassProminent).tint(accent).foregroundStyle(.black)
+            }.buttonStyle(.glassProminent).tint(.white).foregroundStyle(.black)
             Button(action: openWaze) {
                 Label("Mở Waze", systemImage: "location.fill")
                     .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 7)
-            }.buttonStyle(.glass)
+            }.buttonStyle(.glass).foregroundStyle(.white)
             if !enabled {
                 Text("Bật HUD để theo dõi tốc độ GPS trong Live Activity khi mở Waze.")
                     .font(.caption).foregroundStyle(.secondary)

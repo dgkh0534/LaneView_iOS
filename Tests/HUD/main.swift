@@ -29,12 +29,20 @@ check(HUDPolicy.shouldPublishActivity(elapsed: 0.2, hasDistance: false, validity
 check(!HUDPolicy.shouldPublishActivity(elapsed: 1.0, hasDistance: false, validityChanged: false, force: false), "Routine GPS update throttled under 1.5s")
 check(HUDPolicy.shouldPublishActivity(elapsed: 1.0, hasDistance: true, validityChanged: false, force: false), "ADAS update publishes at 1.0s")
 
-// 3. Official Waze deep link and fallback routing.
+// 3. Official Waze deep link, coordinate navigation, and fallback routing.
 check(WazeLinks.preferredLaunchURL(canOpenApp: true) == WazeLinks.appScheme, "Waze installed uses waze:// scheme")
 check(WazeLinks.preferredLaunchURL(canOpenApp: false) == WazeLinks.appStore, "Waze absent falls back to App Store")
 check(WazeLinks.fallbackURL(after: WazeLinks.appScheme) == WazeLinks.universalLink, "waze:// failure falls back to Universal Link")
 check(WazeLinks.fallbackURL(after: WazeLinks.appStore) == WazeLinks.universalLink, "App Store failure falls back to Universal Link")
 check(WazeLinks.fallbackURL(after: WazeLinks.universalLink) == nil, "No infinite fallback loop after Universal Link")
+let wazeNavApp = WazeLinks.navigationURL(latitude: 10.776889, longitude: 106.700806, canOpenApp: true)
+check(wazeNavApp.absoluteString == "waze://?ll=10.776889,106.700806&navigate=yes", "Waze coordinate navigation uses waze:// with POSIX dot decimal")
+let wazeNavWeb = WazeLinks.navigationURL(latitude: 10.776889, longitude: 106.700806, canOpenApp: false)
+check(wazeNavWeb.absoluteString == "https://waze.com/ul?ll=10.776889,106.700806&navigate=yes", "Waze absent coordinate navigation uses https://waze.com/ul")
+check(WazeLinks.fallbackURL(after: wazeNavApp)?.absoluteString == "https://waze.com/ul?ll=10.776889,106.700806&navigate=yes", "waze:// coordinate fallback preserves ll & navigate=yes")
+check(WazeLinks.fallbackURL(after: wazeNavWeb) == nil, "No fallback loop after web navigation URL")
+check(WazeLinks.navigationURL(latitude: .nan, longitude: 106.7, canOpenApp: true) == WazeLinks.appScheme, "Invalid NaN coordinate fails closed to plain launch URL")
+check(WazeLinks.navigationURL(latitude: 95, longitude: 106.7, canOpenApp: false) == WazeLinks.appStore, "Out-of-range latitude fails closed to App Store")
 
 // 4. SigningExpiry CMS DER and indefinite-length BER parsing + countdown rules.
 func derLen(_ count: Int) -> [UInt8] {

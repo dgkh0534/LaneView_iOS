@@ -82,7 +82,7 @@ struct LaneLiveWidget: Widget {
         ActivityConfiguration(for: LaneActivity.self) { context in
             HUDActivityBody(reading: HUDReading(context: context))
                 .activityBackgroundTint(nil)
-                .activitySystemActionForegroundColor(hudMint)
+                .activitySystemActionForegroundColor(.white)
                 .widgetURL(hudURL)
         } dynamicIsland: { context in
             let r = HUDReading(context: context)
