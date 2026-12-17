@@ -2,6 +2,7 @@ import SwiftUI
 import Combine
 import UIKit
 import AVFoundation
+import WidgetKit
 
 private let mint=Color(red:0.65,green:0.92,blue:0.82)
 private let sensingBlue=Color(red:0.42,green:0.82,blue:1.0)
@@ -21,6 +22,7 @@ struct Dashboard:View {
     @State private var freshnessTick=Date()
     @State private var thermalState=ProcessInfo.processInfo.thermalState
     @AppStorage("laneview.eco") private var eco=true
+    @AppStorage("laneview.keepBackground") private var keepBackground=true
     @State private var urlText=UserDefaults.standard.string(forKey:"laneview.lastRTSP") ?? ""
     @AppStorage("laneview.experimentalWarning") private var experimentalWarning=false
     @State private var diagnosticImage:URL?
@@ -28,10 +30,13 @@ struct Dashboard:View {
     @State private var thermalAlert=false
     @State private var activeURL=""
     @State private var copiedDiscoveryLog=false
+    @State private var userStartedCamera=false
+    @State private var resumeAfterBackground:(source:Source,automatic:Bool)? = nil
     private var hudOnly:Bool {mode == .hud}
     private var mapOnly:Bool {mode == .map}
     private var adasOnly:Bool {mode == .adas}
     private var showCamera:Bool {mode == .adas || mode == .camera}
+    private var shouldKeepBackgroundGPS:Bool {companion.enabled || companion.hudActive || (keepBackground && (mapOnly || userStartedCamera || busy))}
     private var appVersion:String {
         let short=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "5.2.1"
         if let build=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String,!build.isEmpty {
@@ -68,12 +73,13 @@ struct Dashboard:View {
     private func toggleHUD() {
         if companion.hudActive {
             companion.stop()
-            if !mapOnly && !busy { gps.stop() }
+            if !mapOnly && !busy && !userStartedCamera { gps.stop() }
+            else if gps.running { gps.setBackground(shouldKeepBackgroundGPS) }
             return
         }
         guard canStart() else { return }
         companion.startHUD()
-        gps.start(background: companion.enabled)
+        gps.start(background: companion.enabled || keepBackground)
         publishCompanion(force: true)
     }
     private func saveProfile(_ p:RangeProfile){profiles[profileKey]=p;persistProfiles();log.event("calibration_saved",["source":sourceName,"check_error_m":p.residual,"min_m":p.marks[0].metres,"max_m":p.marks[2].metres])}
@@ -118,7 +124,7 @@ struct Dashboard:View {
                         Text("ADAS").tag(ViewMode.adas.rawValue)
                         Text("Camera").tag(ViewMode.camera.rawValue)
                     }.pickerStyle(.segmented)
-                    if showCamera && !companion.enabled && companion.message.hasPrefix("Không") {
+                    if !companion.enabled && companion.message.hasPrefix("Không") {
                         Text(companion.message).font(.caption).foregroundStyle(.orange)
                     }
                     if showCamera {
@@ -199,6 +205,7 @@ struct Dashboard:View {
         .onAppear {
             companion.clearOrphans(); signingExpiry=SigningExpiry.installed()
             thermalState=ProcessInfo.processInfo.thermalState
+            WidgetCenter.shared.reloadAllTimelines()
             // CoreLocation delegate delivers fixes in background without SwiftUI rendering.
             gps.onUpdate = { [weak gps, weak companion] in
                 Task { @MainActor in
@@ -211,7 +218,8 @@ struct Dashboard:View {
             }
             companion.onEnded = { [weak gps, weak camera, weak rtsp] in
                 guard let gps = gps else { return }
-                if camera?.running == true || camera?.opening == true || rtsp?.active == true { gps.setBackground(false) }
+                let allowBg = UserDefaults.standard.object(forKey: "laneview.keepBackground") as? Bool ?? true
+                if camera?.running == true || camera?.opening == true || rtsp?.active == true { gps.setBackground(allowBg) }
                 else { gps.stop() }
             }
         }
@@ -226,10 +234,14 @@ struct Dashboard:View {
         }
         .onChange(of:mode){_,newMode in
             if newMode == .map {
-                if !gps.running { gps.start(background: companion.enabled) }
-            } else if !companion.hudActive && !busy {
+                if !gps.running { gps.start(background: companion.enabled || companion.hudActive || keepBackground) }
+                else { gps.setBackground(shouldKeepBackgroundGPS) }
+            } else if !companion.hudActive && !busy && !userStartedCamera {
                 gps.stop()
             }
+        }
+        .onChange(of:keepBackground){_,_ in
+            if gps.running { gps.setBackground(shouldKeepBackgroundGPS) }
         }
         .onChange(of:gps.fixDate){_,_ in publishCompanion()}
         .onChange(of:gps.detail){_,_ in publishCompanion()}
@@ -242,31 +254,46 @@ struct Dashboard:View {
         .onChange(of:camera.status){_,v in if source == .phone {log.event("camera_status",["source":"iPhone","state":v])}}
         .onChange(of:phase){_,p in
             if p == .background {
-                discovery.cancel(); stopCamera(); log.stop()
-                if companion.enabled {
-                    let speed=gps.currentSpeed
-                    let note=speed == nil ? gps.detail : nil
-                    companion.publish(.gps(speed,captured:gps.currentFixDate,statusNote:note),force:true)
+                let shouldResumeCam = userStartedCamera || busy
+                if shouldResumeCam {
+                    resumeAfterBackground = (source: source, automatic: lastAutomatic)
+                }
+                let keepBg = companion.enabled || companion.hudActive || (keepBackground && (shouldResumeCam || mapOnly || gps.running))
+                discovery.cancel(); stopCamera(preserveBackground: keepBg); log.stop()
+                if keepBg {
+                    if !gps.running { gps.start(background: true) }
+                    else { gps.setBackground(true) }
+                    if companion.enabled {
+                        let speed=gps.currentSpeed
+                        let note=speed == nil ? gps.detail : nil
+                        companion.publish(.gps(speed,captured:gps.currentFixDate,statusNote:note),force:true)
+                    }
                 } else {
-                    // Stop foreground-only GPS (HUD without Live Activity or Apple Maps tab) in background to save power and heat.
                     gps.stop()
                 }
             } else if p == .active {
+                WidgetCenter.shared.reloadAllTimelines()
                 signingExpiry=SigningExpiry.installed()
                 thermalState=ProcessInfo.processInfo.thermalState
                 if companion.hudActive {
                     let liveOK = companion.retryLiveActivityIfNeeded()
-                    if !gps.running { gps.start(background: liveOK) }
-                    else { gps.setBackground(liveOK) }
+                    let bg = liveOK || keepBackground
+                    if !gps.running { gps.start(background: bg) }
+                    else { gps.setBackground(bg) }
                 } else if mapOnly && !gps.running {
-                    gps.start(background: false)
+                    gps.start(background: keepBackground)
+                }
+                if let pending = resumeAfterBackground {
+                    resumeAfterBackground = nil
+                    if pending.source == .phone { startPhone() }
+                    else { startWiFi(automatic: pending.automatic) }
                 }
                 publishCompanion(force:true)
             }
         }
-        .onChange(of:camera.opening){_,opening in if !opening && !camera.running && source == .phone {releaseIdle()}}
-        .onChange(of:camera.running){_,running in if !running && !camera.opening && source == .phone {releaseIdle()}}
-        .onChange(of:rtsp.active){_,active in if !active && source == .wifi && !rtsp.active {releaseIdle()}}
+        .onChange(of:camera.opening){_,opening in if !opening && !camera.running && source == .phone {if phase == .active { userStartedCamera = false }; releaseIdle()}}
+        .onChange(of:camera.running){_,running in if !running && !camera.opening && source == .phone {if phase == .active { userStartedCamera = false }; releaseIdle()}}
+        .onChange(of:rtsp.active){_,active in if !active && source == .wifi && !rtsp.active {if phase == .active { userStartedCamera = false }; releaseIdle()}}
         .onDisappear{discovery.cancel();stopAll();gps.onUpdate=nil;companion.onEnded=nil}
     }
     private var bottomBar:some View {
@@ -351,7 +378,7 @@ struct Dashboard:View {
         }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(.white.opacity(0.09),lineWidth:1)}
     }
     private func metric(_ title:String,_ value:String,_ unit:String)->some View {VStack(alignment:.leading,spacing:4){Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(2);Text(value).font(.system(.title2,design:.default,weight:.semibold)).monospacedDigit().contentTransition(.numericText()).minimumScaleFactor(0.55).lineLimit(1).animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:value);if !unit.isEmpty {Text(unit).font(.caption2).foregroundStyle(.secondary)}}.frame(maxWidth:.infinity,alignment:.leading).padding(9).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:13))}
-    private var controls:some View {GlassEffectContainer(spacing:12){HStack(spacing:12){Button{settings=true}label:{Label("Nguồn camera",systemImage:"wifi").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glass).foregroundStyle(.white);Button{if busy{stopCamera();if autoLog{log.stop()}}else if source == .phone{startPhone()}else {startWiFi(automatic:lastAutomatic)}}label:{Label(busy ? "Dừng":"Mở camera",systemImage:busy ? "stop.fill":"video.fill").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glassProminent).tint(.white).foregroundStyle(.black)}}}
+    private var controls:some View {GlassEffectContainer(spacing:12){HStack(spacing:12){Button{settings=true}label:{Label("Nguồn camera",systemImage:"wifi").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glass).foregroundStyle(.white);Button{if busy{userStartedCamera=false;resumeAfterBackground=nil;stopCamera();if autoLog{log.stop()}}else if source == .phone{startPhone()}else {startWiFi(automatic:lastAutomatic)}}label:{Label(busy ? "Dừng":"Mở camera",systemImage:busy ? "stop.fill":"video.fill").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glassProminent).tint(.white).foregroundStyle(.black)}}}
     private var sourceSheet:some View {NavigationStack{Form{
         Section("Nguồn trực tiếp"){
             Button{startPhone();settings=false}label:{Label("Camera sau iPhone",systemImage:"iphone")}
@@ -375,7 +402,10 @@ struct Dashboard:View {
                     copiedDiscoveryLog=false
                     discovery.scan(preferredInput:urlText){found in
                         urlText=found.absoluteString
-                        startWiFi(automatic:false)
+                        if SmartConnectPolicy.canPersist(found) {
+                            UserDefaults.standard.set(found.absoluteString,forKey:"laneview.lastRTSP")
+                        }
+                        startWiFi(automatic:true)
                     }
                 }label:{
                     Label("Tự dò RTSP & lấy log cam",systemImage:"dot.radiowaves.left.and.right")
@@ -413,12 +443,12 @@ struct Dashboard:View {
             Picker("Bộ đệm",selection:$rtspCache){Text("350 ms · Thấp").tag(350);Text("700 ms · Ổn định").tag(700);Text("1.200 ms · Mạng yếu").tag(1200)}
             Text("Nếu AI không nhận ảnh, thử bật Chỉ xem video.").font(.caption).foregroundStyle(.secondary)
         }
-        Section("Hiệu năng"){Toggle("Ưu tiên mát máy",isOn:$eco);Toggle("Ghi nhật ký khi mở camera",isOn:$autoLog);Text("Tự giảm tải AI khi máy nóng. Nhật ký không lưu video.").font(.caption).foregroundStyle(.secondary)}
+        Section("Hiệu năng"){Toggle("Chạy nền khi thoát màn hình chính",isOn:$keepBackground);Toggle("Ưu tiên mát máy",isOn:$eco);Toggle("Ghi nhật ký khi mở camera",isOn:$autoLog);Text("Giữ GPS và HUD Live Activity chạy nền khi ra màn hình chính; camera tự mở lại khi quay về ứng dụng.").font(.caption).foregroundStyle(.secondary)}
     }.navigationTitle("Nguồn camera").toolbar{ToolbarItem(placement:.confirmationAction){Button("Xong"){settings=false}}}}}
     private var infoSheet:some View {NavigationStack {List {
         Section {VStack(spacing:9){Image("BrandIcon").resizable().scaledToFit().frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:20));Text("LaneView").font(.title2.weight(.semibold));Text("\(appVersion) · HUD").font(.caption).foregroundStyle(.secondary);Text("dgkh05").font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity).padding(.vertical,8)}
         Section("Giới thiệu"){Text("LaneView hỗ trợ quan sát tốc độ GPS, bản đồ Apple Maps trên iPhone, làn đường và phương tiện bằng camera iPhone hoặc JASSO.").font(.subheadline);Text("Không thay thế quan sát của người lái, Honda SENSING hoặc hệ thống an toàn được chứng nhận. Chỉ thao tác khi xe đỗ.").font(.footnote).foregroundStyle(.secondary)}
-        Section("CarPlay Companion & Bản đồ"){Text("Bật HUD trước khi mở Waze để chạy song song trên CarPlay. Tab Bản đồ dùng Apple Maps trực tiếp trên iPhone (không gồm cảnh báo camera của Waze), cho phép tìm điểm đến, xem lộ trình và chuyển thẳng sang Waze. Camera và AI dừng khi app ra nền; số đo khoảng cách sẽ xóa về —. Tắt HUD khi kết thúc chuyến đi.");Text(companion.message).font(.caption);Text(lastBackend).font(.caption)}
+        Section("Chạy nền & CarPlay"){Toggle("Chạy nền khi thoát màn hình chính",isOn:$keepBackground);Text("Khi bật, GPS và Live Activity HUD vẫn chạy nền lúc thoát ra màn hình chính hoặc mở Waze; camera iPhone/JASSO tạm nghỉ theo giới hạn iOS rồi tự mở lại khi quay về LaneView. Để hiện trên CarPlay: vào Cài đặt → Cài đặt chung → CarPlay → chọn xe → bật Tiện ích (thêm LaneView HUD) và Hoạt động trực tiếp, sau đó bấm Bật HUD trong ứng dụng.");Text(companion.message).font(.caption);Text(lastBackend).font(.caption)}
         Section("Hiệu năng"){Toggle("Ưu tiên mát máy",isOn:$eco);Text("\(thermalState == .nominal ? "Nhiệt độ bình thường" : thermalState == .fair ? "Máy đang ấm" : "Đang giới hạn tải")").font(.caption).foregroundStyle(.secondary)}
         Section("Honda City RS · Hiệu chuẩn"){
             Text("Mức tối thiểu tính theo tốc độ trong điều kiện thuận lợi. Tuân thủ biển báo và tăng khoảng cách khi đường xấu. Số đo và phần dự phòng chỉ là thử nghiệm, không bảo đảm độ chính xác hay dùng để quyết định phanh.").font(.footnote).foregroundStyle(.secondary)
@@ -448,19 +478,23 @@ struct Dashboard:View {
         guard canStart() else{return}
         let plan=SmartConnectPolicy.candidates(input:urlText,saved:UserDefaults.standard.string(forKey:"laneview.lastRTSP"),automatic:automatic,preferTCP:preferTCP,cache:rtspCache)
         guard !plan.isEmpty else{urlError=true;settings=true;return}
-        urlError=false;lastAutomatic=automatic;stopCamera();source = .wifi;activeURL="";selected=true;settings=false;gps.start(background:companion.enabled);UIApplication.shared.isIdleTimerDisabled=true;rtsp.setEco(eco)
+        urlError=false;lastAutomatic=automatic;stopCamera(preserveBackground:true);source = .wifi;activeURL="";selected=true;userStartedCamera=true;resumeAfterBackground=nil;settings=false;gps.start(background:companion.enabled || companion.hudActive || keepBackground);UIApplication.shared.isIdleTimerDisabled=true;rtsp.setEco(eco)
         rtsp.onDiagnostic={ [weak log] event,values in log?.event(event,values) }
         if autoLog && !log.recording {log.start()}
         log.event("camera_start",["source":"JASSO","automatic":automatic,"candidates":plan.count,"view_only":viewOnly]);rtsp.start(plan,viewOnly:viewOnly,autoRecovery:autoRecovery)
     }
-    private func startPhone(){guard canStart() else{return};stopCamera();source = .phone;activeURL="";selected=true;gps.start(background:companion.enabled);UIApplication.shared.isIdleTimerDisabled=true;camera.setEco(eco);if autoLog && !log.recording {log.start()};camera.start();log.event("camera_start",["source":"iPhone"])}
-    private func releaseIdle(){if !companion.hudActive && !mapOnly {gps.stop()};UIApplication.shared.isIdleTimerDisabled=false}
-    private func stopCamera(){
+    private func startPhone(){guard canStart() else{return};stopCamera(preserveBackground:true);source = .phone;activeURL="";selected=true;userStartedCamera=true;resumeAfterBackground=nil;gps.start(background:companion.enabled || companion.hudActive || keepBackground);UIApplication.shared.isIdleTimerDisabled=true;camera.setEco(eco);if autoLog && !log.recording {log.start()};camera.start();log.event("camera_start",["source":"iPhone"])}
+    private func releaseIdle(preserveBackground:Bool=false){
+        if !preserveBackground && !companion.hudActive && !mapOnly {gps.stop()}
+        else if preserveBackground {gps.setBackground(true)}
+        UIApplication.shared.isIdleTimerDisabled=false
+    }
+    private func stopCamera(preserveBackground:Bool=false){
         if busy{log.event("camera_stop",["source":sourceName])}
-        selected=false;camera.stop();rtsp.stop();releaseIdle()
+        selected=false;camera.stop();rtsp.stop();releaseIdle(preserveBackground:preserveBackground)
         publishCompanion(force:true)
     }
-    private func stopAll(){stopCamera();companion.stop();gps.stop()}
+    private func stopAll(){userStartedCamera=false;resumeAfterBackground=nil;stopCamera();companion.stop();gps.stop()}
 }
 
 // Camera overlay uses exactly the same aspect-fit geometry as the preview.
@@ -489,4 +523,3 @@ struct CameraDetectionOverlay:View {
         }
     }.accessibilityHidden(true)}
 }
-

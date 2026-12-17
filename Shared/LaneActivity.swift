@@ -16,12 +16,12 @@ struct LaneActivity: ActivityAttributes {
         static func gps(_ speed: Int?, captured: Date?, statusNote: String? = nil) -> Self {
             Self(speed: speed, caution: false, source: "GPS", speedCaptured: captured, statusNote: statusNote)
         }
-        var expiry: Date {
+        var expiry: Date? {
             let dates = [
                 distance == nil ? nil : captured?.addingTimeInterval(HUDPolicy.rangeLifetime),
                 speed == nil ? nil : speedCaptured?.addingTimeInterval(HUDPolicy.speedLifetime)
             ].compactMap { $0 }
-            return dates.min() ?? Date()
+            return dates.min()
         }
         func currentSpeed(at now: Date) -> Int? {
             HUDPolicy.fresh(speedCaptured, now: now, limit: HUDPolicy.speedLifetime) ? speed : nil

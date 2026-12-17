@@ -41,7 +41,7 @@ import Combine
             let initial = LaneActivity.ContentState.gps(nil, captured: nil, statusNote: "Đang chờ GPS")
             let a = try Activity.request(
                 attributes: LaneActivity(name: "LaneView"),
-                content: ActivityContent(state: initial, staleDate: Date()),
+                content: ActivityContent(state: initial, staleDate: nil),
                 pushType: nil
             )
             activity = a
