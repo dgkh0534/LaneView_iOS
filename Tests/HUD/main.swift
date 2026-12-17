@@ -77,6 +77,7 @@ check(SigningExpiry.expiration(in: Data()) == nil, "SigningExpiry rejects empty 
 check(SigningExpiry.expiration(in: Data(derCMS.dropLast())) == nil, "SigningExpiry rejects truncated CMS")
 check(SigningExpiry.expiration(in: Data(derCMS + Data([0x00]))) == nil, "SigningExpiry rejects trailing garbage")
 check(SigningExpiry.remaining(until: t, now: t.addingTimeInterval(1)) == "Đã hết hạn", "SigningExpiry expired label")
+check(SigningExpiry.remainingDays(until: t.addingTimeInterval(6 * 86400 + 23 * 3600), now: t) == "Còn 6 ngày", "SigningExpiry compact days omits hours/date")
 check(SigningExpiry.shouldRenew(until: t.addingTimeInterval(48 * 3600), now: t), "SigningExpiry 48h urgent threshold")
 check(!SigningExpiry.shouldRenew(until: t.addingTimeInterval(48 * 3600 + 60), now: t), "SigningExpiry >48h non-urgent")
 

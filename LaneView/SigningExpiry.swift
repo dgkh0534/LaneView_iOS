@@ -120,6 +120,16 @@ enum SigningExpiry {
         return "Còn \(minutes) phút"
     }
 
+    static func remainingDays(until expiry: Date, now: Date) -> String {
+        let seconds = expiry.timeIntervalSince(now)
+        guard seconds > 0 else { return "Đã hết hạn" }
+        let minutes = Int(seconds / 60)
+        if minutes == 0 { return "Còn dưới 1 phút" }
+        if minutes >= 1440 { return "Còn \(minutes / 1440) ngày" }
+        if minutes >= 60 { return "Còn \(minutes / 60) giờ" }
+        return "Còn \(minutes) phút"
+    }
+
     static func shouldRenew(until expiry: Date, now: Date) -> Bool {
         expiry.timeIntervalSince(now) <= 48 * 3600
     }

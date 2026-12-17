@@ -170,9 +170,10 @@ struct MapHUDView: View {
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)
                 }
-                Circle().fill(enabled ? accent : Color.secondary.opacity(0.45)).frame(width: 8, height: 8)
-                Text(enabled ? (liveActivityActive ? "HUD bật" : "Trong ứng dụng") : "HUD tắt")
-                    .font(.caption).foregroundStyle(.secondary)
+                Circle()
+                    .fill(enabled ? accent : Color.secondary.opacity(0.35))
+                    .frame(width: 9, height: 9)
+                    .accessibilityLabel(enabled ? (liveActivityActive ? "HUD đang bật" : "HUD trong ứng dụng") : "HUD đang tắt")
             }
 
             HStack(spacing: 8) {

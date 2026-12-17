@@ -19,6 +19,7 @@ final class RTSPService:ObservableObject {
     @Published private(set) var transport=""
     @Published var status="Chưa kết nối"
     var onDiagnostic:((String,[String:Any])->Void)?
+    var onExhausted:(()->Void)?
     private var timer:Timer?
     private var started=Date(),lastEvidence:Date?,lastSubmit=Date.distantPast
     private var token=0,pending=false,eco=true,lastMillis=0.0
@@ -49,11 +50,16 @@ final class RTSPService:ObservableObject {
         clearAttempt();current=candidate;started=Date();lastEvidence=nil;lastSubmit = .distantPast;nextRetry = .distantPast;lastMillis=0;resumeAt=nil;decodeProgress=DecodeProgress();lastStats = .distantPast
         let dir=FileManager.default.temporaryDirectory.appendingPathComponent("lv-snap-"+UUID().uuidString,isDirectory:true)
         do {try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true);folder=dir} catch {stop();status="Không tạo được vùng nhớ ảnh";return}
-        transport=candidate.transport;status=lastGood==nil ? "Đang tìm camera (\(index+1)/\(candidates.count))" : "Đang kết nối lại (\(recoveries)/\(SmartConnectPolicy.maximumRecoveries))";aiStatus="Chờ ảnh RTSP"
+        let isHTTP = candidate.url.scheme?.lowercased() == "http"
+        transport=isHTTP ? "HTTP" : candidate.transport
+        status=lastGood==nil ? "Đang kết nối camera (\(index+1)/\(candidates.count))" : "Đang tự kết nối lại (\(recoveries)/\(SmartConnectPolicy.maximumRecoveries))"
+        aiStatus="Chờ ảnh camera"
         onDiagnostic?("rtsp_attempt",["candidate":index+1,"total":candidates.count,"transport":transport,"buffer_ms":candidate.cache,"recovery":recoveries,"view_only":viewOnly])
         let media=VLCMedia(url:candidate.url)
-        var options:[String:Any]=["network-caching":candidate.cache,"no-audio":NSNull()]
-        options[candidate.tcp ? "rtsp-tcp" : "no-rtsp-tcp"]=NSNull()
+        var options:[String:Any]=["network-caching":candidate.cache,"no-audio":NSNull(),"clock-jitter":0,"clock-synchro":0]
+        if !isHTTP {
+            options[candidate.tcp ? "rtsp-tcp" : "no-rtsp-tcp"]=NSNull()
+        }
         media.addOptions(options)
         let p = player
         p.media=media;p.play()
@@ -62,7 +68,10 @@ final class RTSPService:ObservableObject {
         lastEvidence=now;guard let c=current else{return}
         if confirmedURL==nil {
             confirmedURL=c.url;lastGood=c
-            if !viewOnly && SmartConnectPolicy.canPersist(c.url) {UserDefaults.standard.set(c.url.absoluteString,forKey:"laneview.lastRTSP")}
+            let scheme = c.url.scheme?.lowercased() ?? ""
+            if !viewOnly && ((scheme == "rtsp" && SmartConnectPolicy.canPersist(c.url)) || (scheme == "http" && c.url.user == nil && c.url.password == nil)) {
+                UserDefaults.standard.set(c.url.absoluteString,forKey:"laneview.lastRTSP")
+            }
             onDiagnostic?("rtsp_confirmed",["transport":transport,"buffer_ms":c.cache,"view_only":viewOnly])
         }
         if !playing{playing=true};if status != "Camera JASSO"{status="Camera JASSO"}
@@ -73,8 +82,13 @@ final class RTSPService:ObservableObject {
         if let good=lastGood {
             if autoRecovery {recoveries+=1;next=SmartConnectPolicy.recovery(good,attempt:recoveries);delay=SmartConnectPolicy.backoff(recoveries)}
         } else if index+1<candidates.count {index+=1;next=candidates[index]}
-        guard let next=next else{stop();status="Không nhận được camera · kiểm tra Wi-Fi, quyền mạng và URL";aiStatus="Chưa có ảnh RTSP";return}
-        clearAttempt();current=next;resumeAt=Date().addingTimeInterval(delay);status="Đang thử lại…";aiStatus="Chờ ảnh RTSP"
+        guard let next=next else{
+            let notify=onExhausted
+            stop();status="Không nhận được camera · kiểm tra Wi-Fi, quyền mạng và URL";aiStatus="Chưa có ảnh camera"
+            notify?()
+            return
+        }
+        clearAttempt();current=next;resumeAt=Date().addingTimeInterval(delay);status="Đang tự thử lại…";aiStatus="Chờ ảnh camera"
     }
     private func tick(){
         guard active else{return}

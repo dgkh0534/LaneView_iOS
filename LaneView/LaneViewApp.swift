@@ -31,6 +31,7 @@ struct Dashboard:View {
     @State private var activeURL=""
     @State private var copiedDiscoveryLog=false
     @State private var userStartedCamera=false
+    @State private var autoHealingWiFi=false
     @State private var resumeAfterBackground:(source:Source,automatic:Bool)? = nil
     private var hudOnly:Bool {mode == .hud}
     private var mapOnly:Bool {mode == .map}
@@ -100,9 +101,12 @@ struct Dashboard:View {
     @AppStorage("laneview.autoLog") private var autoLog=false
     @State private var lastAutomatic=true
     private var active:Bool {source == .phone ? camera.running:rtsp.playing}
-    private var status:String {source == .phone ? camera.status:rtsp.status}
-    private var connecting:Bool {source == .phone ? camera.opening : rtsp.active && !rtsp.playing}
-    private var busy:Bool {source == .phone ? camera.running || camera.opening:rtsp.active}
+    private var status:String {
+        if source == .wifi && discovery.scanning { return discovery.progress.isEmpty ? "Đang tự dò cam JASSO…" : discovery.progress }
+        return source == .phone ? camera.status : rtsp.status
+    }
+    private var connecting:Bool {source == .phone ? camera.opening : (discovery.scanning || (rtsp.active && !rtsp.playing))}
+    private var busy:Bool {source == .phone ? (camera.running || camera.opening) : (rtsp.active || discovery.scanning)}
     private var sourceName:String {source == .phone ? "iPhone" : "JASSO"}
     var body:some View {
         // The footer is a layout sibling, not an overlay: scrolling content
@@ -228,7 +232,7 @@ struct Dashboard:View {
         }
         .onChange(of:settings){_,isOpen in
             if !isOpen {
-                discovery.cancel()
+                if !autoHealingWiFi { discovery.cancel() }
                 copiedDiscoveryLog=false
             }
         }
@@ -259,6 +263,7 @@ struct Dashboard:View {
                     resumeAfterBackground = (source: source, automatic: lastAutomatic)
                 }
                 let keepBg = companion.enabled || companion.hudActive || (keepBackground && (shouldResumeCam || mapOnly || gps.running))
+                autoHealingWiFi = false
                 discovery.cancel(); stopCamera(preserveBackground: keepBg); log.stop()
                 if keepBg {
                     if !gps.running { gps.start(background: true) }
@@ -293,8 +298,8 @@ struct Dashboard:View {
         }
         .onChange(of:camera.opening){_,opening in if !opening && !camera.running && source == .phone {if phase == .active { userStartedCamera = false }; releaseIdle()}}
         .onChange(of:camera.running){_,running in if !running && !camera.opening && source == .phone {if phase == .active { userStartedCamera = false }; releaseIdle()}}
-        .onChange(of:rtsp.active){_,active in if !active && source == .wifi && !rtsp.active {if phase == .active { userStartedCamera = false }; releaseIdle()}}
-        .onDisappear{discovery.cancel();stopAll();gps.onUpdate=nil;companion.onEnded=nil}
+        .onChange(of:rtsp.active){_,active in if !active && source == .wifi && !rtsp.active && !discovery.scanning && !autoHealingWiFi {if UIApplication.shared.applicationState == .active { userStartedCamera = false }; releaseIdle()}}
+        .onDisappear{autoHealingWiFi=false;discovery.cancel();stopAll();gps.onUpdate=nil;companion.onEnded=nil}
     }
     private var bottomBar:some View {
         VStack(spacing:8) {
@@ -322,18 +327,14 @@ struct Dashboard:View {
                     .font(.caption)
                     .foregroundStyle(urgent ? Color.orange : Color.white.opacity(0.55))
                 if let expiry=signingExpiry {
-                    VStack(alignment:.leading,spacing:2) {
-                        Text(SigningExpiry.remaining(until:expiry,now:tick.date))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(urgent ? Color.orange : Color.white.opacity(0.84))
-                        Text("Hết hạn: \(expiry.formatted(.dateTime.day(.twoDigits).month(.twoDigits).year().hour(.twoDigits(amPM:.omitted)).minute(.twoDigits).locale(Locale(identifier:"vi_VN"))))")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.62))
-                        if urgent {Text("Cắm cáp để gia hạn").font(.caption2).foregroundStyle(.orange)}
-                    }.monospacedDigit()
+                    let daysText = SigningExpiry.remainingDays(until:expiry,now:tick.date)
+                    Text(urgent ? "\(daysText) · Cắm cáp gia hạn" : daysText)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(urgent ? Color.orange : Color.white.opacity(0.66))
+                        .monospacedDigit()
                 } else {
                     Text("Hết hạn ký: Không xác định")
-                        .font(.caption2).foregroundStyle(.white.opacity(0.68))
+                        .font(.caption2).foregroundStyle(.white.opacity(0.58))
                 }
             }
             .padding(.vertical,4)
@@ -341,7 +342,8 @@ struct Dashboard:View {
             .accessibilityElement(children:.combine)
         }
     }
-    private var header:some View {HStack(spacing:11){Image("BrandIcon").resizable().scaledToFit().frame(width:46,height:46).clipShape(RoundedRectangle(cornerRadius:13));VStack(alignment:.leading,spacing:2){Text("LaneView").font(.system(.title2,design:.default,weight:.semibold));Text(hudOnly ? "HUD · GPS" : mapOnly ? "Bản đồ · Apple Maps" : sourceName).font(.caption).foregroundStyle(.secondary)};Spacer();Button{showInfo=true}label:{Image(systemName:"info").font(.headline).frame(width:28,height:28)}.buttonStyle(.glass).foregroundStyle(.white).accessibilityLabel("Thông tin")}}
+    private var brandWordmark:some View {HStack(spacing:0){Text("LANE").font(.system(size:19,weight:.bold,design:.default)).fontWidth(.expanded).italic().tracking(0.8).foregroundStyle(.white);Text("VIEW").font(.system(size:19,weight:.light,design:.default)).fontWidth(.expanded).italic().tracking(1.1).foregroundStyle(sensingBlue)}.accessibilityElement(children:.combine).accessibilityLabel("LaneView")}
+    private var header:some View {HStack(spacing:11){Image("BrandIcon").resizable().scaledToFit().frame(width:46,height:46).clipShape(RoundedRectangle(cornerRadius:13));VStack(alignment:.leading,spacing:2){brandWordmark;Text(hudOnly ? "HUD · GPS" : mapOnly ? "Bản đồ · Apple Maps" : sourceName).font(.caption).foregroundStyle(.secondary)};Spacer();Button{showInfo=true}label:{Image(systemName:"info").font(.headline).frame(width:28,height:28)}.buttonStyle(.glass).foregroundStyle(.white).accessibilityLabel("Thông tin")}}
     private func cameraPanel(height:CGFloat,frame:RoadFrame?)->some View {VStack(alignment:.leading,spacing:10){
         HStack {
             Label("Camera",systemImage:"video").font(.headline)
@@ -378,11 +380,11 @@ struct Dashboard:View {
         }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(.white.opacity(0.09),lineWidth:1)}
     }
     private func metric(_ title:String,_ value:String,_ unit:String)->some View {VStack(alignment:.leading,spacing:4){Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(2);Text(value).font(.system(.title2,design:.default,weight:.semibold)).monospacedDigit().contentTransition(.numericText()).minimumScaleFactor(0.55).lineLimit(1).animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:value);if !unit.isEmpty {Text(unit).font(.caption2).foregroundStyle(.secondary)}}.frame(maxWidth:.infinity,alignment:.leading).padding(9).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:13))}
-    private var controls:some View {GlassEffectContainer(spacing:12){HStack(spacing:12){Button{settings=true}label:{Label("Nguồn camera",systemImage:"wifi").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glass).foregroundStyle(.white);Button{if busy{userStartedCamera=false;resumeAfterBackground=nil;stopCamera();if autoLog{log.stop()}}else if source == .phone{startPhone()}else {startWiFi(automatic:lastAutomatic)}}label:{Label(busy ? "Dừng":"Mở camera",systemImage:busy ? "stop.fill":"video.fill").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glassProminent).tint(.white).foregroundStyle(.black)}}}
+    private var controls:some View {GlassEffectContainer(spacing:12){HStack(spacing:12){Button{settings=true}label:{Label("Nguồn camera",systemImage:"wifi").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glass).foregroundStyle(.white);Button{if busy{autoHealingWiFi=false;discovery.cancel();userStartedCamera=false;resumeAfterBackground=nil;stopCamera();if autoLog{log.stop()}}else if source == .phone{startPhone()}else {startWiFi(automatic:lastAutomatic)}}label:{Label(busy ? "Dừng":"Mở camera",systemImage:busy ? "stop.fill":"video.fill").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glassProminent).tint(.white).foregroundStyle(.black)}}}
     private var sourceSheet:some View {NavigationStack{Form{
         Section("Nguồn trực tiếp"){
             Button{startPhone();settings=false}label:{Label("Camera sau iPhone",systemImage:"iphone")}
-            Text("Kết nối Wi-Fi JASSO và cấp quyền Mạng cục bộ. Có thể để trống URL. Chỉ thao tác khi xe đỗ.").font(.footnote).foregroundStyle(.secondary)
+            Text("Kết nối Wi-Fi JASSO và cấp quyền Mạng cục bộ. Có thể để trống URL — app tự dò đúng luồng RTSP/HTTP của cam JASSO và tự kết nối lại khi mất tín hiệu.").font(.footnote).foregroundStyle(.secondary)
             TextField("rtsp://192.168.1.1:554/…",text:$urlText).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
             if urlError{Text("URL RTSP không hợp lệ. Dùng rtsp://địa-chỉ:port/đường-dẫn.").foregroundStyle(.red).font(.footnote)}
             Button{startWiFi(automatic:true)}label:{Label("Tự động kết nối JASSO",systemImage:"wifi")}
@@ -390,22 +392,19 @@ struct Dashboard:View {
             Button("Mở Cài đặt iPhone"){if let u=URL(string:UIApplication.openSettingsURLString){UIApplication.shared.open(u)}}
         }
         Section("Tự dò RTSP & Nhật ký cam JASSO"){
-            Text("Quét nhanh cổng 554/8554/80/8080 trên Wi-Fi camera để tìm đúng luồng RTSP, tự kết nối chạy ADAS và xuất log nếu cần phân tích.").font(.caption).foregroundStyle(.secondary)
+            Text("Quét tuần tự cổng Wi-Fi cam JASSO (554/8080/80/8554 + API Viidure), tự bắt đúng đường dẫn RTSP/MJPEG và tự kết nối chạy ADAS.").font(.caption).foregroundStyle(.secondary)
             if discovery.scanning {
                 HStack(spacing:10){
                     ProgressView()
                     Text(discovery.progress).font(.caption).foregroundStyle(.secondary)
                 }
-                Button("Hủy dò camera",role:.destructive){discovery.cancel()}
+                Button("Hủy dò camera",role:.destructive){autoHealingWiFi=false;discovery.cancel()}
             } else {
                 Button{
                     copiedDiscoveryLog=false
+                    autoHealingWiFi=false
                     discovery.scan(preferredInput:urlText){found in
-                        urlText=found.absoluteString
-                        if SmartConnectPolicy.canPersist(found) {
-                            UserDefaults.standard.set(found.absoluteString,forKey:"laneview.lastRTSP")
-                        }
-                        startWiFi(automatic:true)
+                        connectDiscoveredStream(found)
                     }
                 }label:{
                     Label("Tự dò RTSP & lấy log cam",systemImage:"dot.radiowaves.left.and.right")
@@ -438,15 +437,15 @@ struct Dashboard:View {
         }
         Section("Kết nối nâng cao"){
             Toggle("Ưu tiên TCP",isOn:$preferTCP)
-            Toggle("Tự kết nối lại",isOn:$autoRecovery)
+            Toggle("Tự sửa lỗi & kết nối lại",isOn:$autoRecovery)
             Toggle("Chỉ xem video",isOn:$viewOnly)
             Picker("Bộ đệm",selection:$rtspCache){Text("350 ms · Thấp").tag(350);Text("700 ms · Ổn định").tag(700);Text("1.200 ms · Mạng yếu").tag(1200)}
-            Text("Nếu AI không nhận ảnh, thử bật Chỉ xem video.").font(.caption).foregroundStyle(.secondary)
+            Text("Khi mất kết nối hoặc đổi token, app tự dò lại luồng cam. Nếu AI không nhận ảnh, thử bật Chỉ xem video.").font(.caption).foregroundStyle(.secondary)
         }
         Section("Hiệu năng"){Toggle("Chạy nền khi thoát màn hình chính",isOn:$keepBackground);Toggle("Ưu tiên mát máy",isOn:$eco);Toggle("Ghi nhật ký khi mở camera",isOn:$autoLog);Text("Giữ GPS và HUD Live Activity chạy nền khi ra màn hình chính; camera tự mở lại khi quay về ứng dụng.").font(.caption).foregroundStyle(.secondary)}
     }.navigationTitle("Nguồn camera").toolbar{ToolbarItem(placement:.confirmationAction){Button("Xong"){settings=false}}}}}
     private var infoSheet:some View {NavigationStack {List {
-        Section {VStack(spacing:9){Image("BrandIcon").resizable().scaledToFit().frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:20));Text("LaneView").font(.title2.weight(.semibold));Text("\(appVersion) · HUD").font(.caption).foregroundStyle(.secondary);Text("dgkh05").font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity).padding(.vertical,8)}
+        Section {VStack(spacing:9){Image("BrandIcon").resizable().scaledToFit().frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:20));brandWordmark;Text("\(appVersion) · HUD").font(.caption).foregroundStyle(.secondary);Text("dgkh05").font(.caption2).foregroundStyle(.secondary)}.frame(maxWidth:.infinity).padding(.vertical,8)}
         Section("Giới thiệu"){Text("LaneView hỗ trợ quan sát tốc độ GPS, bản đồ Apple Maps trên iPhone, làn đường và phương tiện bằng camera iPhone hoặc JASSO.").font(.subheadline);Text("Không thay thế quan sát của người lái, Honda SENSING hoặc hệ thống an toàn được chứng nhận. Chỉ thao tác khi xe đỗ.").font(.footnote).foregroundStyle(.secondary)}
         Section("Chạy nền & CarPlay"){Toggle("Chạy nền khi thoát màn hình chính",isOn:$keepBackground);Text("Khi bật, GPS và Live Activity HUD vẫn chạy nền lúc thoát ra màn hình chính hoặc mở Waze; camera iPhone/JASSO tạm nghỉ theo giới hạn iOS rồi tự mở lại khi quay về LaneView. Để hiện trên CarPlay: vào Cài đặt → Cài đặt chung → CarPlay → chọn xe → bật Tiện ích (thêm LaneView HUD) và Hoạt động trực tiếp, sau đó bấm Bật HUD trong ứng dụng.");Text(companion.message).font(.caption);Text(lastBackend).font(.caption)}
         Section("Hiệu năng"){Toggle("Ưu tiên mát máy",isOn:$eco);Text("\(thermalState == .nominal ? "Nhiệt độ bình thường" : thermalState == .fair ? "Máy đang ấm" : "Đang giới hạn tải")").font(.caption).foregroundStyle(.secondary)}
@@ -474,16 +473,79 @@ struct Dashboard:View {
         do {try data.write(to:url,options:.atomic);diagnosticImage=url}catch{diagnosticImage=nil}
     }
     private func canStart()->Bool {if ProcessInfo.processInfo.thermalState == .critical {thermalAlert=true;return false};return true}
-    private func startWiFi(automatic:Bool){
-        guard canStart() else{return}
-        let plan=SmartConnectPolicy.candidates(input:urlText,saved:UserDefaults.standard.string(forKey:"laneview.lastRTSP"),automatic:automatic,preferTCP:preferTCP,cache:rtspCache)
-        guard !plan.isEmpty else{urlError=true;settings=true;return}
+    private func connectDiscoveredStream(_ found:URL){
+        urlText=found.absoluteString
+        let scheme=found.scheme?.lowercased() ?? ""
+        if (scheme == "rtsp" && SmartConnectPolicy.canPersist(found)) || (scheme == "http" && found.user == nil && found.password == nil) {
+            UserDefaults.standard.set(found.absoluteString,forKey:"laneview.lastRTSP")
+        }
+        autoHealingWiFi=false
+        let clampedCache=max(200,min(1500,rtspCache))
+        let plan:[CameraCandidate] = scheme == "http"
+            ? [CameraCandidate(url:found,tcp:true,cache:clampedCache)]
+            : [CameraCandidate(url:found,tcp:preferTCP,cache:clampedCache),CameraCandidate(url:found,tcp:!preferTCP,cache:clampedCache)]
+        launchWiFiPlan(plan,automatic:true,allowSelfHeal:false)
+    }
+    private func launchWiFiPlan(_ plan:[CameraCandidate],automatic:Bool,allowSelfHeal:Bool){
+        guard canStart(),!plan.isEmpty else{return}
         urlError=false;lastAutomatic=automatic;stopCamera(preserveBackground:true);source = .wifi;activeURL="";selected=true;userStartedCamera=true;resumeAfterBackground=nil;settings=false;gps.start(background:companion.enabled || companion.hudActive || keepBackground);UIApplication.shared.isIdleTimerDisabled=true;rtsp.setEco(eco)
         rtsp.onDiagnostic={ [weak log] event,values in log?.event(event,values) }
+        rtsp.onExhausted = (allowSelfHeal && autoRecovery) ? {
+            guard !autoHealingWiFi, UIApplication.shared.applicationState == .active else { return }
+            runSelfHealingWiFiScan()
+        } : nil
         if autoLog && !log.recording {log.start()}
         log.event("camera_start",["source":"JASSO","automatic":automatic,"candidates":plan.count,"view_only":viewOnly]);rtsp.start(plan,viewOnly:viewOnly,autoRecovery:autoRecovery)
     }
-    private func startPhone(){guard canStart() else{return};stopCamera(preserveBackground:true);source = .phone;activeURL="";selected=true;userStartedCamera=true;resumeAfterBackground=nil;gps.start(background:companion.enabled || companion.hudActive || keepBackground);UIApplication.shared.isIdleTimerDisabled=true;camera.setEco(eco);if autoLog && !log.recording {log.start()};camera.start();log.event("camera_start",["source":"iPhone"])}
+    private func runSelfHealingWiFiScan(){
+        guard canStart() else { return }
+        autoHealingWiFi=true
+        source = .wifi
+        selected=true
+        userStartedCamera=true
+        settings=false
+        rtsp.onExhausted=nil
+        rtsp.stop()
+        rtsp.status="Đang tự dò lại cam JASSO…"
+        gps.start(background:companion.enabled || companion.hudActive || keepBackground)
+        UIApplication.shared.isIdleTimerDisabled=true
+        discovery.scan(preferredInput:urlText,onFound:{ found in
+            connectDiscoveredStream(found)
+        },onFinished:{ found in
+            autoHealingWiFi=false
+            if found == nil {
+                rtsp.status=discovery.summary.isEmpty ? "Chưa tìm thấy luồng JASSO · mở Nguồn camera để xem log" : discovery.summary
+                if UIApplication.shared.applicationState == .active { userStartedCamera = false }
+                releaseIdle()
+            }
+        })
+    }
+    private func startWiFi(automatic:Bool){
+        guard canStart() else{return}
+        let trimmed=urlText.trimmingCharacters(in:.whitespacesAndNewlines)
+        let saved=UserDefaults.standard.string(forKey:"laneview.lastRTSP")
+        // If user entered or saved a direct local HTTP MJPEG stream discovered from JASSO, open it directly.
+        if !trimmed.isEmpty, let direct=URL(string:trimmed), direct.scheme?.lowercased() == "http", let h=direct.host, !h.isEmpty {
+            launchWiFiPlan([CameraCandidate(url:direct,tcp:true,cache:max(200,min(1500,rtspCache)))],automatic:automatic,allowSelfHeal:automatic)
+            return
+        }
+        // When tapping "Tự động kết nối JASSO" with no saved/entered URL yet, run deep Wi-Fi discovery first
+        // so it locks straight onto JASSO's real RTSP/HTTP endpoint instead of guessing 3 generic paths.
+        let savedTrimmed = (saved ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if automatic && trimmed.isEmpty && savedTrimmed.isEmpty {
+            runSelfHealingWiFiScan()
+            return
+        }
+        if automatic && trimmed.isEmpty, let s=saved, let savedURL=URL(string:s), savedURL.scheme?.lowercased() == "http" {
+            launchWiFiPlan([CameraCandidate(url:savedURL,tcp:true,cache:max(200,min(1500,rtspCache)))],automatic:true,allowSelfHeal:true)
+            return
+        }
+        let plan=SmartConnectPolicy.candidates(input:urlText,saved:saved,automatic:automatic,preferTCP:preferTCP,cache:rtspCache)
+        guard !plan.isEmpty else{urlError=true;settings=true;return}
+        autoHealingWiFi=false
+        launchWiFiPlan(plan,automatic:automatic,allowSelfHeal:automatic)
+    }
+    private func startPhone(){guard canStart() else{return};autoHealingWiFi=false;discovery.cancel();stopCamera(preserveBackground:true);source = .phone;activeURL="";selected=true;userStartedCamera=true;resumeAfterBackground=nil;gps.start(background:companion.enabled || companion.hudActive || keepBackground);UIApplication.shared.isIdleTimerDisabled=true;camera.setEco(eco);if autoLog && !log.recording {log.start()};camera.start();log.event("camera_start",["source":"iPhone"])}
     private func releaseIdle(preserveBackground:Bool=false){
         if !preserveBackground && !companion.hudActive && !mapOnly {gps.stop()}
         else if preserveBackground {gps.setBackground(true)}
@@ -491,10 +553,10 @@ struct Dashboard:View {
     }
     private func stopCamera(preserveBackground:Bool=false){
         if busy{log.event("camera_stop",["source":sourceName])}
-        selected=false;camera.stop();rtsp.stop();releaseIdle(preserveBackground:preserveBackground)
+        selected=false;rtsp.onExhausted=nil;camera.stop();rtsp.stop();releaseIdle(preserveBackground:preserveBackground)
         publishCompanion(force:true)
     }
-    private func stopAll(){userStartedCamera=false;resumeAfterBackground=nil;stopCamera();companion.stop();gps.stop()}
+    private func stopAll(){autoHealingWiFi=false;discovery.cancel();userStartedCamera=false;resumeAfterBackground=nil;stopCamera();companion.stop();gps.stop()}
 }
 
 // Camera overlay uses exactly the same aspect-fit geometry as the preview.

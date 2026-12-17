@@ -51,9 +51,10 @@ struct DriverHUD: View {
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)
                 }
-                Circle().fill(enabled ? accent : Color.secondary.opacity(0.45)).frame(width: 8, height: 8)
-                Text(enabled ? (liveActivityActive ? "Đang bật" : "Trong ứng dụng") : "Đã tắt")
-                    .font(.caption).foregroundStyle(.secondary)
+                Circle()
+                    .fill(enabled ? accent : Color.secondary.opacity(0.35))
+                    .frame(width: 9, height: 9)
+                    .accessibilityLabel(enabled ? (liveActivityActive ? "HUD đang bật" : "HUD trong ứng dụng") : "HUD đang tắt")
             }
             VStack(spacing: 5) {
                 Text(speed.map { String($0) } ?? "—")
