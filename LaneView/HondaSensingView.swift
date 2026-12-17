@@ -50,6 +50,11 @@ final class RoadDisplayAnimator: ObservableObject {
         let lightLerp = 1.0 - exp(-dt * 3.0)
         nightFactor += (targetNight - nightFactor) * lightLerp
 
+        let liveSpeed = Double(max(0, speedKmh ?? 0))
+        if liveSpeed >= 2 {
+            roadOffset = (roadOffset + (liveSpeed / 3.6) * dt * 0.24).truncatingRemainder(dividingBy: 1.0)
+        }
+
         guard cameraActive else {
             leadAlpha = max(0, leadAlpha - dt * 4.0)
             if leadAlpha < 0.01 { leadVisible = false }
@@ -65,10 +70,7 @@ final class RoadDisplayAnimator: ObservableObject {
 
         radarPhase = (radarPhase + dt * 0.65).truncatingRemainder(dividingBy: 1.0)
         bsmPhase = (bsmPhase + dt * 2.8).truncatingRemainder(dividingBy: 1.0)
-        let activeSpeed = Double(max(0, speedKmh ?? 0))
-        if activeSpeed >= 2 {
-            roadOffset = (roadOffset + (activeSpeed / 3.6) * dt * 0.24).truncatingRemainder(dividingBy: 1.0)
-        }
+
 
         // Exponential critically-damped visual smoothing (~60fps) between AI frames.
         let posLerp = 1.0 - exp(-dt * 7.5)
@@ -182,8 +184,9 @@ struct RoadView: View {
     }
 
     var body: some View {
-        // Animate smoothly at 60fps ONLY while camera is active (zero animation cost when camera is off).
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !cameraActive || reduceMotion)) { timeline in
+        // Animate smoothly at 60fps when camera is active OR vehicle is moving via GPS (paused when parked for thermal safety).
+        let isIdleWithoutCamera = !cameraActive && (speedKmh ?? 0) < 2
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isIdleWithoutCamera || reduceMotion)) { timeline in
             Canvas { ctx, size in
                 anim.step(frame: frame, cameraActive: cameraActive, speedKmh: speedKmh, now: timeline.date)
                 drawScene(ctx: ctx, size: size)
@@ -194,7 +197,7 @@ struct RoadView: View {
     }
 
     private var accessibilitySummary: String {
-        let sp = cameraActive ? (speedKmh.map { "\($0) km/h" } ?? "0 km/h") : "Camera đang tắt"
+        let sp = speedKmh.map { "\($0) km/h" } ?? "Chờ GPS"
         if let d = distanceMetres {
             return "ADAS 3D · \(sp) · Xe trước khoảng \(d) mét"
         }
@@ -230,7 +233,6 @@ struct RoadView: View {
         let egoX = w * 0.5
         let nf = anim.nightFactor
         let isParked = gear == .park
-        let isNeutral = gear == .neutral
 
         let iceBlue = Color(red: 0.42, green: 0.82, blue: 1.0)
         let mintGreen = Color(red: 0.65, green: 0.92, blue: 0.82)
@@ -294,8 +296,151 @@ struct RoadView: View {
             return path
         }
 
-        // 2. 3D Highway Deck, Glowing Ego Corridor, Spatial Depth Grid, Guardrails & Streetlights
-        // Strictly anchored to real observed YOLOP lanes (never fabricates lanes when absent)
+        // 2a. Ambient 3D Highway Backdrop (always visible when camera is off or lanes not yet locked;
+        //     fades smoothly out from Color.clear at horizonY with ZERO hard edges — NEVER fabricates lead vehicles or distances).
+        let ambientAlpha = max(0.0, 1.0 - anim.laneAlpha)
+        if ambientAlpha > 0.02 {
+            let cx = w * 0.5
+            let deckTopHW = w * 0.13
+            let deckBotHW = w * 0.72
+            let egoTopHW = w * 0.055
+            let egoBotHW = w * 0.245
+
+            var ambDeck = Path()
+            ambDeck.move(to: CGPoint(x: cx - deckTopHW, y: horizonY))
+            ambDeck.addLine(to: CGPoint(x: cx + deckTopHW, y: horizonY))
+            ambDeck.addLine(to: CGPoint(x: cx + deckBotHW, y: bottomY))
+            ambDeck.addLine(to: CGPoint(x: cx - deckBotHW, y: bottomY))
+            ambDeck.closeSubpath()
+            ctx.fill(
+                ambDeck,
+                with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: Color.clear, location: 0.0),
+                        .init(color: lerpColor((30, 44, 62), (16, 28, 46), t: nf, opacity: 0.78 * ambientAlpha), location: 0.30),
+                        .init(color: lerpColor((20, 30, 44), (10, 18, 32), t: nf, opacity: 0.96 * ambientAlpha), location: 1.0)
+                    ]),
+                    startPoint: CGPoint(x: cx, y: horizonY),
+                    endPoint: CGPoint(x: cx, y: bottomY)
+                )
+            )
+
+            // Scrolling asphalt depth ripples synced to live GPS speed
+            for seg in 0..<6 {
+                let t = (Double(seg) / 6.0 + anim.roadOffset / 6.0).truncatingRemainder(dividingBy: 1.0)
+                if t < 0.10 { continue }
+                let p = pow(t, 1.55)
+                let py = horizonY + CGFloat(p) * (bottomY - horizonY)
+                let hw = deckTopHW + (deckBotHW - deckTopHW) * CGFloat(p)
+                var ripple = Path()
+                ripple.move(to: CGPoint(x: cx - hw, y: py))
+                ripple.addLine(to: CGPoint(x: cx + hw, y: py))
+                ctx.stroke(
+                    ripple,
+                    with: .color(iceBlue.opacity(0.11 * ambientAlpha * sin(t * .pi))),
+                    style: StrokeStyle(lineWidth: 1.0, lineCap: .round)
+                )
+            }
+
+            // Soft glowing ego corridor (fades smoothly to Color.clear at horizonY)
+            var ambCorridor = Path()
+            ambCorridor.move(to: CGPoint(x: cx - egoTopHW, y: horizonY))
+            ambCorridor.addLine(to: CGPoint(x: cx + egoTopHW, y: horizonY))
+            ambCorridor.addLine(to: CGPoint(x: cx + egoBotHW, y: bottomY))
+            ambCorridor.addLine(to: CGPoint(x: cx - egoBotHW, y: bottomY))
+            ambCorridor.closeSubpath()
+            ctx.fill(
+                ambCorridor,
+                with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: Color.clear, location: 0.0),
+                        .init(color: iceBlue.opacity(0.11 * ambientAlpha), location: 0.45),
+                        .init(color: iceBlue.opacity(0.20 * ambientAlpha), location: 1.0)
+                    ]),
+                    startPoint: CGPoint(x: cx, y: horizonY),
+                    endPoint: CGPoint(x: cx, y: bottomY)
+                )
+            )
+
+            // Adjacent dashed dividers moving smoothly with GPS speed
+            for side in [-1.0, 1.0] {
+                let s = CGFloat(side)
+                for seg in 0..<8 {
+                    let t0 = (Double(seg) / 8.0 + anim.roadOffset / 8.0).truncatingRemainder(dividingBy: 1.0)
+                    let t1 = min(1.0, t0 + 0.064)
+                    if t0 < 0.08 || t1 <= t0 { continue }
+                    let p0 = CGFloat(pow(t0, 1.5))
+                    let p1 = CGFloat(pow(t1, 1.5))
+                    let y0 = horizonY + p0 * (bottomY - horizonY)
+                    let y1 = horizonY + p1 * (bottomY - horizonY)
+                    let x0 = cx + s * (egoTopHW * 2.1 + (egoBotHW * 2.05 - egoTopHW * 2.1) * p0)
+                    let x1 = cx + s * (egoTopHW * 2.1 + (egoBotHW * 2.05 - egoTopHW * 2.1) * p1)
+                    var dash = Path()
+                    dash.move(to: CGPoint(x: x0, y: y0))
+                    dash.addLine(to: CGPoint(x: x1, y: y1))
+                    ctx.stroke(
+                        dash,
+                        with: .color(Color.white.opacity(0.32 * ambientAlpha * min(1.0, t0 * 2.2))),
+                        style: StrokeStyle(lineWidth: 1.3 + p0 * 1.4, lineCap: .round)
+                    )
+                }
+            }
+
+            // Crisp converging ego lane lines (soft ice-blue halo + bright white-ice core)
+            var ambLines = Path()
+            ambLines.move(to: CGPoint(x: cx - egoTopHW, y: horizonY))
+            ambLines.addLine(to: CGPoint(x: cx - egoBotHW, y: bottomY))
+            ambLines.move(to: CGPoint(x: cx + egoTopHW, y: horizonY))
+            ambLines.addLine(to: CGPoint(x: cx + egoBotHW, y: bottomY))
+            ctx.stroke(
+                ambLines,
+                with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: Color.clear, location: 0.0),
+                        .init(color: iceBlue.opacity(0.24 * ambientAlpha), location: 0.35),
+                        .init(color: iceBlue.opacity(0.34 * ambientAlpha), location: 1.0)
+                    ]),
+                    startPoint: CGPoint(x: cx, y: horizonY),
+                    endPoint: CGPoint(x: cx, y: bottomY)
+                ),
+                style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
+            )
+            ctx.stroke(
+                ambLines,
+                with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: Color.clear, location: 0.0),
+                        .init(color: iceBlue.opacity(0.62 * ambientAlpha), location: 0.30),
+                        .init(color: Color.white.opacity(0.92 * ambientAlpha), location: 1.0)
+                    ]),
+                    startPoint: CGPoint(x: cx, y: horizonY),
+                    endPoint: CGPoint(x: cx, y: bottomY)
+                ),
+                style: StrokeStyle(lineWidth: 2.3, lineCap: .round)
+            )
+
+            // Subtle outer highway shoulder lines
+            var ambOuter = Path()
+            ambOuter.move(to: CGPoint(x: cx - deckTopHW, y: horizonY))
+            ambOuter.addLine(to: CGPoint(x: cx - deckBotHW, y: bottomY))
+            ambOuter.move(to: CGPoint(x: cx + deckTopHW, y: horizonY))
+            ambOuter.addLine(to: CGPoint(x: cx + deckBotHW, y: bottomY))
+            ctx.stroke(
+                ambOuter,
+                with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: Color.clear, location: 0.0),
+                        .init(color: iceBlue.opacity(0.28 * ambientAlpha), location: 1.0)
+                    ]),
+                    startPoint: CGPoint(x: cx, y: horizonY),
+                    endPoint: CGPoint(x: cx, y: bottomY)
+                ),
+                style: StrokeStyle(lineWidth: 1.4, lineCap: .round)
+            )
+        }
+
+        // 2b. Real YOLOP 3D Highway Deck, Glowing Ego Corridor, Spatial Depth Grid, Guardrails & Streetlights
+        // Strictly anchored to real observed YOLOP lanes when camera is active and lanes are detected
         if !isParked && anim.laneAlpha > 0.02 && anim.smoothedLeft.count >= 2 && anim.smoothedRight.count >= 2 {
             let la = anim.laneAlpha
             let leftPts = anim.smoothedLeft
@@ -569,25 +714,25 @@ struct RoadView: View {
             }
         }
 
-        // 3. Natural Auto Time-of-Day LED Headlight Projection Cones
-        let headlightStrength = isParked ? nf * 0.18 : (0.06 + nf * 0.72)
+        // 3. Natural Auto Time-of-Day LED Headlight Projection (100% unclipped radial glow — ZERO horizontal cut edge)
+        let headlightStrength = isParked ? nf * 0.14 : (0.05 + nf * 0.46)
         if headlightStrength > 0.04 {
-            let beamLen = (egoY - horizonY) * CGFloat(0.42 + nf * 0.42)
-            let beamSpread = w * (isTall ? 0.34 : 0.26) * CGFloat(1.08 + nf * 0.52)
-            let clipRect = CGRect(x: 0, y: max(0, horizonY - 12), width: w, height: max(1, egoY - horizonY + 12))
+            let beamLen = max(24, (egoY - horizonY) * CGFloat(0.32 + nf * 0.22))
+            let beamSpread = w * (isTall ? 0.26 : 0.20) * CGFloat(1.0 + nf * 0.30)
             for side in [-1.0, 1.0] {
-                let originX = egoX + CGFloat(side) * (isTall ? 16 : 19)
-                let originY = egoY - (isTall ? 40 : 42)
-                let cx = originX + CGFloat(side) * beamSpread * 0.24
-                let cy = originY - beamLen * 0.46
-                let rad = max(beamSpread * 0.62, beamLen * 0.60)
+                let originX = egoX + CGFloat(side) * (isTall ? 15 : 17)
+                let originY = egoY - (isTall ? 36 : 32)
+                let cx = originX + CGFloat(side) * beamSpread * 0.20
+                let cy = originY - beamLen * 0.36
+                let maxSafeRad = max(18, cy - horizonY * 0.20)
+                let rad = min(maxSafeRad, max(beamSpread * 0.50, beamLen * 0.48))
                 ctx.fill(
-                    Path(clipRect),
+                    Path(CGRect(origin: .zero, size: size)),
                     with: .radialGradient(
                         Gradient(colors: [
-                            Color(red: 0.88, green: 0.96, blue: 1.0).opacity(0.24 * headlightStrength),
-                            Color(red: 0.68, green: 0.86, blue: 1.0).opacity(0.11 * headlightStrength),
-                            iceBlue.opacity(0.025 * headlightStrength),
+                            Color(red: 0.88, green: 0.96, blue: 1.0).opacity(0.16 * headlightStrength),
+                            Color(red: 0.68, green: 0.86, blue: 1.0).opacity(0.07 * headlightStrength),
+                            iceBlue.opacity(0.018 * headlightStrength),
                             Color.clear
                         ]),
                         center: CGPoint(x: cx, y: cy),
@@ -664,8 +809,8 @@ struct RoadView: View {
         let leadY = min(noseY - 26, max(horizonY + 20, leadScreen.y - 10))
         let leadX = min(w - 30, max(30, leadScreen.x))
 
-        // 5. Animated 3D Curved ACC Radar Wavefronts + V-Sensor Rays
-        if !isParked {
+        // 5. Animated 3D Curved ACC Radar Wavefronts + V-Sensor Rays (shown strictly when a real lead vehicle is locked)
+        if hasLead {
             let maxReachY = hasLead ? max(horizonY + 14, leadY + 12) : (horizonY + (noseY - horizonY) * 0.42)
             let reachDist = max(22, noseY - maxReachY)
             let targetCenterX = hasLead ? leadX : egoX
@@ -820,12 +965,12 @@ struct RoadView: View {
             )
         )
         ctx.drawLayer { layer in
-            layer.opacity = isParked ? 0.94 : 1.0
+            layer.opacity = 1.0
             layer.draw(egoResolved, in: CGRect(x: egoX - egoW / 2, y: egoY - egoH / 2, width: egoW, height: egoH))
         }
 
-        // Subtle red taillight reflection when stopped at red light
-        if isNeutral {
+        // Subtle red taillight reflection when stopped at 0 km/h
+        if speedKmh == 0 {
             for side in [-1.0, 1.0] {
                 let tx = egoX + CGFloat(side) * egoW * 0.32
                 let ty = egoY + egoH * 0.24
@@ -842,12 +987,13 @@ struct RoadView: View {
             }
         }
 
-        // 9. Clean Top-Center Digital Speed ONLY (zero corner badges, zero gear box, zero clutter)
-        let speedStr = isParked ? "—" : String(isNeutral ? 0 : (speedKmh ?? 0))
+        // 9. Clean Top-Center Live GPS Speed ONLY (always shows live GPS speed even without camera; zero clutter)
+        let speedStr = speedKmh.map { String($0) } ?? "—"
+        let speedMuted = (speedKmh == nil || speedKmh == 0)
         let speedText = ctx.resolve(
             Text(speedStr)
                 .font(.system(size: speedFontSize, weight: .light).monospacedDigit())
-                .foregroundColor(isParked ? Color.white.opacity(0.42) : Color.white)
+                .foregroundColor(speedMuted ? Color.white.opacity(0.46) : Color.white)
         )
         ctx.draw(speedText, at: CGPoint(x: w * 0.5, y: speedY))
 

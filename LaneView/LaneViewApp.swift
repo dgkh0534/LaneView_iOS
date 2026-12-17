@@ -352,8 +352,8 @@ struct Dashboard:View {
             }
         }
         .onChange(of:mode){_,newMode in
-            if newMode == .map {
-                if !gps.running { gps.start(background: companion.enabled || companion.hudActive || keepBackground) }
+            if newMode == .map || newMode == .adas || newMode == .camera {
+                if !gps.running { gps.start(background: shouldKeepBackgroundGPS) }
                 else { gps.setBackground(shouldKeepBackgroundGPS) }
             } else if !companion.hudActive && !busy && !userStartedCamera {
                 gps.stop()
@@ -590,9 +590,6 @@ struct Dashboard:View {
             .frame(height:height)
             .clipShape(RoundedRectangle(cornerRadius:8))
             .overlay { RoundedRectangle(cornerRadius:8).strokeBorder(hairlineColor,lineWidth:1) }
-            if mode == .camera {
-                Rectangle().fill(hairlineColor).frame(height:1).padding(.top,6)
-            }
         }
         .frame(maxWidth:.infinity,alignment:.leading)
     }
