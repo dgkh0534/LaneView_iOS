@@ -4,7 +4,13 @@ import ImageIO
 
 // VLC and published state are main-queue only. Model and snapshot decoding are serial.
 final class RTSPService:ObservableObject {
-    let player=VLCMediaPlayer()
+    private var _player:VLCMediaPlayer?
+    var player:VLCMediaPlayer {
+        if let existing = _player { return existing }
+        let created = VLCMediaPlayer()
+        _player = created
+        return created
+    }
     @Published private(set) var active=false
     @Published private(set) var playing=false
     @Published private(set) var frame:RoadFrame?
@@ -33,7 +39,9 @@ final class RTSPService:ObservableObject {
         active=true;begin(plan[0]);guard active else{return};timer=Timer.scheduledTimer(withTimeInterval:0.25,repeats:true){[weak self] _ in self?.tick()}
     }
     private func clearAttempt(){
-        token+=1;player.stop();player.media=nil;playing=false;frame=nil;confirmedURL=nil
+        token+=1
+        if let p = _player { p.stop(); p.media = nil }
+        playing=false;frame=nil;confirmedURL=nil
         let old=folder;folder=nil
         worker.async{self.engine=nil;self.lastData=nil;if let old=old{try? FileManager.default.removeItem(at:old)}}
     }
@@ -46,7 +54,9 @@ final class RTSPService:ObservableObject {
         let media=VLCMedia(url:candidate.url)
         var options:[String:Any]=["network-caching":candidate.cache,"no-audio":NSNull()]
         options[candidate.tcp ? "rtsp-tcp" : "no-rtsp-tcp"]=NSNull()
-        media.addOptions(options);player.media=media;player.play()
+        media.addOptions(options)
+        let p = player
+        p.media=media;p.play()
     }
     private func confirm(_ now:Date){
         lastEvidence=now;guard let c=current else{return}
@@ -71,13 +81,14 @@ final class RTSPService:ObservableObject {
         let now=Date(),info=ProcessInfo.processInfo
         if info.thermalState == .critical {stop();status="Đã dừng do nhiệt độ";return}
         if let when=resumeAt {if now>=when,let c=current{begin(c)};return}
-        let isPlaying=player.isPlaying
+        guard let p = _player else { return }
+        let isPlaying=p.isPlaying
         if !isPlaying {
             if playing{playing=false;confirmedURL=nil;frame=nil;token+=1;worker.async{self.engine=nil;self.lastData=nil}}
             if SmartConnectPolicy.timedOut(lastEvidence:lastEvidence,start:started,now:now){failAttempt("no_playback")};return
         }
         if now.timeIntervalSince(lastStats)>=1 {
-            lastStats=now;decodeProgress.observe(LVDecodedFrames(player),now:now)
+            lastStats=now;decodeProgress.observe(LVDecodedFrames(p),now:now)
             if decodeProgress.stalled(at:now){failAttempt("decoder_stalled");return}
         }
         if viewOnly {confirm(now);if aiStatus != "Chỉ xem video" {aiStatus="Chỉ xem video"};return}
@@ -92,7 +103,7 @@ final class RTSPService:ObservableObject {
         guard !pending,now>=nextRetry,now.timeIntervalSince(lastSubmit)>=interval,let folder=folder else{return}
         let path=folder.appendingPathComponent(UUID().uuidString+".png"),epoch=token
         pending=true;pendingSince=now;lastSubmit=now
-        LVSnapshot(player,path.path)
+        LVSnapshot(p,path.path)
         worker.async {
             defer {try? FileManager.default.removeItem(at:path)}
             var result:RoadFrame?,message="Không lấy được ảnh RTSP",retry=1.0,decoded=false,duplicate=false
@@ -113,7 +124,7 @@ final class RTSPService:ObservableObject {
             }
             DispatchQueue.main.async {
                 self.pending=false
-                guard self.token==epoch,self.active,self.player.isPlaying else{return}
+                guard self.token==epoch,self.active,self._player?.isPlaying == true else{return}
                 self.nextRetry=Date().addingTimeInterval(retry)
                 if decoded {self.confirm(Date())}
                 if let f=result {self.lastMillis=f.millis;self.frame=f}

@@ -27,7 +27,7 @@ final class TripLog:ObservableObject {
             let h=try FileHandle(forWritingTo:url)
             activeURL=url;recording=true;message="Đang ghi nhật ký";lastFrame = .distantPast
             queue.async{self.handle=h;self.bytes=0;self.failed=false}
-            event("session_start",["version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "5.1.3","os":UIDevice.current.systemVersion])
+            event("session_start",["version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "5.2.1","os":UIDevice.current.systemVersion])
         }catch{message="Không tạo được nhật ký"}
     }
     func stop(){

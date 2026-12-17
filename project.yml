@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: '5.0'
-    MARKETING_VERSION: '5.1.3'
-    CURRENT_PROJECT_VERSION: '55'
+    MARKETING_VERSION: '5.2.1'
+    CURRENT_PROJECT_VERSION: '58'
 targets:
   LaneView:
     type: application
@@ -24,10 +24,15 @@ targets:
       path: Info.plist
       properties:
         NSSupportsLiveActivities: true
+        UIBackgroundModes: [location]
+        LSApplicationQueriesSchemes: [waze]
+        CFBundleURLTypes:
+          - CFBundleURLName: vn.laneview.ios
+            CFBundleURLSchemes: [laneview]
         CFBundleDisplayName: LaneView
         UILaunchScreen: {}
         NSCameraUsageDescription: LaneView phân tích hình ảnh camera sau khi bạn bật camera.
-        NSLocationWhenInUseUsageDescription: LaneView hiển thị tốc độ GNSS khi đang mở ứng dụng.
+        NSLocationWhenInUseUsageDescription: LaneView đo tốc độ GPS cho HUD. Khi bạn bật HUD, vị trí được sử dụng cả lúc mở Waze. Tắt HUD để ngừng.
         NSLocalNetworkUsageDescription: LaneView kết nối camera Wi-Fi JASSO trong mạng cục bộ.
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UIRequiresFullScreen: true

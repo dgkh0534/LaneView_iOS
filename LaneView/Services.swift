@@ -4,10 +4,14 @@ import CoreLocation
 
 final class SpeedService: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published private(set) var kmh: Double? = nil
+    @Published private(set) var fixDate: Date?
     @Published private(set) var detail = "Chưa bật GPS"
+    @Published private(set) var needsSettings = false
+    @Published private(set) var running = false
     private let manager = CLLocationManager()
-    private var lastFix: Date?
     private var timer: Timer?
+    var onUpdate: (() -> Void)?
+
     override init() {
         super.init(); manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
@@ -15,33 +19,111 @@ final class SpeedService: NSObject, ObservableObject, CLLocationManagerDelegate 
         manager.distanceFilter = kCLDistanceFilterNone
         manager.pausesLocationUpdatesAutomatically = true
     }
-    func start() {
-        manager.requestWhenInUseAuthorization()
-        timer?.invalidate(); timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            if self.lastFix.map({ !LivePolicy.fresh($0,at:Date(),limit:2) }) ?? true { if self.kmh != nil {self.kmh = nil}; if self.manager.authorizationStatus == .authorizedWhenInUse || self.manager.authorizationStatus == .authorizedAlways { if self.detail != "Đang chờ GPS" {self.detail = "Đang chờ GPS"} } }
-        }; updateAuthorization()
+
+    var currentSpeed: Int? {
+        guard let kmh = kmh, HUDPolicy.fresh(fixDate, now: Date(), limit: HUDPolicy.speedLifetime) else { return nil }
+        return Int(kmh.rounded())
     }
-    func stop() { timer?.invalidate(); timer = nil; manager.stopUpdatingLocation(); lastFix = nil; kmh = nil; detail = "GPS đã tắt" }
+
+    var currentFixDate: Date? {
+        currentSpeed == nil ? nil : fixDate
+    }
+
+    func setBackground(_ enabled: Bool) {
+        manager.allowsBackgroundLocationUpdates = enabled
+        manager.showsBackgroundLocationIndicator = enabled
+        // Keep an explicitly started HUD + Live Activity session alive even while stopped at traffic lights.
+        manager.pausesLocationUpdatesAutomatically = !enabled
+    }
+
+    func start(background: Bool = false) {
+        running = true
+        setBackground(background)
+        if manager.authorizationStatus == .notDetermined { manager.requestWhenInUseAuthorization() }
+        if timer == nil {
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                guard let self = self else { return }
+                if self.kmh != nil && self.currentSpeed == nil {
+                    self.invalidate("Đang chờ GPS")
+                }
+            }
+        }
+        updateAuthorization()
+    }
+
+    func stop() {
+        running = false
+        timer?.invalidate(); timer = nil
+        manager.stopUpdatingLocation(); setBackground(false)
+        needsSettings = false
+        invalidate("GPS đã tắt")
+    }
+
+    private func invalidate(_ message: String) {
+        let changed = kmh != nil || fixDate != nil || detail != message
+        kmh = nil; fixDate = nil; detail = message
+        if changed { onUpdate?() }
+    }
+
     private func updateAuthorization() {
-        guard timer != nil else{return}
+        guard timer != nil else { return }
         switch manager.authorizationStatus {
-        case .authorizedAlways, .authorizedWhenInUse: if timer != nil { manager.startUpdatingLocation() }
-        case .denied, .restricted: kmh = nil; detail = "Chưa cấp quyền vị trí"
-        default: detail = "Chờ quyền vị trí"
+        case .authorizedAlways, .authorizedWhenInUse:
+            if manager.accuracyAuthorization == .reducedAccuracy {
+                manager.stopUpdatingLocation()
+                needsSettings = true
+                invalidate("Bật vị trí chính xác")
+            } else {
+                needsSettings = false
+                if kmh == nil { detail = "Đang chờ GPS" }
+                manager.startUpdatingLocation()
+            }
+        case .denied, .restricted:
+            manager.stopUpdatingLocation()
+            needsSettings = true
+            invalidate("Chưa cấp quyền vị trí")
+        default:
+            needsSettings = false
+            detail = "Chờ quyền vị trí"
         }
     }
+
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { updateAuthorization() }
+
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard timer != nil else{return}; guard let l = locations.last, abs(l.timestamp.timeIntervalSinceNow) <= 2, l.speed >= 0, l.speedAccuracy >= 0, l.speedAccuracy <= 1.5, l.horizontalAccuracy >= 0, l.horizontalAccuracy <= 25 else { kmh = nil; detail = "Tín hiệu GPS chưa đủ tin cậy"; return }
-        lastFix = l.timestamp; kmh = l.speed * 3.6; detail = String(format: "GPS · ±%.1f km/h", l.speedAccuracy*3.6)
+        guard timer != nil else { return }
+        guard manager.accuracyAuthorization == .fullAccuracy else {
+            manager.stopUpdatingLocation()
+            needsSettings = true
+            invalidate("Bật vị trí chính xác")
+            return
+        }
+        guard let l = locations.last,
+              HUDPolicy.speedKmh(l.speed, accuracy: l.speedAccuracy, horizontal: l.horizontalAccuracy,
+                                 captured: l.timestamp, now: Date()) != nil else {
+            invalidate("Tín hiệu GPS yếu"); return
+        }
+        needsSettings = false
+        fixDate = l.timestamp; kmh = l.speed * 3.6; detail = "Tốc độ GPS"
+        onUpdate?()
     }
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) { guard timer != nil else{return}; kmh = nil; detail = "GPS chưa khả dụng" }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        guard timer != nil else { return }
+        invalidate("GPS chưa khả dụng")
+    }
+
+    func locationManagerDidPauseLocationUpdates(_ manager: CLLocationManager) {
+        guard timer != nil else { return }
+        invalidate("GPS đang tạm dừng")
+    }
 }
 
 
 final class CameraService:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBufferDelegate {
-    let session=AVCaptureSession()
+    private let sessionLock=NSLock()
+    private var _session:AVCaptureSession?
+    var session:AVCaptureSession { ensureSession() }
     @Published private(set) var status="Camera đang tắt"
     @Published private(set) var frame:RoadFrame?
     @Published private(set) var running=false
@@ -62,34 +144,66 @@ final class CameraService:NSObject,ObservableObject,AVCaptureVideoDataOutputSamp
     private var eco=true, lastMillis=0.0
     func setEco(_ value:Bool){queue.async{self.eco=value}}
     private var observers:[NSObjectProtocol]=[]
-    override init(){super.init(); let center=NotificationCenter.default
-        observers.append(center.addObserver(forName:AVCaptureSession.runtimeErrorNotification,object:session,queue:.main){[weak self] _ in self?.stop(message:"Lỗi camera · mở lại để thử")})
-        observers.append(center.addObserver(forName:AVCaptureSession.wasInterruptedNotification,object:session,queue:.main){[weak self] _ in self?.stop(message:"Camera bị gián đoạn · mở lại")})
+
+    private func ensureSession() -> AVCaptureSession {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        if let existing = _session { return existing }
+        let s = AVCaptureSession()
+        _session = s
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName:AVCaptureSession.runtimeErrorNotification,object:s,queue:.main){[weak self] _ in self?.stop(message:"Lỗi camera · mở lại để thử")})
+        observers.append(center.addObserver(forName:AVCaptureSession.wasInterruptedNotification,object:s,queue:.main){[weak self] _ in self?.stop(message:"Camera bị gián đoạn · mở lại")})
+        return s
     }
-    deinit {for o in observers {NotificationCenter.default.removeObserver(o)}}
+
+    private func existingSession() -> AVCaptureSession? {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return _session
+    }
+
+    deinit {
+        sessionLock.lock()
+        let current = observers
+        observers.removeAll()
+        sessionLock.unlock()
+        for o in current { NotificationCenter.default.removeObserver(o) }
+    }
+
     func start(){
         uiEpoch += 1; let epoch=uiEpoch; status="Đang mở camera…";frame=nil;aiFailed=false;opening=true;aiStatus="Đang chờ ảnh thật"
+        let activeSession = ensureSession()
         queue.async { self.requested=true; self.requestEpoch=epoch; self.retryAfter = .distantPast; self.lastMillis=0; self.generation += 1; let token=self.generation
             AVCaptureDevice.requestAccess(for:.video){ allowed in self.queue.async {
                 guard self.requested,token==self.generation else{return}
                 guard allowed else{self.requested=false;self.report("Chưa cấp quyền camera",false,epoch);return}
                 if !self.configured {
                     guard let d=AVCaptureDevice.default(.builtInWideAngleCamera,for:.video,position:.back),let i=try? AVCaptureDeviceInput(device:d) else{self.requested=false;self.report("Không có camera sau",false,epoch);return}
-                    self.session.beginConfiguration();self.session.sessionPreset = .hd1280x720
+                    activeSession.beginConfiguration();activeSession.sessionPreset = .hd1280x720
                     self.output.videoSettings=[kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA]
                     self.output.alwaysDiscardsLateVideoFrames=true
-                    guard self.session.canAddInput(i),self.session.canAddOutput(self.output) else{self.session.commitConfiguration();self.requested=false;self.report("Không cấu hình được camera",false,epoch);return}
-                    self.session.addInput(i);self.session.addOutput(self.output);
+                    guard activeSession.canAddInput(i),activeSession.canAddOutput(self.output) else{activeSession.commitConfiguration();self.requested=false;self.report("Không cấu hình được camera",false,epoch);return}
+                    activeSession.addInput(i);activeSession.addOutput(self.output);
                     if d.activeFormat.videoSupportedFrameRateRanges.contains(where:{$0.minFrameRate<=24 && $0.maxFrameRate>=24}), (try? d.lockForConfiguration()) != nil {
                         d.activeVideoMinFrameDuration=CMTime(value:1,timescale:24);d.activeVideoMaxFrameDuration=CMTime(value:1,timescale:24);d.unlockForConfiguration()
-                    };self.output.setSampleBufferDelegate(self,queue:self.queue);self.session.commitConfiguration();self.configured=true
+                    };self.output.setSampleBufferDelegate(self,queue:self.queue);activeSession.commitConfiguration();self.configured=true
                 }
-                self.applyAngle(); if !self.session.isRunning {self.session.startRunning()};if !self.session.isRunning {self.requested=false};self.report(self.session.isRunning ? "Camera iPhone" : "Không mở được camera",self.session.isRunning,epoch)
+                self.applyAngle(); if !activeSession.isRunning {activeSession.startRunning()};if !activeSession.isRunning {self.requested=false};self.report(activeSession.isRunning ? "Camera iPhone" : "Không mở được camera",activeSession.isRunning,epoch)
             }}
         }
     }
-    func stop(message:String="Camera đang tắt") {uiEpoch += 1;frame=nil;opening=false;running=false;aiFailed=false;status=message;aiStatus="Chờ camera";queue.async{self.requested=false;self.generation+=1;if self.session.isRunning{self.session.stopRunning()};self.inferenceQueue.async{self.engine=nil}}}
-    func rotate(_ value:CGFloat){queue.async{guard self.angle != value else{return};self.angle=value;if self.session.isRunning {self.generation+=1};self.applyAngle();DispatchQueue.main.async{self.frame=nil}}}
+    func stop(message:String="Camera đang tắt") {
+        uiEpoch += 1;frame=nil;opening=false;running=false;aiFailed=false;status=message;aiStatus="Chờ camera"
+        let activeSession = existingSession()
+        queue.async{
+            self.requested=false;self.generation+=1
+            if let s = activeSession, s.isRunning { s.stopRunning() }
+            self.inferenceQueue.async{self.engine=nil}
+        }
+    }
+    func rotate(_ value:CGFloat){
+        let activeSession = existingSession()
+        queue.async{guard self.angle != value else{return};self.angle=value;if activeSession?.isRunning == true {self.generation+=1};self.applyAngle();DispatchQueue.main.async{self.frame=nil}}
+    }
     private func applyAngle(){if let c=output.connection(with:.video),c.isVideoRotationAngleSupported(angle){c.videoRotationAngle=angle}}
     private func report(_ message:String,_ active:Bool,_ token:Int){DispatchQueue.main.async{guard self.uiEpoch==token else{return};self.status=message;self.running=active;self.opening=false}}
     func captureOutput(_ output:AVCaptureOutput,didOutput sampleBuffer:CMSampleBuffer,from connection:AVCaptureConnection){
