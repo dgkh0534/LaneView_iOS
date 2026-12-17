@@ -160,12 +160,12 @@ private struct CarPlayMiniRoad: View {
             let w = geo.size.width
             let h = geo.size.height
             let cx = w * 0.5
-            let horizonY = h * 0.14
+            let horizonY = h * 0.12
             let topHalf = w * 0.15
             let botHalf = w * 0.42
-            let egoW = min(w * 0.36, h * 0.44)
+            let egoW = min(w * 0.38, h * 0.46)
             let egoH = egoW * 1.12
-            let egoY = h - egoH * 0.54
+            let egoY = h - egoH * 0.52
             let dNorm: CGFloat = {
                 guard let d = distance else { return 0.42 }
                 return CGFloat(min(1.0, max(0.0, Double(d - 8) / 52.0)))
@@ -296,62 +296,72 @@ private struct CarPlayMiniRoad: View {
     }
 }
 
-/// Unified CarPlay Dashboard (.small) & Lock Screen Live Activity layout matching the approved preview.
+/// Unified CarPlay Dashboard (.small) & Lock Screen Live Activity layout bounded strictly to real iOS/CarPlay heights.
 private struct CarPlayHUDCard: View {
     let reading: HUDReading
     let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
-            // Minimal header: BrandIcon + upright LANEVIEW only (no source pill)
-            HStack(spacing: 6) {
-                Image("BrandIcon")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: compact ? 16 : 18, height: compact ? 16 : 18)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                WidgetWordmark(height: compact ? 8.5 : 10)
-                Spacer(minLength: 0)
+        Group {
+            if compact {
+                compactCarPlayBody
+            } else {
+                lockScreenBody
             }
+        }
+        .accessibilityElement(children: .combine)
+    }
 
-            // Center split: Left speed + lead distance | Right 3D City RS & perspective lane
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: compact ? 6 : 8) {
-                    HStack(alignment: .lastTextBaseline, spacing: 4) {
+    // CarPlay Dashboard (.small): strictly <= 90pt tall so header, telemetry, 3D road, and status bar never clip.
+    private var compactCarPlayBody: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Image("BrandIcon")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 11, height: 11)
+                            .clipShape(RoundedRectangle(cornerRadius: 2.5))
+                        WidgetWordmark(height: 5.8)
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(alignment: .lastTextBaseline, spacing: 3) {
                         Text(reading.speed.map { String($0) } ?? "—")
-                            .font(.system(size: compact ? 36 : 42, weight: .semibold))
+                            .font(.system(size: 23, weight: .semibold))
                             .monospacedDigit()
-                            .minimumScaleFactor(0.6)
+                            .minimumScaleFactor(0.65)
                             .lineLimit(1)
                             .foregroundStyle(reading.speed == 0 ? Color.white.opacity(0.46) : Color.white)
                         Text("km/h")
-                            .font(.caption2)
-                            .foregroundStyle(Color.white.opacity(0.52))
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.55))
                     }
 
-                    Rectangle().fill(hudHairline).frame(height: 1)
+                    Rectangle().fill(hudHairline).frame(height: 0.8)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "car.rear.fill")
-                                .font(.caption2)
-                                .foregroundStyle(reading.danger ? hudOrange : (reading.distance == nil ? Color.white.opacity(0.40) : hudMint))
-                            Text("Xe phía trước")
-                                .font(.caption2)
-                                .foregroundStyle(Color.white.opacity(0.60))
-                                .lineLimit(1)
-                        }
-                        HStack(alignment: .lastTextBaseline, spacing: 3) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "car.rear.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(reading.danger ? hudOrange : (reading.distance == nil ? Color.white.opacity(0.42) : hudMint))
+                        Text("Xe trước")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.64))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 2)
+                        HStack(alignment: .lastTextBaseline, spacing: 1.5) {
                             Text(reading.distance.map { String($0) } ?? "—")
-                                .font(.system(size: compact ? 24 : 28, weight: .semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .monospacedDigit()
-                                .minimumScaleFactor(0.65)
+                                .minimumScaleFactor(0.75)
                                 .lineLimit(1)
-                                .foregroundStyle(reading.danger ? hudOrange : (reading.distance == nil ? Color.white.opacity(0.42) : Color.white))
+                                .foregroundStyle(reading.danger ? hudOrange : (reading.distance == nil ? Color.white.opacity(0.46) : Color.white))
                             if reading.distance != nil {
                                 Text("m")
-                                    .font(.caption2)
-                                    .foregroundStyle(Color.white.opacity(0.52))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.55))
                             }
                         }
                     }
@@ -364,22 +374,134 @@ private struct CarPlayHUDCard: View {
                     distance: reading.distance,
                     danger: reading.danger
                 )
-                .frame(width: compact ? 106 : 126, height: compact ? 104 : 124)
+                .frame(width: 74, height: 58)
             }
 
-            // Safety proximity bar & concise context footer
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 4) {
+                    Text(reading.safetyStatusText)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(reading.danger ? hudOrange : (reading.distance != nil || reading.laneActive ? hudMint : Color.white.opacity(0.66)))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Spacer(minLength: 2)
+                    if let refText = reading.minRefText {
+                        Text(refText)
+                            .font(.system(size: 9))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.white.opacity(0.56))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+
+                GeometryReader { bar in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.14))
+                        Capsule()
+                            .fill(reading.danger ? hudOrange : hudMint)
+                            .frame(width: max(3, bar.size.width * CGFloat(reading.safetyProgress)))
+                    }
+                }
+                .frame(height: 3)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+    }
+
+    // Lock Screen Live Activity: strictly <= 134pt tall so top LANEVIEW header & bottom safety bar are 100% visible.
+    private var lockScreenBody: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image("BrandIcon")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 15, height: 15)
+                    .clipShape(RoundedRectangle(cornerRadius: 3.5))
+                WidgetWordmark(height: 8)
+                Spacer(minLength: 4)
+                if let clk = reading.clockText {
+                    Text("GPS \(clk)")
+                        .font(.system(size: 10, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.white.opacity(0.48))
+                        .lineLimit(1)
+                }
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .lastTextBaseline, spacing: 4) {
+                        Text(reading.speed.map { String($0) } ?? "—")
+                            .font(.system(size: 32, weight: .semibold))
+                            .monospacedDigit()
+                            .minimumScaleFactor(0.65)
+                            .lineLimit(1)
+                            .foregroundStyle(reading.speed == 0 ? Color.white.opacity(0.46) : Color.white)
+                        Text("km/h")
+                            .font(.caption2)
+                            .foregroundStyle(Color.white.opacity(0.54))
+                    }
+
+                    Rectangle().fill(hudHairline).frame(height: 1)
+
+                    HStack(alignment: .lastTextBaseline, spacing: 5) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "car.rear.fill")
+                                .font(.caption2)
+                                .foregroundStyle(reading.danger ? hudOrange : (reading.distance == nil ? Color.white.opacity(0.42) : hudMint))
+                            Text("Xe phía trước")
+                                .font(.caption2)
+                                .foregroundStyle(Color.white.opacity(0.62))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        Spacer(minLength: 4)
+                        HStack(alignment: .lastTextBaseline, spacing: 2) {
+                            Text(reading.distance.map { String($0) } ?? "—")
+                                .font(.system(size: 20, weight: .semibold))
+                                .monospacedDigit()
+                                .minimumScaleFactor(0.7)
+                                .lineLimit(1)
+                                .foregroundStyle(reading.danger ? hudOrange : (reading.distance == nil ? Color.white.opacity(0.44) : Color.white))
+                            if reading.distance != nil {
+                                Text("m")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.white.opacity(0.54))
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                CarPlayMiniRoad(
+                    laneActive: reading.laneActive,
+                    leadVisible: reading.leadVisible,
+                    distance: reading.distance,
+                    danger: reading.danger
+                )
+                .frame(width: 106, height: 72)
+            }
+
+            VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 6) {
                     Text(reading.safetyStatusText)
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(reading.danger ? hudOrange : (reading.distance != nil || reading.laneActive ? hudMint : Color.white.opacity(0.62)))
+                        .foregroundStyle(reading.danger ? hudOrange : (reading.distance != nil || reading.laneActive ? hudMint : Color.white.opacity(0.66)))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     Spacer(minLength: 4)
                     if let refText = reading.minRefText {
                         Text(refText)
                             .font(.caption2)
                             .monospacedDigit()
                             .foregroundStyle(Color.white.opacity(0.56))
+                            .lineLimit(1)
+                    } else if let left = reading.footerLeftText {
+                        Text(left)
+                            .font(.caption2)
+                            .foregroundStyle(Color.white.opacity(0.48))
                             .lineLimit(1)
                     }
                 }
@@ -392,29 +514,11 @@ private struct CarPlayHUDCard: View {
                             .frame(width: max(3, bar.size.width * CGFloat(reading.safetyProgress)))
                     }
                 }
-                .frame(height: 4)
-
-                if !compact, (reading.footerLeftText != nil || reading.clockText != nil) {
-                    HStack {
-                        if let left = reading.footerLeftText {
-                            Text(left)
-                                .font(.system(size: 10))
-                                .foregroundStyle(Color.white.opacity(0.45))
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                        if let clk = reading.clockText {
-                            Text("GPS \(clk)")
-                                .font(.system(size: 10))
-                                .monospacedDigit()
-                                .foregroundStyle(Color.white.opacity(0.45))
-                        }
-                    }
-                }
+                .frame(height: 3.5)
             }
         }
-        .padding(compact ? 10 : 14)
-        .accessibilityElement(children: .combine)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 9)
     }
 }
 
@@ -548,20 +652,22 @@ private struct HUDShortcut: View {
                             .frame(width: 30, height: 30)
                             .clipShape(RoundedRectangle(cornerRadius: 7))
                         Spacer(minLength: 0)
-                        WidgetWordmark(height: 11, whiteColor: onDarkCard ? Color.white : Color.primary)
+                        WidgetWordmark(height: 9.5, whiteColor: onDarkCard ? Color.white : Color.primary)
                         Text("Mở nhanh HUD")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(onDarkCard ? Color.white.opacity(0.76) : Color.secondary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         Text("GPS · JASSO · ADAS")
                             .font(.caption2)
                             .foregroundStyle(onDarkCard ? Color.white.opacity(0.46) : Color.secondary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     CarPlayMiniRoad(laneActive: false, leadVisible: false, distance: nil, danger: false)
-                        .frame(width: 116)
+                        .frame(width: 106)
                 }
             default:
                 VStack(alignment: .leading, spacing: 8) {
@@ -571,14 +677,16 @@ private struct HUDShortcut: View {
                         .frame(width: 34, height: 34)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     Spacer(minLength: 0)
-                    WidgetWordmark(height: 10, whiteColor: onDarkCard ? Color.white : Color.primary)
+                    WidgetWordmark(height: 8.5, whiteColor: onDarkCard ? Color.white : Color.primary)
                     Text("Mở nhanh HUD")
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .foregroundStyle(onDarkCard ? Color.white.opacity(0.72) : Color.secondary)
                     Text("GPS · JASSO · ADAS")
                         .font(.caption2)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .foregroundStyle(onDarkCard ? Color.white.opacity(0.46) : Color.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }

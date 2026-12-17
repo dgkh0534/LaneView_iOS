@@ -238,32 +238,34 @@ struct RoadView: View {
         let activeAccent = caution ? amberWarn : mintGreen
         let corridorAccent = caution ? amberWarn : iceBlue
 
-        // 1. Deep Obsidian-Slate 3D Atmosphere + Clean Open Horizon Glow (ZERO buildings)
+        // 1. Seamless Deep Obsidian-Slate 3D Atmosphere (ZERO clipped horizon bands, ZERO buildings)
+        let horizonStop = min(0.45, max(0.18, horizonY / h))
         ctx.fill(
             Path(CGRect(origin: .zero, size: size)),
             with: .linearGradient(
-                Gradient(colors: [
-                    lerpColor((18, 25, 36), (5, 8, 15), t: nf),
-                    lerpColor((24, 34, 48), (8, 14, 24), t: nf),
-                    lerpColor((15, 22, 33), (5, 9, 16), t: nf)
+                Gradient(stops: [
+                    .init(color: lerpColor((14, 20, 30), (4, 7, 13), t: nf), location: 0.0),
+                    .init(color: lerpColor((22, 32, 46), (8, 15, 26), t: nf), location: horizonStop),
+                    .init(color: lerpColor((16, 24, 36), (6, 10, 18), t: nf), location: min(0.82, horizonStop + 0.34)),
+                    .init(color: lerpColor((12, 18, 28), (4, 7, 14), t: nf), location: 1.0)
                 ]),
                 startPoint: CGPoint(x: w * 0.5, y: 0),
                 endPoint: CGPoint(x: w * 0.5, y: h)
             )
         )
 
-        // Soft atmospheric horizon band
-        let horizonBand = CGRect(x: 0, y: max(0, horizonY - h * 0.12), width: w, height: h * 0.24)
+        // Full-canvas unclipped radial glow so atmosphere fades smoothly to 0 with zero hard edges
         ctx.fill(
-            Path(horizonBand),
+            Path(CGRect(origin: .zero, size: size)),
             with: .radialGradient(
-                Gradient(colors: [
-                    lerpColor((72, 118, 168), (34, 78, 128), t: nf, opacity: 0.26),
-                    Color.clear
+                Gradient(stops: [
+                    .init(color: lerpColor((72, 118, 168), (34, 78, 128), t: nf, opacity: 0.18), location: 0.0),
+                    .init(color: lerpColor((54, 92, 136), (22, 54, 92), t: nf, opacity: 0.06), location: 0.52),
+                    .init(color: Color.clear, location: 1.0)
                 ]),
                 center: CGPoint(x: w * 0.5, y: horizonY),
-                startRadius: 4,
-                endRadius: w * 0.62
+                startRadius: 2,
+                endRadius: max(w * 0.58, h * 0.42)
             )
         )
 

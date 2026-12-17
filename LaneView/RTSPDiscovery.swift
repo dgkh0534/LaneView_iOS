@@ -76,17 +76,23 @@ private enum RTSPNetProbe {
 
     // Single shared utility queue prevents GCD thread/queue explosion.
     private static let netQueue = DispatchQueue(label: "vn.laneview.discovery.net", qos: .utility)
+    private static let bsdQueue = DispatchQueue(label: "vn.laneview.discovery.bsd", qos: .utility, attributes: .concurrent)
 
     // Priority ports probed sequentially with generous timeout so embedded lwIP dashcam stacks
     // (small TCP PCB pool) are never flooded by parallel SYNs.
-    private static let priorityPorts: [UInt16] = [554, 8080, 80, 8554]
-    private static let secondaryPorts: [UInt16] = [8081, 3333, 5000, 9092, 8000, 7878, 8888, 1935]
+    private static let priorityPorts: [UInt16] = [554, 8080, 80, 8554, 8192]
+    private static let secondaryPorts: [UInt16] = [8081, 3333, 5000, 9092, 8000, 7878, 8888, 1935, 6666, 8082, 2222]
 
     // Comprehensive case-sensitive RTSP path catalog covering SigmaStar/MStar, Allwinner,
     // Sunplus/iCatch, JieLi, Generalplus, HiSilicon, Novatek, LingTong, JianRong, TXW82x & ONVIF.
     private static let rtspPaths: [String] = [
-        // Generalplus / Viidure / MStar / SigmaStar
+        // Generalplus / Viidure / Novatek / MStar / SigmaStar
         "/?action=stream",
+        "/xxx.mov",
+        "/livestream/1",
+        "/livestream/2",
+        "/livestream/11",
+        "/livestream/12",
         "/liveRTSP/av4",
         "/liveRTSP/av0",
         "/liveRTSP/av1",
@@ -295,6 +301,8 @@ private enum RTSPNetProbe {
         "/?custom=1&cmd=2015",
         "/System/info",
         "/stream/V1_LiveUrl?mobileUuid=laneview&quality=SD",
+        "/?custom=1&cmd=3001&par=1",
+        "/?custom=1&cmd=2001&par=1",
         "/?action=stream",
         "/DCIM/"
     ]
@@ -310,13 +318,15 @@ private enum RTSPNetProbe {
 
         let wifi = wifiIPv4()
         let hasWiFi = wifi != nil
+        let extraIfs = activeNonWiFiFlags()
         if let wifi = wifi {
-            lines.append("Wi-Fi iPhone (\(wifi.name)): \(wifi.ip) (mask \(wifi.mask))")
+            let note = extraIfs.isEmpty ? "" : " | Khác: \(extraIfs.joined(separator: ", "))"
+            lines.append("Wi-Fi iPhone (\(wifi.name)): \(wifi.ip) (mask \(wifi.mask))\(note)")
         } else {
             lines.append("Wi-Fi iPhone (en0): Không phát hiện IPv4 — kiểm tra đã kết nối Wi-Fi cam JASSO chưa")
         }
 
-        let hosts = candidateHosts(wifi: wifi, preferredHost: preferredHost)
+        var hosts = candidateHosts(wifi: wifi, preferredHost: preferredHost)
         lines.append("Host kiểm tra: \(hosts.joined(separator: ", "))")
 
         var discoveredURL: URL?
@@ -324,88 +334,139 @@ private enum RTSPNetProbe {
         var authRequiredURL: URL?
         var anyOpenPort = false
         var httpOrControlFound = false
-        var useWiFiPin = hasWiFi
+        var localNetworkBlocked = false
+        var aliveButClosedHosts: [String] = []
+        let useWiFiPin = hasWiFi
+        var useBSDDirect = false
+        let bsdIfName = wifi?.name
 
-        for (hostIdx, host) in hosts.enumerated() {
-            if Task.isCancelled { break }
-            let isPrimary = (hostIdx == 0)
+        func analyzeHost(_ host: String, isSameSubnet: Bool) async -> Bool {
+            if Task.isCancelled { return false }
             onProgress("Đang kiểm tra cổng trên \(host)…")
 
             var openPorts: [UInt16] = []
-            var primaryErrors: [String] = []
+            var hostErrors: [String] = []
+            var hostAliveRefused = false
 
-            // Probe priority ports sequentially to avoid overwhelming lwIP dashcam TCP stack.
+            // 1) Probe priority ports sequentially (friendly to embedded lwIP dashcam TCP stacks).
             for port in priorityPorts {
                 if Task.isCancelled { break }
-                let outcome = await probeTCP(
-                    host: host,
-                    port: port,
-                    timeout: isPrimary ? 1.4 : 0.65,
-                    requireWiFi: useWiFiPin
-                )
+                let outcome: TCPProbeOutcome
+                if useBSDDirect {
+                    outcome = await probeTCPDirectBSD(
+                        host: host,
+                        port: port,
+                        timeout: isSameSubnet ? 1.15 : 0.60,
+                        interfaceName: bsdIfName
+                    )
+                } else {
+                    outcome = await probeTCP(
+                        host: host,
+                        port: port,
+                        timeout: isSameSubnet ? 1.25 : 0.65,
+                        requireWiFi: useWiFiPin
+                    )
+                }
                 switch outcome {
                 case .open:
-                    openPorts.append(port)
+                    if !openPorts.contains(port) { openPorts.append(port) }
                 case .closed(let reason):
-                    if isPrimary {
-                        primaryErrors.append("\(port):\(reason)")
+                    if reason.contains("localnet_denied") || reason.contains("PolicyDenied") {
+                        localNetworkBlocked = true
+                    }
+                    if reason.contains("refused") {
+                        hostAliveRefused = true
+                    }
+                    if isSameSubnet {
+                        hostErrors.append("\(port):\(reason)")
                     }
                 }
             }
 
-            // If Wi-Fi pinning failed on all priority ports of the primary host, retry 554/8080
-            // once without interface pinning (handles unusual VPN/routing setups).
-            if isPrimary && openPorts.isEmpty && useWiFiPin {
-                onProgress("Thử lại cổng chính \(host) (chế độ tiêu chuẩn)…")
-                for port in [UInt16(554), UInt16(8080)] {
+            // 2) If NWConnection timed out on a same-subnet host (common when 4G/5G + no-internet dashcam Wi-Fi
+            //    are active simultaneously on iOS), bypass NWPath routing via BSD IP_BOUND_IF(en0) socket!
+            if isSameSubnet && openPorts.isEmpty && !useBSDDirect && !localNetworkBlocked {
+                onProgress("Thử kết nối trực tiếp \(wifi?.name ?? "en0") tới \(host)…")
+                var bsdErrors: [String] = []
+                for port in [UInt16(554), UInt16(8080), UInt16(80), UInt16(8192)] {
                     if Task.isCancelled { break }
-                    let retry = await probeTCP(host: host, port: port, timeout: 1.2, requireWiFi: false)
-                    if case .open = retry {
-                        openPorts.append(port)
-                        useWiFiPin = false
+                    let retry = await probeTCPDirectBSD(host: host, port: port, timeout: 1.05, interfaceName: bsdIfName)
+                    switch retry {
+                    case .open:
+                        if !openPorts.contains(port) { openPorts.append(port) }
+                        useBSDDirect = true
+                    case .closed(let reason):
+                        if reason.contains("localnet_denied") {
+                            localNetworkBlocked = true
+                        }
+                        if reason.contains("refused") {
+                            hostAliveRefused = true
+                            useBSDDirect = true
+                        }
+                        bsdErrors.append("\(port):\(reason)")
                     }
+                }
+                if openPorts.isEmpty && !bsdErrors.isEmpty {
+                    hostErrors.append("en0[\(bsdErrors.joined(separator: ","))]")
                 }
             }
 
-            // Only scan secondary dashcam control ports on the primary host (or when already found open).
-            if isPrimary || !openPorts.isEmpty {
+            // 3) Secondary dashcam control ports on ALL same-subnet hosts (so BOTH .1 and .254 get scanned!),
+            //    or whenever host responded (open or ECONNREFUSED).
+            if (isSameSubnet || hostAliveRefused || !openPorts.isEmpty) && !localNetworkBlocked {
                 onProgress("Đang kiểm tra cổng điều khiển \(host)…")
                 for port in secondaryPorts {
                     if Task.isCancelled { break }
-                    let outcome = await probeTCP(host: host, port: port, timeout: 0.55, requireWiFi: useWiFiPin)
-                    if case .open = outcome {
-                        openPorts.append(port)
+                    let outcome: TCPProbeOutcome = useBSDDirect
+                        ? await probeTCPDirectBSD(host: host, port: port, timeout: 0.55, interfaceName: bsdIfName)
+                        : await probeTCP(host: host, port: port, timeout: 0.55, requireWiFi: useWiFiPin)
+                    switch outcome {
+                    case .open:
+                        if !openPorts.contains(port) { openPorts.append(port) }
+                    case .closed(let reason):
+                        if reason.contains("localnet_denied") {
+                            localNetworkBlocked = true
+                        } else if reason.contains("refused") {
+                            hostAliveRefused = true
+                        }
                     }
                 }
             }
 
             if openPorts.isEmpty {
-                if isPrimary && !primaryErrors.isEmpty {
-                    lines.append("[\(host)] Không có cổng phản hồi (\(primaryErrors.joined(separator: ", ")))")
+                if hostAliveRefused && !aliveButClosedHosts.contains(host) {
+                    aliveButClosedHosts.append(host)
+                }
+                if isSameSubnet && !hostErrors.isEmpty {
+                    lines.append("[\(host)] Không có cổng phản hồi (\(hostErrors.joined(separator: ", ")))")
                 } else {
                     lines.append("[\(host)] Không có cổng phản hồi")
                 }
-                continue
+                return false
             }
 
             anyOpenPort = true
             let portList = openPorts.map(String.init).joined(separator: ", ")
-            lines.append("[\(host)] Cổng mở: \(portList)\(useWiFiPin ? " (Wi-Fi en0)" : "")")
+            let transportTag = useBSDDirect ? " (trực tiếp \(bsdIfName ?? "en0"))" : (useWiFiPin ? " (Wi-Fi en0)" : "")
+            lines.append("[\(host)] Cổng mở: \(portList)\(transportTag)")
 
-            // Step 1: Probe HTTP/raw endpoints FIRST on control/web ports (80, 8080, 8000, 8888, 5000)
+            let activeBSDIf: String? = useBSDDirect ? bsdIfName : nil
+
+            // Step 1: Probe HTTP/raw endpoints FIRST on control/web/MJPEG ports (80, 8080, 8192, 8000, 8888, 5000)
             // because Viidure/SigmaStar/Qubo/Novatek cameras either return the exact rtsp:// URL or
             // wake live-view mode when queried over HTTP!
             var hintedURLs: [URL] = []
             var hintedPaths: [String] = []
-            for port in openPorts where [80, 8080, 8000, 8888, 5000].contains(port) {
+            for port in openPorts where [80, 8080, 8192, 8000, 8888, 5000].contains(port) {
                 if Task.isCancelled { break }
                 httpOrControlFound = true
                 onProgress("Đang đọc phản hồi cổng \(host):\(port)…")
 
                 // First check if this port speaks RTSP directly (e.g., Viidure/Generalplus on :8080)
-                if let opt = await sendRTSP(host: host, port: port, method: "OPTIONS", path: "/", timeout: 1.0, requireWiFi: useWiFiPin) {
+                if port != 8192,
+                   let opt = await sendRTSP(host: host, port: port, method: "OPTIONS", path: "/", timeout: 1.0, requireWiFi: useWiFiPin, bsdInterface: activeBSDIf) {
                     lines.append("  [RTSP OPTIONS :\(port)] \(opt.statusLine)\(opt.server.map { " | Server: \($0)" } ?? "")\(opt.publicMethods.map { " | Public: \($0)" } ?? "")")
-                    if let found = await probeRTSPPaths(host: host, port: port, extraPaths: [], requireWiFi: useWiFiPin, lines: &lines, authURL: &authRequiredURL, onProgress: onProgress) {
+                    if let found = await probeRTSPPaths(host: host, port: port, extraPaths: [], requireWiFi: useWiFiPin, bsdInterface: activeBSDIf, lines: &lines, authURL: &authRequiredURL, onProgress: onProgress) {
                         discoveredURL = found
                         break
                     }
@@ -414,9 +475,10 @@ private enum RTSPNetProbe {
                 // Then probe HTTP endpoints & log raw response if non-HTTP or error.
                 var gotAnyHTTP = false
                 var consecutiveNoHTTP = 0
-                for path in httpProbePaths {
+                let pathsToTry = port == 8192 ? ["/", "/?action=stream"] : httpProbePaths
+                for path in pathsToTry {
                     if Task.isCancelled { break }
-                    let rawOutcome = await sendHTTPProbe(host: host, port: port, path: path, requireWiFi: useWiFiPin)
+                    let rawOutcome = await sendHTTPProbe(host: host, port: port, path: path, requireWiFi: useWiFiPin, bsdInterface: activeBSDIf)
                     switch rawOutcome {
                     case .http(let resp):
                         gotAnyHTTP = true
@@ -455,10 +517,10 @@ private enum RTSPNetProbe {
                 }
                 if discoveredURL != nil { break }
             }
-            if discoveredURL != nil { break }
+            if discoveredURL != nil { return true }
 
             // Log raw banner on known binary dashcam control ports (8081 GPSOCKET, 3333 JieLi CTP, 7878 Ambarella).
-            for port in openPorts where [8081, 3333, 7878, 9092].contains(port) {
+            for port in openPorts where [8081, 3333, 7878, 9092, 6666, 8082, 2222].contains(port) {
                 if Task.isCancelled { break }
                 httpOrControlFound = true
                 let tag: String
@@ -467,9 +529,10 @@ private enum RTSPNetProbe {
                 case 3333: tag = "JieLi-CTP?"
                 case 7878: tag = "Ambarella?"
                 case 9092: tag = "Viidure-9092?"
+                case 6666: tag = "JieLi/Hisilicon?"
                 default: tag = "Control"
                 }
-                let banner = await peekBanner(host: host, port: port, timeout: 0.6, requireWiFi: useWiFiPin)
+                let banner = await peekBanner(host: host, port: port, timeout: 0.6, requireWiFi: useWiFiPin, bsdInterface: activeBSDIf)
                 lines.append("  [PORT :\(port) \(tag)] Mở\(banner.map { " | Banner: \($0)" } ?? "")")
             }
 
@@ -480,7 +543,7 @@ private enum RTSPNetProbe {
                 let hPort = UInt16(hinted.port ?? 554)
                 let hPath = hinted.path.isEmpty ? "/" : hinted.path + (hinted.query.map { "?\($0)" } ?? "")
                 onProgress("Đang thử URL từ API: \(hinted.absoluteString)…")
-                if let resp = await sendRTSP(host: hHost, port: hPort, method: "DESCRIBE", path: hPath, timeout: 1.0, requireWiFi: useWiFiPin) {
+                if let resp = await sendRTSP(host: hHost, port: hPort, method: "DESCRIBE", path: hPath, timeout: 1.0, requireWiFi: useWiFiPin, bsdInterface: activeBSDIf) {
                     lines.append("  [HINT DESCRIBE \(hinted.absoluteString)] \(resp.statusLine)\(resp.videoCodec.map { " (\($0))" } ?? "")")
                     if resp.statusCode == 200 {
                         discoveredURL = hinted
@@ -488,30 +551,88 @@ private enum RTSPNetProbe {
                     }
                 }
             }
-            if discoveredURL != nil { break }
+            if discoveredURL != nil { return true }
 
-            // Step 2: Deep RTSP probe on 554 / 8554 / 9092 with hinted paths first + full ~150 path catalog.
+            // Step 2: Deep RTSP probe on 554 / 8554 / 9092 with hinted paths first + full path catalog.
             for port in openPorts where [554, 8554, 9092].contains(port) {
                 if Task.isCancelled { break }
                 onProgress("Đang dò RTSP chuyên sâu \(host):\(port)…")
-                if let opt = await sendRTSP(host: host, port: port, method: "OPTIONS", path: "/", timeout: 1.1, requireWiFi: useWiFiPin) {
+                if let opt = await sendRTSP(host: host, port: port, method: "OPTIONS", path: "/", timeout: 1.1, requireWiFi: useWiFiPin, bsdInterface: activeBSDIf) {
                     lines.append("  [RTSP OPTIONS :\(port)] \(opt.statusLine)\(opt.server.map { " | Server: \($0)" } ?? "")\(opt.publicMethods.map { " | Public: \($0)" } ?? "")")
                 } else {
                     lines.append("  [RTSP OPTIONS :\(port)] Không phản hồi RTSP")
                 }
-                if let found = await probeRTSPPaths(host: host, port: port, extraPaths: hintedPaths, requireWiFi: useWiFiPin, lines: &lines, authURL: &authRequiredURL, onProgress: onProgress) {
+                if let found = await probeRTSPPaths(host: host, port: port, extraPaths: hintedPaths, requireWiFi: useWiFiPin, bsdInterface: activeBSDIf, lines: &lines, authURL: &authRequiredURL, onProgress: onProgress) {
                     discoveredURL = found
                     break
                 }
             }
 
-            // If RTSP didn't return 200 OK but a live HTTP MJPEG/video stream was verified on :8080, use it!
+            // If RTSP didn't return 200 OK but a live HTTP MJPEG/video stream was verified (e.g. :8080 or :8192), use it!
             if discoveredURL == nil, let mjpeg = mjpegFallbackURL {
                 discoveredURL = mjpeg
             }
 
-            // Stop after analyzing the real responding dashcam host.
-            break
+            return true
+        }
+
+        for (hostIdx, host) in hosts.enumerated() {
+            if Task.isCancelled || localNetworkBlocked { break }
+            let isSameSubnet = (wifi?.prefix3 != nil && host.hasPrefix("\(wifi!.prefix3!).")) || (hostIdx == 0)
+            let responded = await analyzeHost(host, isSameSubnet: isSameSubnet)
+            if responded { break }
+        }
+
+        // If nothing responded on standard hosts, do a quick bounded sweep of extra common dashcam AP IPs on the active Wi-Fi subnet.
+        if !anyOpenPort && !localNetworkBlocked && !Task.isCancelled, let wifi = wifi, let prefix = wifi.prefix3 {
+            let extraEndings = ["2", "3", "10", "20", "100", "101", "169", "253"]
+            let extraHosts = extraEndings.map { "\(prefix).\($0)" }.filter { $0 != wifi.ip && !hosts.contains($0) }
+            if !extraHosts.isEmpty {
+                onProgress("Đang rà thêm thiết bị trên dải \(prefix).x…")
+                let foundExtra: (host: String?, blocked: Bool) = await withTaskGroup(of: (String, TCPProbeOutcome).self) { group in
+                    for eh in extraHosts {
+                        group.addTask {
+                            for p in [UInt16(80), UInt16(554), UInt16(8080), UInt16(8192)] {
+                                if Task.isCancelled { return (eh, .closed("cancelled")) }
+                                let out = await probeTCPDirectBSD(host: eh, port: p, timeout: 1.0, interfaceName: wifi.name)
+                                switch out {
+                                case .open:
+                                    return (eh, .open)
+                                case .closed(let r):
+                                    if r.contains("localnet_denied") || r.contains("refused") {
+                                        return (eh, .closed(r))
+                                    }
+                                }
+                            }
+                            return (eh, .closed("timeout"))
+                        }
+                    }
+                    var hitHost: String?
+                    var blocked = false
+                    for await (eh, out) in group {
+                        switch out {
+                        case .open:
+                            if hitHost == nil { hitHost = eh; group.cancelAll() }
+                        case .closed(let r):
+                            if r.contains("localnet_denied") { blocked = true; group.cancelAll() }
+                            else if r.contains("refused") && hitHost == nil { hitHost = eh; group.cancelAll() }
+                        }
+                    }
+                    return (hitHost, blocked)
+                }
+                if foundExtra.blocked {
+                    localNetworkBlocked = true
+                } else if let eh = foundExtra.host {
+                    useBSDDirect = true
+                    hosts.append(eh)
+                    lines.append("[Rà subnet] Phát hiện thiết bị hoạt động tại \(eh)")
+                    _ = await analyzeHost(eh, isSameSubnet: true)
+                }
+            }
+        }
+
+        if !aliveButClosedHosts.isEmpty {
+            lines.append("Host phản hồi mạng (nhưng đóng cổng chuẩn): \(aliveButClosedHosts.joined(separator: ", "))")
         }
 
         let summaryText: String
@@ -521,14 +642,24 @@ private enum RTSPNetProbe {
         } else if let authURL = authRequiredURL {
             summaryText = "Cam mở RTSP tại \(authURL.absoluteString) nhưng yêu cầu mật khẩu"
             lines.append("KẾT QUẢ: CẦN XÁC THỰC (401) -> \(authURL.absoluteString)")
+        } else if localNetworkBlocked {
+            summaryText = "iOS đang chặn quyền Mạng cục bộ · mở Cài đặt → LaneView → bật Mạng cục bộ"
+            lines.append("KẾT QUẢ: BỊ CHẶN QUYỀN MẠNG CỤC BỘ (Bật Cài đặt -> Quyền riêng tư -> Mạng cục bộ -> LaneView)")
         } else if httpOrControlFound {
             summaryText = "Đã lấy log cổng điều khiển — sao chép log gửi phân tích"
             lines.append("KẾT QUẢ: CHƯA THẤY PATH RTSP 200 OK (XEM LOG CỔNG ĐIỀU KHIỂN)")
         } else if !anyOpenPort {
-            summaryText = wifi == nil
-                ? "Chưa kết nối Wi-Fi camera JASSO"
-                : "Không thấy cổng camera mở · kiểm tra Wi-Fi JASSO và quyền Mạng cục bộ"
+            if wifi == nil {
+                summaryText = "Chưa kết nối Wi-Fi camera JASSO"
+            } else if !aliveButClosedHosts.isEmpty {
+                summaryText = "Thấy thiết bị tại \(aliveButClosedHosts[0]) nhưng đóng cổng RTSP/HTTP"
+            } else {
+                summaryText = "Không thấy cổng camera mở · kiểm tra đúng Wi-Fi JASSO, tắt VPN và bật Mạng cục bộ"
+            }
             lines.append("KẾT QUẢ: KHÔNG CÓ CỔNG PHẢN HỒI")
+            if let wifi = wifi {
+                lines.append("GỢI Ý: Vào Cài đặt Wi-Fi bấm (i) ở Wi-Fi cam JASSO xem mục 'Bộ định tuyến' (IP cam), kiểm tra quyền Mạng cục bộ của LaneView và tắt tạm 4G/VPN nếu cần (en0=\(wifi.ip)).")
+            }
         } else {
             summaryText = "Chưa dò ra luồng RTSP phù hợp — sao chép log để phân tích"
             lines.append("KẾT QUẢ: KHÔNG TÌM THẤY ĐƯỜNG DẪN RTSP HỢP LỆ")
@@ -546,6 +677,7 @@ private enum RTSPNetProbe {
         port: UInt16,
         extraPaths: [String],
         requireWiFi: Bool,
+        bsdInterface: String?,
         lines: inout [String],
         authURL: inout URL?,
         onProgress: @escaping @Sendable (String) -> Void
@@ -565,7 +697,7 @@ private enum RTSPNetProbe {
                 onProgress("Đang thử \(idx + 1)/\(total): :\(port)\(path)")
             }
             let displayURL = "rtsp://\(host):\(port)\(path)"
-            guard let resp = await sendRTSP(host: host, port: port, method: "DESCRIBE", path: path, timeout: 0.65, requireWiFi: requireWiFi) else {
+            guard let resp = await sendRTSP(host: host, port: port, method: "DESCRIBE", path: path, timeout: 0.65, requireWiFi: requireWiFi, bsdInterface: bsdInterface) else {
                 countNoReply += 1
                 consecutiveNoReply += 1
                 if consecutiveNoReply >= 5 {
@@ -604,6 +736,34 @@ private enum RTSPNetProbe {
         let ip: String
         let mask: String
         let prefix3: String?
+    }
+
+    private static func activeNonWiFiFlags() -> [String] {
+        var addrList: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrList) == 0, let first = addrList else { return [] }
+        defer { freeifaddrs(addrList) }
+
+        var hasCellular = false
+        var hasVPN = false
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            let flags = Int32(current.pointee.ifa_flags)
+            let up = (flags & IFF_UP) != 0
+            let running = (flags & IFF_RUNNING) != 0
+            if up && running,
+               let addr = current.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_INET),
+               let namePtr = current.pointee.ifa_name {
+                let name = String(cString: namePtr)
+                if name.hasPrefix("pdp_ip") { hasCellular = true }
+                if name.hasPrefix("utun") || name.hasPrefix("ipsec") { hasVPN = true }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        var out: [String] = []
+        if hasCellular { out.append("4G/5G bật") }
+        if hasVPN { out.append("VPN/Tunnel") }
+        return out
     }
 
     private static func wifiIPv4() -> InterfaceInfo? {
@@ -704,14 +864,13 @@ private enum RTSPNetProbe {
         return out
     }
 
-    // MARK: - Bounded Network Probes (Wi-Fi Pinned & Thread-Safe)
+    // MARK: - Bounded Network Probes (Wi-Fi Pinned + Direct BSD IP_BOUND_IF Fallback)
 
     private static func makeTCPParameters(requireWiFi: Bool) -> NWParameters {
         let params = NWParameters.tcp
         if requireWiFi {
             params.requiredInterfaceType = .wifi
             params.prohibitedInterfaceTypes = [.cellular]
-            params.prohibitExpensivePaths = true
         }
         return params
     }
@@ -745,6 +904,86 @@ private enum RTSPNetProbe {
     private enum TCPProbeOutcome: Sendable {
         case open
         case closed(String)
+    }
+
+    private static func posixReason(_ code: Int32) -> String {
+        switch code {
+        case ECONNREFUSED:
+            return "refused(\(code))"
+        case EPERM, EACCES:
+            return "localnet_denied(\(code))"
+        case EHOSTUNREACH:
+            return "unreach(\(code))"
+        case ENETUNREACH:
+            return "net_unreach(\(code))"
+        case ENETDOWN:
+            return "net_down(\(code))"
+        case ETIMEDOUT:
+            return "timeout"
+        default:
+            return "POSIX(\(code))"
+        }
+    }
+
+    private static func makeTimeval(_ seconds: TimeInterval) -> timeval {
+        let clamped = max(0.25, min(5.0, seconds))
+        let sec = Int(clamped)
+        let usec = Int32((clamped - Double(sec)) * 1_000_000.0)
+        return timeval(tv_sec: __darwin_time_t(sec), tv_usec: __darwin_suseconds_t(usec))
+    }
+
+    private static func configureBSDSocket(_ fd: Int32, timeout: TimeInterval, interfaceName: String?) {
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var connSec = Int32(max(1, min(4, Int(ceil(timeout)))))
+        _ = Darwin.setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &connSec, socklen_t(MemoryLayout<Int32>.size))
+
+        var tv = makeTimeval(timeout)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        if let ifName = interfaceName, !ifName.isEmpty {
+            var ifIndex = Darwin.if_nametoindex(ifName)
+            if ifIndex != 0 {
+                _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIndex, socklen_t(MemoryLayout<UInt32>.size))
+            }
+        }
+    }
+
+    private static func probeTCPDirectBSD(host: String, port: UInt16, timeout: TimeInterval, interfaceName: String?) async -> TCPProbeOutcome {
+        await withCheckedContinuation { cont in
+            bsdQueue.async {
+                let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+                guard fd >= 0 else {
+                    cont.resume(returning: .closed("sock(\(errno))"))
+                    return
+                }
+                defer { Darwin.close(fd) }
+
+                configureBSDSocket(fd, timeout: timeout, interfaceName: interfaceName)
+
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = port.bigEndian
+                guard Darwin.inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
+                    cont.resume(returning: .closed("bad_ip"))
+                    return
+                }
+
+                let rc = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                if rc == 0 {
+                    cont.resume(returning: .open)
+                } else {
+                    cont.resume(returning: .closed(posixReason(errno)))
+                }
+            }
+        }
     }
 
     private static func probeTCP(host: String, port: UInt16, timeout: TimeInterval, requireWiFi: Bool) async -> TCPProbeOutcome {
@@ -789,8 +1028,9 @@ private enum RTSPNetProbe {
     private static func shortError(_ err: NWError) -> String {
         switch err {
         case .posix(let code):
-            return "POSIX(\(code.rawValue))"
+            return posixReason(code.rawValue)
         case .dns(let code):
+            if code == -65570 { return "PolicyDenied" }
             return "DNS(\(code))"
         case .tls(let code):
             return "TLS(\(code))"
@@ -843,7 +1083,94 @@ private enum RTSPNetProbe {
         return bodyCount == 0
     }
 
-    private static func exchangeRaw(host: String, port: UInt16, request: Data?, timeout: TimeInterval, requireWiFi: Bool, readHTTPBody: Bool = false) async -> RawIO {
+    private static func exchangeRawDirectBSD(host: String, port: UInt16, request: Data?, timeout: TimeInterval, interfaceName: String, readHTTPBody: Bool) async -> RawIO {
+        await withCheckedContinuation { cont in
+            bsdQueue.async {
+                let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+                guard fd >= 0 else {
+                    cont.resume(returning: .empty("sock(\(errno))"))
+                    return
+                }
+                defer { Darwin.close(fd) }
+
+                configureBSDSocket(fd, timeout: timeout, interfaceName: interfaceName)
+
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = port.bigEndian
+                guard Darwin.inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
+                    cont.resume(returning: .empty("bad_ip"))
+                    return
+                }
+
+                let rc = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                if rc != 0 {
+                    cont.resume(returning: .empty("connect: \(posixReason(errno))"))
+                    return
+                }
+
+                if let payload = request, !payload.isEmpty {
+                    var sentTotal = 0
+                    while sentTotal < payload.count {
+                        let wrote = payload.withUnsafeBytes { rawBuf -> Int in
+                            guard let base = rawBuf.baseAddress else { return -1 }
+                            return Darwin.send(fd, base.advanced(by: sentTotal), payload.count - sentTotal, 0)
+                        }
+                        if wrote > 0 {
+                            sentTotal += wrote
+                        } else {
+                            cont.resume(returning: .empty("send: \(posixReason(errno))"))
+                            return
+                        }
+                    }
+                }
+
+                var result = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                var chunks = 0
+                let deadline = Date().addingTimeInterval(timeout)
+                while result.count < 8192 && Date() < deadline {
+                    if !result.isEmpty {
+                        var shortTV = makeTimeval(0.32)
+                        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &shortTV, socklen_t(MemoryLayout<timeval>.size))
+                    }
+                    let n = Darwin.recv(fd, &buf, min(buf.count, 8192 - result.count), 0)
+                    if n > 0 {
+                        result.append(contentsOf: buf[0..<n])
+                        chunks += 1
+                        if !readHTTPBody || chunks >= 3 || !needsMoreHTTPBody(result) {
+                            break
+                        }
+                    } else if n == 0 {
+                        break
+                    } else {
+                        let err = errno
+                        if result.isEmpty {
+                            cont.resume(returning: .empty(err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT ? "timeout" : "recv: \(posixReason(err))"))
+                            return
+                        }
+                        break
+                    }
+                }
+
+                if !result.isEmpty {
+                    cont.resume(returning: .data(result))
+                } else {
+                    cont.resume(returning: .empty("timeout"))
+                }
+            }
+        }
+    }
+
+    private static func exchangeRaw(host: String, port: UInt16, request: Data?, timeout: TimeInterval, requireWiFi: Bool, readHTTPBody: Bool = false, bsdInterface: String? = nil) async -> RawIO {
+        if let ifName = bsdInterface, !ifName.isEmpty {
+            return await exchangeRawDirectBSD(host: host, port: port, request: request, timeout: timeout, interfaceName: ifName, readHTTPBody: readHTTPBody)
+        }
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return .empty("invalid port") }
         return await withCheckedContinuation { cont in
             let gate = OnceGate()
@@ -921,8 +1248,8 @@ private enum RTSPNetProbe {
         }
     }
 
-    private static func peekBanner(host: String, port: UInt16, timeout: TimeInterval, requireWiFi: Bool) async -> String? {
-        switch await exchangeRaw(host: host, port: port, request: nil, timeout: timeout, requireWiFi: requireWiFi) {
+    private static func peekBanner(host: String, port: UInt16, timeout: TimeInterval, requireWiFi: Bool, bsdInterface: String? = nil) async -> String? {
+        switch await exchangeRaw(host: host, port: port, request: nil, timeout: timeout, requireWiFi: requireWiFi, bsdInterface: bsdInterface) {
         case .data(let d):
             return formatRawPreview(d)
         case .empty:
@@ -954,11 +1281,11 @@ private enum RTSPNetProbe {
         let videoCodec: String?
     }
 
-    private static func sendRTSP(host: String, port: UInt16, method: String, path: String, timeout: TimeInterval = 0.85, requireWiFi: Bool) async -> RTSPResponse? {
+    private static func sendRTSP(host: String, port: UInt16, method: String, path: String, timeout: TimeInterval = 0.85, requireWiFi: Bool, bsdInterface: String? = nil) async -> RTSPResponse? {
         let target = "rtsp://\(host):\(port)\(path)"
         let req = "\(method) \(target) RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\nUser-Agent: LibVLC/3.0.18\r\n\r\n"
         guard let payload = req.data(using: .utf8) else { return nil }
-        guard case .data(let data) = await exchangeRaw(host: host, port: port, request: payload, timeout: timeout, requireWiFi: requireWiFi) else {
+        guard case .data(let data) = await exchangeRaw(host: host, port: port, request: payload, timeout: timeout, requireWiFi: requireWiFi, bsdInterface: bsdInterface) else {
             return nil
         }
         let raw = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
@@ -1007,10 +1334,10 @@ private enum RTSPNetProbe {
         case noResponse(String)
     }
 
-    private static func sendHTTPProbe(host: String, port: UInt16, path: String, requireWiFi: Bool) async -> HTTPProbeOutcome {
+    private static func sendHTTPProbe(host: String, port: UInt16, path: String, requireWiFi: Bool, bsdInterface: String? = nil) async -> HTTPProbeOutcome {
         let req = "GET \(path) HTTP/1.1\r\nHost: \(host):\(port)\r\nUser-Agent: LibVLC/3.0.18\r\nConnection: close\r\n\r\n"
         guard let payload = req.data(using: .utf8) else { return .noResponse("encode") }
-        switch await exchangeRaw(host: host, port: port, request: payload, timeout: 1.3, requireWiFi: requireWiFi, readHTTPBody: true) {
+        switch await exchangeRaw(host: host, port: port, request: payload, timeout: 1.3, requireWiFi: requireWiFi, readHTTPBody: true, bsdInterface: bsdInterface) {
         case .empty(let reason):
             return .noResponse(reason)
         case .data(let data):
