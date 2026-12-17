@@ -1,92 +1,33 @@
-# LaneView 5.2.1 (Build 58) — HUD Minimalist, Apple Maps, Waze, Widget iPhone & CarPlay Release
+# LaneView 5.2.1 (Build 58) — HUD, Apple Maps, Tự dò RTSP JASSO & ADAS bám xe chuẩn
 
-Phiên bản hoàn thiện phát triển tiếp từ **LaneView 5.2.0 (build 57)**, giữ nguyên toàn bộ module ADAS, YOLOP (`yolop.onnx`), hiệu chuẩn 6 mốc (`Calibration.swift` + `RangeValidation.swift`), kết nối RTSP/SmartConnect, Bundle ID (`vn.laneview.ios`, `vn.laneview.ios.widget`) và GitHub Actions workflow hiện có.
+Bản cập nhật **LaneView 5.2.1 (build 58)** giữ nguyên toàn bộ Bundle ID (`vn.laneview.ios`, `vn.laneview.ios.widget`), mô hình `yolop.onnx`, hiệu chuẩn `RangeValidation.swift`, và 95 bài test gốc `Tests/main.swift`.
 
-## 1. Thay đổi chính so với 5.2.0
+## Điểm mới chính
 
-### Hiệu năng & Giảm nhiệt iPhone 16 Pro
-- **Khởi tạo lười phần cứng, VLC & MapKit (`Services.swift`, `RTSP.swift`, `MapHUDView.swift`)**: `VLCMediaPlayer` và `AVCaptureSession` chỉ được khởi tạo khi người dùng chủ động mở camera JASSO hoặc camera sau iPhone; `MapHUDView` (Apple MapKit) chỉ được gắn vào cây giao diện khi chuyển sang tab **Bản đồ**. Ở chế độ HUD-only, ứng dụng hoàn toàn không khởi tạo camera, LibVLC, YOLOP, pipeline inference hay MapKit.
-- **Loại bỏ vòng vẽ 2 Hz vô điều kiện (`LaneViewApp.swift`)**: Gỡ bỏ `TimelineView(.periodic(by: 0.5))` và `companionTimer` chạy liên tục kể cả khi rảnh. Giao diện HUD chuyển sang cập nhật theo sự kiện GPS; watchdog 0.5 giây (`.task(id: active)`) chỉ chạy khi camera/RTSP đang hoạt động để xóa khung hình AI quá hạn 1.5 giây.
-- **Tự điều tiết tần suất Live Activity (`HUDPolicy.swift`, `Companion.swift`)**: Tần suất tối thiểu 1.0 giây khi có số đo ADAS (tránh nhấp nháy `staleDate` 1.5 giây), 1.5 giây ở chế độ GPS-only, và tự nới lên 2.5 giây khi iPhone ở trạng thái nhiệt `.serious` hoặc bật Chế độ nguồn điện thấp.
+1. **Tự dò RTSP & xuất nhật ký camera JASSO (`LaneView/RTSPDiscovery.swift`)**
+   - Mở **Nguồn camera** → bấm **Tự dò RTSP & lấy log cam** khi iPhone đang kết nối Wi-Fi camera JASSO.
+   - Tự đọc địa chỉ Wi-Fi `en0`, quét nhanh cổng `554 / 8554 / 80 / 8080 / 1935` trên gateway camera, thử `OPTIONS` + `DESCRIBE` với các đường dẫn RTSP phổ biến (`/live`, `/stream`, `/livestream/12`, `/livestream/11`, `/live/ch00_0`, `/h264`, `/movie/live`, ...).
+   - Khi thấy luồng `200 OK`: tự điền URL và kết nối ngay vào VLC + ADAS.
+   - Nếu cam chặn/chỉ mở HTTP: xuất log kỹ thuật gọn, hỗ trợ **Sao chép log dò cam** hoặc **Chia sẻ log dò cam** để phân tích ngay.
 
-### HUD Minimalist, Apple Maps & Chạy song song Waze
-- **Tab Bản đồ Apple Maps (`MapHUDView.swift`, `LaneViewApp.swift`)**:
-  - Bổ sung tab **Bản đồ** cạnh **HUD / ADAS / Camera**, chạy **Apple MapKit** trực tiếp trên iPhone với nền 2D phẳng (`.elevation(.flat)`) để giảm tải GPU, hỗ trợ bám hướng xe (`followsHeading: true`), bật/tắt lớp giao thông, chuyển chế độ Bản đồ/Vệ tinh và ghim tốc độ GPS thật góc trên.
-  - Hỗ trợ tìm điểm đến (`MKLocalSearch`), tính lộ trình ô tô (`MKDirections` + đường tuyến `MapPolyline` kèm cự ly & thời gian dự kiến), mở sang Apple Maps hoặc chuyển thẳng điểm đến đó sang **Waze** (`Đi bằng Waze` dùng `waze://?ll=lat,lon&navigate=yes`).
-  - Tự tắt GPS khi rời tab Bản đồ hoặc ra nền nếu chưa bật Live Activity để không hao pin/nóng máy.
-  - Ghi rõ Apple Maps chạy trên iPhone (không gồm cảnh báo camera của Waze và không thay thế app dẫn đường CarPlay).
-- **Mở Waze chuẩn chính thức (`HUDView.swift`, `MapHUDView.swift`, `HUDPolicy.swift`, `project.yml`)**: Bổ sung `LSApplicationQueriesSchemes: [waze]` trong `Info.plist`. Ưu tiên mở trực tiếp `waze://` (hoặc `waze://?ll=...&navigate=yes` khi đã chọn điểm đến trên Bản đồ), tự động fallback sang App Store (`https://apps.apple.com/app/id323229106`) hoặc Universal Link (`https://waze.com/ul`).
-- **Hiển thị độ mới & phân biệt rõ số đo**: HUD hiển thị rõ `Tốc độ GPS · HH:mm:ss` khi fix hợp lệ, tách biệt hoàn toàn với `Khoảng cách ước tính`. Màn hình ADAS cũng dùng `gps.currentSpeed` có kiểm tra độ mới và nhãn `Tốc độ GPS`.
-- **Xử lý chặt quyền Vị trí & Live Activities**:
-  - `SpeedService` dừng `stopUpdatingLocation()` ngay khi bị chuyển sang `.reducedAccuracy` hoặc `.denied`/`.restricted`, tránh ghi đè thông báo lỗi.
-  - Tách trạng thái `hudActive` khỏi `enabled` (Live Activity): nếu người dùng tắt quyền Live Activities, HUD GPS trong app vẫn hoạt động ở foreground (tự tắt GPS khi vào nền để tránh tốn pin/nóng máy) và hiện lối tắt **Cài đặt**.
-  - Xóa Live Activity mồ côi (`clearOrphans()`) trước khi tạo mới, tránh nhân đôi Live Activity.
-- **Nút màu trắng, chấm trạng thái & Footer gia hạn không khung viền**:
-  - Đổi toàn bộ nút chính (`Bật HUD` / `Tắt HUD`, `Mở camera` / `Dừng`) sang nền trắng chữ đen (`.tint(.white).foregroundStyle(.black)`) và các nút phụ (`Mở Waze`, `Đi bằng Waze`, `Nguồn camera`, `Cài đặt`, `Thông tin`) sang chữ trắng trên kính tối.
-  - Gỡ bỏ hoàn toàn khung viền, hộp nền và đường kẻ ngang ở footer ngày hết hạn ký trên cả tab HUD và tab Bản đồ (vẫn giữ tách biệt khỏi `ScrollView` để không chồng lấn nội dung).
-  - Chấm trạng thái Camera: xanh mint (đang hoạt động), vàng (đang kết nối), xám (đang tắt), không thêm chữ phụ ở góc preview.
-  - Nâng cấp bộ giải mã CMS trong `SigningExpiry.swift` hỗ trợ cả **definite-length DER** và **indefinite-length BER / constructed OCTET STRING** trên `embedded.mobileprovision`; vẫn fail-closed và hiển thị đúng `"Hết hạn ký: Không xác định"` khi không đọc được profile.
+2. **Thuật toán ADAS bám xe gần trước mặt nhất & làm mượt làn đường (`LaneView/ADASTracker.swift`)**
+   - **Lọc bỏ xe xa và xe khác làn**: loại bỏ khung nhỏ ở xa (`y2 < 0.46`, rộng/cao `< 5.5%`) và xe nằm ngoài hành lang làn đường trước mặt.
+   - **Khóa 1 xe gần nhất phía trước (`LeadVehicleTracker`)**: chỉ bám 1 xe gần nhất trong làn, dùng vùng chết vi mô (`deadband = 0.006`) + lọc EMA thích ứng (`alpha = 0.24–0.62`) + trễ chuyển mục tiêu 2 khung liên tiếp (hết giật/nhảy qua lại giữa hai xe) + giữ mượt tối đa 2 khung rớt tạm (`<= 0.65s`).
+   - **Làm mượt làn đường (`LaneStabilizer`)**: khớp cong bậc 2 có chính quy hóa + lọc điểm nhiễu IRLS trong đúng phạm vi `[minY, maxY]` quan sát được (không bao giờ bịa vạch làn), chặn nhảy vọt bất thường 1 khung và giữ mượt khi đi qua vạch đứt (`<= 0.60s`).
+   - **An toàn cự ly hiệu chuẩn**: gắn cờ `leadCoasted` và `laneCoasted` trên `RoadFrame` — `RangeProfile.reading` chỉ tính khoảng cách mét từ khung đo thật mới nhất, không tính từ khung giữ tạm.
 
-### Widget iPhone & CarPlay
-- **Live Activity (`LaneViewWidget.swift`, `LaneActivity.swift`)**:
-  - Xóa lỗi lặp nhãn `"GPS"` / `"Chờ GPS"` 2 lần trên Màn hình khóa; truyền `statusNote` trung thực khi chưa có tín hiệu GPS.
-  - Hoàn thiện vùng mở rộng Dynamic Island (`.leading`, `.trailing`, `.center`, `.bottom`) và đặt màu nút hệ thống Live Activity sang trắng.
-  - Giữ `.supplementalActivityFamilies([.small])` cho CarPlay Live Activity (tự ẩn số liệu về `—` khi hết hạn hoặc ra nền).
-- **Widget mở nhanh (`LaneStatusWidget`)**:
-  - Giữ đủ 3 family `[.systemSmall, .systemMedium, .accessoryRectangular]` (CarPlay dùng `.systemSmall`).
-  - Hỗ trợ `@Environment(\.showsWidgetContainerBackground)`, `@Environment(\.widgetRenderingMode)` và `.widgetAccentable()` cho StandBy, CarPlay và Home Screen chế độ Tinted/Accented.
+3. **Giao diện ADAS kiểu Honda SENSING / Civic & CR-V (`RoadView`, `CameraDetectionOverlay`)**
+   - Nền cụm đồng hồ tối tối giản, xe chủ ở giữa phía dưới, dải làn đường phát sáng mượt, chùm cảm biến hướng về duy nhất xe trước đang bám và bật cảnh báo cam khi khoảng cách hiệu chuẩn thấp hơn mức tối thiểu theo tốc độ.
+   - Chế độ Camera vẽ khung góc (corner brackets) quanh duy nhất xe trước đang bám.
 
----
+4. **HUD CarPlay song song Waze & Bản đồ Apple Maps**
+   - 4 tab: **HUD** / **Bản đồ** / **ADAS** / **Camera** (khởi tạo lười VLC, Camera và MapKit để mát máy).
+   - Nút chính nền trắng chữ đen (`.tint(.white).foregroundStyle(.black)`), phần hạn ký cuối trang tối giản không khung viền.
 
-## 2. Hướng dẫn cập nhật & Build IPA trên Windows + GitHub Actions
+## Kiểm thử trên macOS / CI
 
-> **Lưu ý an toàn**: Sao lưu sẵn một file IPA ổn định (bản cũ đang dùng được) trước khi cài đè để tiết kiệm lượt ký Sideloadly. Không cài lên iPhone trước khi GitHub Actions báo **PASS** và đã kiểm tra `LaneViewWidget.appex` bên trong IPA.
-
-### Bước 1: Áp dụng bản vá trên Windows (PowerShell)
-Tải `LaneView_5_2_1_HUD_Patch.zip` và `Push-LaneView-5.2.1.ps1` vào thư mục `Downloads`, rồi chạy:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\Downloads\Push-LaneView-5.2.1.ps1"
+```bash
+bash Scripts/test_hud.sh
 ```
 
-Hoặc giải nén & push thủ công:
-
-```powershell
-cd "$env:USERPROFILE\Downloads\LaneView_iOS_Fixed"
-Expand-Archive -LiteralPath "$env:USERPROFILE\Downloads\LaneView_5_2_1_HUD_Patch.zip" -DestinationPath . -Force
-git add Shared/HUDPolicy.swift Shared/LaneActivity.swift LaneView/SigningExpiry.swift LaneView/Services.swift LaneView/RTSP.swift LaneView/Companion.swift LaneView/HUDView.swift LaneView/MapHUDView.swift LaneView/LaneViewApp.swift LaneView/Diagnostics.swift LaneViewWidget/LaneViewWidget.swift project.yml Scripts/Get-LatestIPA.ps1 Scripts/test_hud.sh Tests/HUD/main.swift README_5_2_1_HUD.md TEST_RESULTS_5_2_1_HUD.txt
-git commit -m "LaneView 5.2.1 - Apple Maps tab, Waze companion, white buttons & borderless footer"
-git push origin main
-```
-
-### Bước 2: Kiểm tra Artifact IPA trước khi cài Sideloadly
-1. Mở tab **Actions** trên GitHub repo (`dgkh0534/LaneView_iOS`), chờ workflow **Build unsigned iOS IPA** hoàn tất màu xanh.
-2. Tải artifact `LaneView-iOS-unsigned` (hoặc chạy `.\Scripts\Get-LatestIPA.ps1`).
-3. Kiểm tra nhanh cấu trúc IPA bằng PowerShell trước khi mở Sideloadly:
-
-```powershell
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$ipa = "$env:USERPROFILE\Downloads\LaneView_unsigned.ipa"
-$zip = [System.IO.Compression.ZipFile]::OpenRead($ipa)
-$entries = $zip.Entries | Select-Object -ExpandProperty FullName
-$zip.Dispose()
-
-# Phải có tất cả các mục sau:
-$entries | Where-Object { $_ -match 'yolop\.onnx$|LaneViewWidget\.appex/Info\.plist$|LaneView\.app/Info\.plist$' }
-```
-
-### Bước 3: Cài đặt / Re-sign bằng Sideloadly
-1. Mở **Sideloadly**, chọn `LaneView_unsigned.ipa`.
-2. Dùng **đúng Apple ID** đã dùng trước đây; giữ nguyên Bundle ID mặc định (`vn.laneview.ios`).
-3. Trong mục **Advanced Options** của Sideloadly: **KHÔNG** bật gỡ bỏ App Extensions / Plugins.
-4. Nhấn **Start** để ký và nạp lên iPhone 16 Pro qua cáp USB.
-
----
-
-## 3. Danh sách kiểm thử bắt buộc trên iPhone 16 Pro & Honda City RS (khi xe đỗ)
-
-1. **Biên dịch Xcode & Test tự động**: Xác nhận GitHub Actions `xcodebuild` PASS cả `LaneView` và `LaneViewWidget`; trên Mac chạy thêm `bash Scripts/test_hud.sh` (36 assertions) và `Tests/main.swift` (95 assertions).
-2. **Tab Bản đồ Apple Maps**: Kiểm tra hiển thị vị trí thật, tốc độ GPS góc trên, tìm địa điểm khi xe đỗ, vẽ lộ trình ô tô, nút `Đi bằng Waze` mở đúng tọa độ trên Waze, và GPS tự tắt khi rời tab Bản đồ nếu HUD đang tắt.
-3. **Widget iPhone & Live Activity**: Thêm `LaneView HUD` (`systemSmall`, `systemMedium`, `accessoryRectangular`), kiểm tra Dynamic Island & Màn hình khóa, kiểm tra chạy song song với Waze trên CarPlay có dây (Honda City RS).
-4. **Nhiệt độ & Hiệu năng**: So sánh 15–20 phút chế độ HUD-only, Bản đồ Apple Maps và ADAS/Camera bằng Xcode Instruments.
-5. **Footer gia hạn & Nút trắng**: Kiểm tra nút trắng rõ nét trên nền tối và footer ngày hết hạn không có khung viền.
+> Lưu ý: Bản đóng gói được kiểm tra tĩnh và mô phỏng thuật toán trên Linux sandbox; biên dịch Xcode 27 và chạy thực tế trên iPhone 16 Pro / CarPlay / camera JASSO được thực hiện qua GitHub Actions và kiểm thử thực tế trên máy.

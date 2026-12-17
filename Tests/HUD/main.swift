@@ -61,13 +61,11 @@ let sampleExpiry = Date(timeIntervalSince1970: 1_800_000_000)
 let samplePlist = try! PropertyListSerialization.data(fromPropertyList: ["ExpirationDate": sampleExpiry, "Name": "LaneView"], format: .xml, options: 0)
 let plistBytes = [UInt8](samplePlist)
 
-// Definite-length DER CMS fixture.
 let derEncap = derTLV(0x30, derTLV(0x06, oidData) + derTLV(0xa0, derTLV(0x04, plistBytes)))
 let derSigned = derTLV(0x30, derTLV(0x02, [0x01]) + derTLV(0x31, []) + derEncap + derTLV(0x31, []))
 let derCMS = Data(derTLV(0x30, derTLV(0x06, oidSignedData) + derTLV(0xa0, derSigned)))
 check(SigningExpiry.expiration(in: derCMS).map { abs($0.timeIntervalSince(sampleExpiry)) < 1 } ?? false, "SigningExpiry parses definite-length DER CMS")
 
-// Indefinite-length BER CMS fixture with constructed OCTET STRING split into 2 chunks.
 let split = plistBytes.count / 2
 let chunkedOctets = berIndef(0x24, derTLV(0x04, Array(plistBytes[..<split])) + derTLV(0x04, Array(plistBytes[split...])))
 let berEncap = berIndef(0x30, derTLV(0x06, oidData) + berIndef(0xa0, chunkedOctets))
@@ -75,10 +73,56 @@ let berSigned = berIndef(0x30, derTLV(0x02, [0x01]) + derTLV(0x31, []) + berEnca
 let berCMS = Data(berIndef(0x30, derTLV(0x06, oidSignedData) + berIndef(0xa0, berSigned)))
 check(SigningExpiry.expiration(in: berCMS).map { abs($0.timeIntervalSince(sampleExpiry)) < 1 } ?? false, "SigningExpiry parses indefinite-length BER CMS")
 
-// Malformed & edge cases fail closed.
 check(SigningExpiry.expiration(in: Data()) == nil, "SigningExpiry rejects empty data")
 check(SigningExpiry.expiration(in: Data(derCMS.dropLast())) == nil, "SigningExpiry rejects truncated CMS")
 check(SigningExpiry.expiration(in: Data(derCMS + Data([0x00]))) == nil, "SigningExpiry rejects trailing garbage")
 check(SigningExpiry.remaining(until: t, now: t.addingTimeInterval(1)) == "Đã hết hạn", "SigningExpiry expired label")
 check(SigningExpiry.shouldRenew(until: t.addingTimeInterval(48 * 3600), now: t), "SigningExpiry 48h urgent threshold")
 check(!SigningExpiry.shouldRenew(until: t.addingTimeInterval(48 * 3600 + 60), now: t), "SigningExpiry >48h non-urgent")
+
+// 5. ADASTracker: closest in-lane lead lock, anti-jitter smoothing, coast flag & lane stabilization.
+func makeLane(offset: Double = 0, jitter: Double = 0) -> LanePair {
+    var l: [Point] = [], r: [Point] = []
+    for i in 0..<10 {
+        let y = 0.45 + Double(i) * 0.05
+        let halfW = 0.08 + (y - 0.45) * 0.55
+        let bump = (i % 2 == 0 ? jitter : -jitter)
+        l.append(Point(x: 0.50 + offset - halfW + bump, y: y))
+        r.append(Point(x: 0.50 + offset + halfW - bump, y: y))
+    }
+    return LanePair(left: l, right: r)
+}
+
+var adas = ADASTracker()
+let baseLane = makeLane(offset: 0, jitter: 0.008)
+let farCar = Detection(x1: 0.48, y1: 0.36, x2: 0.52, y2: 0.41, score: 0.85)       // Too far/tiny -> ignored
+let sideLaneCar = Detection(x1: 0.08, y1: 0.56, x2: 0.24, y2: 0.72, score: 0.90)  // Adjacent lane -> ignored
+let midInLaneCar = Detection(x1: 0.44, y1: 0.46, x2: 0.56, y2: 0.57, score: 0.78) // Farther in-lane car
+let closeLeadCar = Detection(x1: 0.41, y1: 0.58, x2: 0.59, y2: 0.76, score: 0.82) // Closest in-lane lead
+
+let f1 = adas.process(boxes: [farCar, sideLaneCar, midInLaneCar, closeLeadCar], lanes: baseLane, at: t)
+check(f1.boxes.count == 1, "ADASTracker outputs at most 1 locked lead vehicle")
+check(f1.leadVehicle == closeLeadCar, "ADASTracker locks onto closest in-lane vehicle and ignores distant/side-lane cars")
+check(!f1.leadCoasted && !f1.laneCoasted, "Fresh observation has coasted flags false")
+check(f1.lanes != nil && (f1.lanes?.left.count ?? 0) == 12, "LaneStabilizer resamples clean 12-point ego lane")
+
+// Micro-jitter within deadband holds steady without jumping.
+let jitteredLead = Detection(x1: 0.413, y1: 0.582, x2: 0.593, y2: 0.762, score: 0.79)
+let f2 = adas.process(boxes: [jitteredLead], lanes: makeLane(offset: 0, jitter: 0.015), at: t.addingTimeInterval(0.25))
+check(f2.leadVehicle?.x1 == closeLeadCar.x1 && f2.leadVehicle?.y2 == closeLeadCar.y2, "Micro-deadband suppresses tiny YOLOP box jitter")
+
+// Single missed frame coasts briefly with explicit coasted flags (never feeds calibrated range).
+let f3 = adas.process(boxes: [], lanes: nil, at: t.addingTimeInterval(0.50))
+check(f3.leadVehicle != nil && f3.leadCoasted, "Single missed frame coasts lead vehicle with leadCoasted == true")
+check(f3.lanes != nil && f3.laneCoasted, "Single missed lane frame coasts smoothly with laneCoasted == true")
+
+// Expired dropout releases both target and lane cleanly (never fabricates ghost car or fake lanes).
+let f4 = adas.process(boxes: [], lanes: nil, at: t.addingTimeInterval(1.40))
+check(f4.leadVehicle == nil && !f4.leadCoasted, "Expired dropout releases lead target cleanly")
+check(f4.lanes == nil && !f4.laneCoasted, "Expired dropout clears lane cleanly without fabricating")
+
+// Reject single-frame wild lane jump unless sustained across 2 frames.
+adas.reset()
+let steady = adas.process(boxes: [], lanes: makeLane(offset: 0), at: t)
+let wildJump = adas.process(boxes: [], lanes: makeLane(offset: 0.22), at: t.addingTimeInterval(0.2))
+check(wildJump.laneCoasted && abs((wildJump.lanes?.left.last?.x ?? 0) - (steady.lanes?.left.last?.x ?? 0)) < 0.01, "Single-frame wild lane jump is rejected and coasted")

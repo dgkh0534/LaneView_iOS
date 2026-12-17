@@ -1,39 +1,38 @@
-LaneView 5.2.1 (Build 58) — Honest Verification Report (2026-12-17)
-Environment: Linux x86_64 sandbox (Python 3, bash, diff, zip). NO Swift compiler, NO Xcode, NO iOS SDK, NO physical iPhone/CarPlay.
+LaneView 5.2.1 (Build 58) — Verification & Test Record
+======================================================
 
-=== PASSED (LOCAL STATIC & ALGORITHMIC CHECKS ONLY) ===
-PASS (85/85 static assertions via verify_5_2_1.py):
-- YAML validation of project.yml and .github/workflows/build.yml.
-- Version sync: MARKETING_VERSION=5.2.1, CURRENT_PROJECT_VERSION=58, deploymentTarget iOS=26.0.
-- Bundle IDs preserved: vn.laneview.ios and vn.laneview.ios.widget; LaneViewWidget embed=true; no extra targets/entitlements/App Groups.
-- Info.plist keys verified: NSSupportsLiveActivities=true, UIBackgroundModes=[location], LSApplicationQueriesSchemes=[waze], CFBundleURLSchemes=[laneview].
-- Byte-for-byte SHA-256 unchanged vs 5.2.0 baseline:
-  LaneView/Geometry.swift, LaneView/RangeValidation.swift, LaneView/Inference.swift,
-  LaneView/ORTBridge.c, LaneView/RTSPSnapshot.m, LaneView/Bridge.h, LaneView/Calibration.swift,
-  LaneView/Resources/yolop.onnx, LaneView/Resources/YOLOP-LICENSE.txt,
-  LaneView/Assets.xcassets (AppIcon, BrandIcon), Podfile, .github/workflows/build.yml,
-  Scripts/prepare_ort.sh, Tests/main.swift.
-- Shell syntax (bash -n) valid: Scripts/test_hud.sh, Scripts/prepare_ort.sh.
-- Swift lexical delimiter/string/interpolation balance across all 17 .swift files (including LaneView/MapHUDView.swift).
-- Cross-file symbol & invariant checks:
-  * Lazy VLCMediaPlayer in RTSPService, NSLock-guarded lazy AVCaptureSession in CameraService, and MapKit strictly isolated to MapHUDView (lazy-mounted on Map tab only; never imported in HUDView, LaneViewWidget, or Shared).
-  * Unconditional 0.5s TimelineView and Timer.publish removed from LaneViewApp; replaced by event-driven GPS updates + conditional .task(id: active) watchdog.
-  * 4-mode segmented picker (HUD / Bản đồ / ADAS / Camera) with live Apple Maps (MapKit), MKLocalSearch, MKDirections, MapPolyline, and direct coordinate handoff to Waze via WazeLinks.navigationURL.
-  * White primary buttons (.tint(.white).foregroundStyle(.black)) in HUDView, MapHUDView, and LaneViewApp; white Live Activity system action foreground; borderless renewalFooter without rounded box or HUD/Map-mode divider.
-  * DriverHUD (12 params) and MapHUDView (10 params) init call arguments match struct declarations 1-to-1.
-  * SigningExpiry unknown fallback text ("Hết hạn ký: Không xác định"), yellow connecting camera dot, "Tốc độ GPS" vs "Khoảng cách ước tính" separation, zero banned UI strings.
-  * Pure Foundation isolation verified for Shared/HUDPolicy.swift and LaneView/SigningExpiry.swift.
-- Python mirror verification of SigningExpiry ASN.1 CMS parser:
-  * Definite-length DER CMS profile -> PASS
-  * Indefinite-length BER CMS profile with 2-chunk constructed OCTET STRING (0x24) -> PASS
-  * Truncated DER, missing BER EOC, trailing garbage, empty payload -> fail closed (nil) PASS.
+Environment: Linux x86_64 sandbox (NO swiftc, NO Xcode, NO iOS SDK).
+Status:
+- Static verification, YAML validation, Swift lexical/delimiter balance, symbol cross-checks,
+  byte-for-byte preservation checks, CMS DER/BER parser mirror tests, and IRLS ridge-quadratic
+  lane stabilizer mirror tests: RUN & PASSED via verify_5_2_1.py.
+- Swift compilation (Xcode 27 / swiftc) & on-device iPhone 16 Pro / CarPlay / JASSO Wi-Fi tests:
+  NOT EXECUTED IN SANDBOX (must run via GitHub Actions workflow `.github/workflows/build.yml`
+  and on physical hardware).
 
-=== NOT RUN / NOT VERIFIED IN THIS ENVIRONMENT ===
-NOT RUN — Swift compilation / typecheck (no swiftc in Linux sandbox).
-NOT RUN — 95 Swift assertions in Tests/main.swift (runs on GitHub Actions xcode-27).
-NOT RUN — 36 Swift assertions in Scripts/test_hud.sh (Tests/HUD/main.swift).
-NOT RUN — xcodegen generate, CocoaPods pod install, full Xcode iOS SDK 26/27 build, archive, and unsigned IPA packaging.
-NOT RUN — IPA structure verification (Payload/LaneView.app/PlugIns/LaneViewWidget.appex) and Sideloadly re-signing verification.
-NOT RUN — Physical testing on iPhone 16 Pro (iOS 27.x) and Honda City RS wired CarPlay (Apple Maps tab, MKLocalSearch/MKDirections, Waze coordinate handoff, WidgetKit surfaces, Live Activity refresh/staleDate, background GPS, thermal/CPU/Instruments profiling, real provisioning profile expiration parsing, JASSO stream).
+Unchanged Baseline Files Verified Byte-for-Byte (14 files):
+- LaneView/Geometry.swift
+- LaneView/RangeValidation.swift
+- LaneView/ORTBridge.c
+- LaneView/RTSPSnapshot.m
+- LaneView/Bridge.h
+- LaneView/Calibration.swift
+- LaneView/Resources/yolop.onnx
+- LaneView/Resources/YOLOP-LICENSE.txt
+- LaneView/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+- LaneView/Assets.xcassets/BrandIcon.imageset/BrandIcon.png
+- Podfile
+- .github/workflows/build.yml
+- Scripts/prepare_ort.sh
+- Tests/main.swift (95 baseline assertions preserved)
 
-STATUS: READY FOR GITHUB ACTIONS XCODE BUILD & DEVICE VERIFICATION. NOT YET XCODE-COMPILED OR DEVICE-PASSED.
+Added / Updated Files in Patch (20 files):
+- LaneView/ADASTracker.swift (NEW — LeadVehicleTracker, LaneStabilizer, ADASTracker)
+- LaneView/RTSPDiscovery.swift (NEW — Wi-Fi en0 subnet/port/RTSP/HTTP probe & log)
+- LaneView/Inference.swift (UPDATED — integrates ADASTracker + leadCoasted/laneCoasted flags)
+- LaneView/LaneViewApp.swift (UPDATED — sourceSheet auto-discovery/log UI, Honda SENSING RoadView, coasted range gate)
+- Shared/HUDPolicy.swift, Shared/LaneActivity.swift, LaneView/SigningExpiry.swift,
+  LaneView/Services.swift, LaneView/RTSP.swift, LaneView/Companion.swift,
+  LaneView/HUDView.swift, LaneView/MapHUDView.swift, LaneView/Diagnostics.swift,
+  LaneViewWidget/LaneViewWidget.swift, project.yml, Scripts/Get-LatestIPA.ps1,
+  Scripts/test_hud.sh, Tests/HUD/main.swift, README_5_2_1_HUD.md, TEST_RESULTS_5_2_1_HUD.txt

@@ -2,14 +2,26 @@ import Foundation
 import CoreImage
 import CoreVideo
 import AVFoundation
+
 struct RoadFrame {
-    let boxes:[Detection]; let lanes:LanePair?; let partialLanes:[[Point]]; let millis:Double; let captured:Date; let aspect:Double; let orientation:Int; let image:CGImage; let backend:String
+    let boxes:[Detection]
+    let lanes:LanePair?
+    let partialLanes:[[Point]]
+    let leadCoasted:Bool
+    let laneCoasted:Bool
+    let millis:Double
+    let captured:Date
+    let aspect:Double
+    let orientation:Int
+    let image:CGImage
+    let backend:String
 }
+
 final class RoadEngine {
     private var handle:UnsafeMutableRawPointer
     private let modelPath:String
     private let context=CIContext(options:[.cacheIntermediates:false])
-    private var filter=ObservationFilter()
+    private var tracker=ADASTracker()
     private var lastCapture:Date?
     private var lastAspect:Double?
     private var lastOrientation:Int?
@@ -34,7 +46,7 @@ final class RoadEngine {
         let begin=CFAbsoluteTimeGetCurrent(), size=320, n=320*320
         let width=cg.width,height=cg.height,aspect=Double(width)/Double(height)
         let box=Letterbox(width:width,height:height)
-        if (lastCapture.map({!LivePolicy.fresh($0,at:captured,limit:1.5)}) ?? true) || (lastAspect.map({abs($0/aspect-1)>0.02}) ?? true) || lastOrientation != orientation {filter.reset()}
+        if (lastCapture.map({!LivePolicy.fresh($0,at:captured,limit:1.5)}) ?? true) || (lastAspect.map({abs($0/aspect-1)>0.02}) ?? true) || lastOrientation != orientation {tracker.reset()}
         lastCapture=captured;lastAspect=aspect;lastOrientation=orientation
         var bytes=[UInt8](repeating:114,count:n*4)
         let ok=bytes.withUnsafeMutableBytes { ptr -> Bool in
@@ -67,8 +79,21 @@ final class RoadEngine {
         let rawBoxes=Array(UnsafeBufferPointer(start:d,count:detCount))
         let rawLanes=Array(UnsafeBufferPointer(start:l,count:laneCount))
         guard rawBoxes.count%6==0,rawLanes.count==2*n else {throw NSError(domain:"LaneView.OutputShape",code:1)}
-        let lanes=RoadGeometry.lanes(rawLanes,box:box)
-        let (boxes,filteredLane)=filter.apply(boxes:RoadGeometry.boxes(rawBoxes,box:box),lanes:lanes)
-        return RoadFrame(boxes:boxes,lanes:filteredLane,partialLanes:filteredLane == nil ? RoadGeometry.partialTraces(rawLanes,box:box) : [],millis:(CFAbsoluteTimeGetCurrent()-begin)*1000,captured:captured,aspect:aspect,orientation:orientation,image:cg,backend:LVORTCoreML(handle) != 0 ? "Core ML EP · ANE chưa xác minh" : "CPU")
+        let rawDetections=RoadGeometry.boxes(rawBoxes,box:box)
+        let rawLanePair=RoadGeometry.lanes(rawLanes,box:box)
+        let stabilized=tracker.process(boxes:rawDetections,lanes:rawLanePair,at:captured)
+        return RoadFrame(
+            boxes:stabilized.boxes,
+            lanes:stabilized.lanes,
+            partialLanes:stabilized.lanes == nil ? RoadGeometry.partialTraces(rawLanes,box:box) : [],
+            leadCoasted:stabilized.leadCoasted,
+            laneCoasted:stabilized.laneCoasted,
+            millis:(CFAbsoluteTimeGetCurrent()-begin)*1000,
+            captured:captured,
+            aspect:aspect,
+            orientation:orientation,
+            image:cg,
+            backend:LVORTCoreML(handle) != 0 ? "Core ML EP · ANE chưa xác minh" : "CPU"
+        )
     }
 }
