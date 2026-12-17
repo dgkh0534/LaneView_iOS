@@ -171,7 +171,7 @@ struct Dashboard:View {
                             .clipped()
                             .allowsHitTesting(mode == .camera)
                             .accessibilityHidden(mode != .camera)
-                        if showCamera { adasPanel(height:adasOnly ? max(180,min(420,geo.size.height*0.54)) : sideBySide ? max(110,geo.size.height-240) : max(105,min(190,geo.size.height*0.20)),frame:frame) }
+                        if showCamera { adasPanel(height:adasOnly ? max(240,min(460,geo.size.height*0.56)) : sideBySide ? max(145,geo.size.height-230) : max(150,min(220,geo.size.height*0.26)),frame:frame) }
                     }.frame(height:showCamera ? nil : 0,alignment:.top).clipped()
                 }.padding(.horizontal,16).padding(.top,8).padding(.bottom,12)}
                     .scrollIndicators(.hidden)
@@ -340,17 +340,15 @@ struct Dashboard:View {
     private func adasPanel(height:CGFloat,frame:RoadFrame?)->some View {
         let range=reading(frame)
         let minimum=reference
-        let caution=range.map{r in minimum.map{r.lower<$0} ?? false} ?? false
         return VStack(alignment:.leading,spacing:10){
             HStack{Label("ADAS",systemImage:"sensor").font(.headline);Spacer();if thermalState == .serious {Label("Giảm tải",systemImage:"thermometer.medium").font(.caption2).foregroundStyle(.orange)};Image(systemName:frame != nil ? "circle.fill":"circle").foregroundStyle(frame != nil ? mint:Color.secondary).accessibilityLabel(frame != nil ? "Có kết quả nhận diện" : "Chưa có kết quả nhận diện")}
-            RoadView(frame:frame,emptyMessage:!active ? (selected ? status : "Chờ camera") : source == .wifi ? rtsp.aiStatus : camera.aiFailed ? "AI chưa sẵn sàng" : "Đang nhận diện",caution:caution).equatable().frame(height:height).clipShape(RoundedRectangle(cornerRadius:18))
+            RoadView(frame:frame,cameraActive:active,speedKmh:gps.currentSpeed,distanceMetres:range.map{Int($0.metres.rounded())}).frame(height:height).clipShape(RoundedRectangle(cornerRadius:18))
             HStack(spacing:8){metric("Tốc độ GPS",gps.currentSpeed.map{String($0)} ?? "—","km/h");metric("Khoảng cách ước tính",range.map{String(Int($0.metres.rounded()))} ?? "—","m").accessibilityHint("Số đo thử nghiệm, không dùng để quyết định phanh")}
             if let minimum=minimum {
                 HStack {Text("Khoảng cách tối thiểu").foregroundStyle(.secondary);Spacer();Text("\(Int(minimum)) m").monospacedDigit().fontWeight(.semibold)}.font(.subheadline).accessibilityHint("Theo tốc độ trong điều kiện thuận lợi; biển báo và điều kiện thực tế được ưu tiên")
             }
-            if caution {Label("Nên tăng khoảng cách",systemImage:"exclamationmark.triangle.fill").font(.subheadline.weight(.semibold)).foregroundStyle(.orange)}
-            else if range==nil && active {Text(profiles[profileKey]?.validation == nil ? "Cần hiệu chuẩn" : "Chưa đo được khoảng cách").font(.caption).foregroundStyle(.secondary)}
-        }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(caution ? Color.orange.opacity(0.85) : .white.opacity(0.09),lineWidth:caution ? 2 : 1)}
+            if range==nil && active {Text(profiles[profileKey]?.validation == nil ? "Cần hiệu chuẩn" : "Chưa đo được khoảng cách").font(.caption).foregroundStyle(.secondary)}
+        }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(.white.opacity(0.09),lineWidth:1)}
     }
     private func metric(_ title:String,_ value:String,_ unit:String)->some View {VStack(alignment:.leading,spacing:4){Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(2);Text(value).font(.system(.title2,design:.default,weight:.semibold)).monospacedDigit().contentTransition(.numericText()).minimumScaleFactor(0.55).lineLimit(1).animation(reduceMotion ? nil:.easeInOut(duration:0.18),value:value);if !unit.isEmpty {Text(unit).font(.caption2).foregroundStyle(.secondary)}}.frame(maxWidth:.infinity,alignment:.leading).padding(9).background(.white.opacity(0.055),in:RoundedRectangle(cornerRadius:13))}
     private var controls:some View {GlassEffectContainer(spacing:12){HStack(spacing:12){Button{settings=true}label:{Label("Nguồn camera",systemImage:"wifi").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glass).foregroundStyle(.white);Button{if busy{stopCamera();if autoLog{log.stop()}}else if source == .phone{startPhone()}else {startWiFi(automatic:lastAutomatic)}}label:{Label(busy ? "Dừng":"Mở camera",systemImage:busy ? "stop.fill":"video.fill").font(.subheadline.weight(.semibold)).frame(maxWidth:.infinity).padding(.vertical,7)}.buttonStyle(.glassProminent).tint(.white).foregroundStyle(.black)}}}
@@ -492,177 +490,3 @@ struct CameraDetectionOverlay:View {
     }.accessibilityHidden(true)}
 }
 
-// Honda SENSING / Civic-CRV inspired minimalist dark cluster schematic.
-// Displays only stabilized observed lanes and the single locked closest in-lane lead vehicle;
-// never fabricates lane lines or uncalibrated distances.
-struct RoadView:View,Equatable {
-    let frame:RoadFrame?
-    let emptyMessage:String
-    let caution:Bool
-    static func ==(lhs:RoadView,rhs:RoadView)->Bool {
-        lhs.frame?.captured == rhs.frame?.captured && lhs.emptyMessage == rhs.emptyMessage && lhs.caution == rhs.caution
-    }
-    var body:some View {ZStack(alignment:.topLeading) {
-        Color(red:0.025,green:0.035,blue:0.05)
-        if let f=frame {
-            Canvas {ctx,size in
-                let pad:CGFloat=14
-                let w=max(1,size.width-pad*2)
-                let roadBottom=max(pad+40,size.height-32)
-                let h=max(1,roadBottom-pad)
-                let egoCenter=CGPoint(x:size.width/2,y:size.height-20)
-                let accentColor=caution ? Color.orange : sensingBlue
-
-                // Subtle Honda Civic/CR-V cluster radial glow behind ego car.
-                let glowRect=CGRect(x:0,y:0,width:size.width,height:size.height)
-                ctx.fill(
-                    Path(glowRect),
-                    with:.radialGradient(
-                        Gradient(colors:[
-                            accentColor.opacity(caution ? 0.22 : 0.14),
-                            Color.white.opacity(0.05),
-                            Color.clear
-                        ]),
-                        center:CGPoint(x:size.width/2,y:size.height*0.86),
-                        startRadius:8,
-                        endRadius:max(size.width,size.height)*0.62
-                    )
-                )
-
-                func p(_ q:Point)->CGPoint {
-                    // Remap camera road y (0.36...0.96) smoothly across cluster height.
-                    let normY=min(1.0,max(0.0,(q.y-0.34)/0.62))
-                    return CGPoint(x:pad+q.x*w,y:pad+normY*h)
-                }
-                func trace(_ points:[Point])->Path {
-                    var path=Path()
-                    guard let first=points.first else{return path}
-                    path.move(to:p(first))
-                    if points.count>2 {
-                        for i in 1..<(points.count-1) {
-                            let a=p(points[i]),b=p(points[i+1])
-                            path.addQuadCurve(to:CGPoint(x:(a.x+b.x)/2,y:(a.y+b.y)/2),control:a)
-                        }
-                    }
-                    if let last=points.last {path.addLine(to:p(last))}
-                    return path
-                }
-
-                if let lane=f.lanes {
-                    var area=Path()
-                    let points=lane.left+Array(lane.right.reversed())
-                    for (i,q) in points.enumerated(){
-                        if i==0{area.move(to:p(q))}else{area.addLine(to:p(q))}
-                    }
-                    area.closeSubpath()
-                    ctx.fill(
-                        area,
-                        with:.linearGradient(
-                            Gradient(colors:[
-                                accentColor.opacity(0.02),
-                                accentColor.opacity(caution ? 0.20 : 0.14)
-                            ]),
-                            startPoint:CGPoint(x:size.width/2,y:pad),
-                            endPoint:CGPoint(x:size.width/2,y:roadBottom)
-                        )
-                    )
-                    for side in [lane.left,lane.right] {
-                        let lanePath=trace(side)
-                        ctx.stroke(lanePath,with:.color(accentColor.opacity(0.24)),style:StrokeStyle(lineWidth:6,lineCap:.round,lineJoin:.round))
-                        ctx.stroke(lanePath,with:.color(caution ? Color.orange : Color.white.opacity(0.92)),style:StrokeStyle(lineWidth:2.4,lineCap:.round,lineJoin:.round))
-                    }
-                } else {
-                    for points in f.partialLanes {
-                        ctx.stroke(trace(points),with:.color(Color.white.opacity(0.48)),style:StrokeStyle(lineWidth:1.8,lineCap:.round,lineJoin:.round,dash:[6,5]))
-                    }
-                }
-
-                // Single locked lead vehicle + Honda SENSING forward radar cone.
-                if let lead=f.boxes.first {
-                    let leadPt=p(Point(x:lead.center,y:lead.y2))
-                    let carY=min(egoCenter.y-30,max(pad+16,leadPt.y-10))
-                    let leadCenter=CGPoint(x:leadPt.x,y:carY)
-                    let carW=max(30,min(56,CGFloat(lead.x2-lead.x1)*w*1.15))
-                    let carH=max(20,min(30,carW*0.56))
-
-                    // Forward sensor cone from ego nose to locked lead vehicle.
-                    var cone=Path()
-                    cone.move(to:CGPoint(x:egoCenter.x-7,y:egoCenter.y-12))
-                    cone.addLine(to:CGPoint(x:egoCenter.x+7,y:egoCenter.y-12))
-                    cone.addLine(to:CGPoint(x:leadCenter.x+carW*0.42,y:leadCenter.y+carH*0.5))
-                    cone.addLine(to:CGPoint(x:leadCenter.x-carW*0.42,y:leadCenter.y+carH*0.5))
-                    cone.closeSubpath()
-                    ctx.fill(
-                        cone,
-                        with:.linearGradient(
-                            Gradient(colors:[
-                                accentColor.opacity(caution ? 0.34 : 0.22),
-                                accentColor.opacity(0.03)
-                            ]),
-                            startPoint:CGPoint(x:egoCenter.x,y:egoCenter.y-12),
-                            endPoint:CGPoint(x:leadCenter.x,y:leadCenter.y+carH*0.5)
-                        )
-                    )
-
-                    // Lead vehicle card with clean ring.
-                    let rect=CGRect(x:leadCenter.x-carW/2,y:leadCenter.y-carH/2,width:carW,height:carH)
-                    ctx.fill(Path(roundedRect:rect,cornerRadius:7),with:.color(caution ? Color.orange.opacity(0.24) : Color(red:0.10,green:0.16,blue:0.22)))
-                    ctx.stroke(Path(roundedRect:rect,cornerRadius:7),with:.color(caution ? Color.orange : Color.white.opacity(0.90)),lineWidth:caution ? 1.8 : 1.1)
-                    ctx.draw(
-                        Text(Image(systemName:"car.rear.fill"))
-                            .font(.system(size:max(13,min(19,carH*0.72)),weight:.medium))
-                            .foregroundColor(caution ? Color.orange : Color.white),
-                        at:leadCenter
-                    )
-                }
-
-                // Centered Ego Car anchor at bottom center (Civic/CR-V cluster layout).
-                var headlights=Path()
-                headlights.move(to:CGPoint(x:egoCenter.x-10,y:egoCenter.y-10))
-                headlights.addLine(to:CGPoint(x:egoCenter.x+10,y:egoCenter.y-10))
-                headlights.addLine(to:CGPoint(x:egoCenter.x+24,y:egoCenter.y-34))
-                headlights.addLine(to:CGPoint(x:egoCenter.x-24,y:egoCenter.y-34))
-                headlights.closeSubpath()
-                ctx.fill(
-                    headlights,
-                    with:.linearGradient(
-                        Gradient(colors:[Color.white.opacity(0.18),Color.clear]),
-                        startPoint:CGPoint(x:egoCenter.x,y:egoCenter.y-10),
-                        endPoint:CGPoint(x:egoCenter.x,y:egoCenter.y-34)
-                    )
-                )
-                let egoRect=CGRect(x:egoCenter.x-20,y:egoCenter.y-11,width:40,height:22)
-                ctx.fill(Path(roundedRect:egoRect,cornerRadius:7),with:.color(Color(red:0.14,green:0.17,blue:0.22)))
-                ctx.stroke(Path(roundedRect:egoRect,cornerRadius:7),with:.color(Color.white.opacity(0.75)),lineWidth:1)
-                ctx.draw(
-                    Text(Image(systemName:"car.rear.fill"))
-                        .font(.system(size:14,weight:.semibold))
-                        .foregroundColor(.white),
-                    at:egoCenter
-                )
-            }
-            if caution {
-                Label("PHANH · Tăng khoảng cách",systemImage:"exclamationmark.triangle.fill")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal,10).padding(.vertical,5)
-                    .background(Color.orange,in:Capsule())
-                    .padding(8)
-            } else if f.boxes.first != nil {
-                HStack(spacing:5){
-                    Circle().fill(sensingBlue).frame(width:6,height:6)
-                    Text("Đang bám xe trước").font(.caption2.weight(.semibold)).foregroundStyle(.white.opacity(0.9))
-                }
-                .padding(.horizontal,9).padding(.vertical,5)
-                .background(.black.opacity(0.62),in:Capsule())
-                .padding(8)
-            } else if f.boxes.isEmpty && f.lanes==nil && f.partialLanes.isEmpty {
-                Text("Chưa thấy xe trước hoặc làn đường").font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
-            } else if f.lanes==nil {
-                Text(f.partialLanes.isEmpty ? "Chưa thấy làn đường" : "Chưa thấy đủ hai vạch làn").font(.caption2).foregroundStyle(.secondary).padding(.horizontal,9).padding(.vertical,5).background(.black.opacity(0.65),in:Capsule()).padding(8)
-            }
-        } else {
-            VStack(spacing:8){Image(systemName:"road.lanes").font(.system(size:32,weight:.light));Text(emptyMessage).font(.caption)}.foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
-        }
-    }}
-}

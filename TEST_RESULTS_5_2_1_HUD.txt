@@ -4,8 +4,9 @@ LaneView 5.2.1 (Build 58) — Verification & Test Record
 Environment: Linux x86_64 sandbox (NO swiftc, NO Xcode, NO iOS SDK).
 Status:
 - Static verification, YAML validation, Swift lexical/delimiter balance, symbol cross-checks,
-  byte-for-byte preservation checks, CMS DER/BER parser mirror tests, and IRLS ridge-quadratic
-  lane stabilizer mirror tests: RUN & PASSED via verify_5_2_1.py.
+  asset catalog PNG & Contents.json checks, byte-for-byte preservation checks, CMS DER/BER
+  parser mirror tests, and IRLS ridge-quadratic lane stabilizer mirror tests:
+  RUN & PASSED via verify_5_2_1.py.
 - Swift compilation (Xcode 27 / swiftc) & on-device iPhone 16 Pro / CarPlay / JASSO Wi-Fi tests:
   NOT EXECUTED IN SANDBOX (must run via GitHub Actions workflow `.github/workflows/build.yml`
   and on physical hardware).
@@ -26,11 +27,14 @@ Unchanged Baseline Files Verified Byte-for-Byte (14 files):
 - Scripts/prepare_ort.sh
 - Tests/main.swift (95 baseline assertions preserved)
 
-Added / Updated Files in Patch (20 files):
-- LaneView/ADASTracker.swift (NEW — LeadVehicleTracker, LaneStabilizer, ADASTracker)
+Added / Updated Files in Patch (25 files):
+- LaneView/HondaSensingView.swift (NEW — 60fps RoadDisplayAnimator + minimalist 3D Honda SENSING ACC RoadView, P/N/D gear, auto day/night headlights, zero brake alert/debug clutter)
+- LaneView/Assets.xcassets/CityRSEgo3D.imageset/CityRSEgo3D.png & Contents.json (NEW — minimalist 3D Honda City RS ego icon)
+- LaneView/Assets.xcassets/LeadSedan3D.imageset/LeadSedan3D.png & Contents.json (NEW — minimalist matte ice-blue 3D clay lead icon)
+- LaneView/ADASTracker.swift (UPDATED — 2.0s/6-frame damped continuous lead lock, 1.8s/5-frame lane hold, DriveGear P/N/D, AmbientLighting)
 - LaneView/RTSPDiscovery.swift (NEW — Wi-Fi en0 subnet/port/RTSP/HTTP probe & log)
-- LaneView/Inference.swift (UPDATED — integrates ADASTracker + leadCoasted/laneCoasted flags)
-- LaneView/LaneViewApp.swift (UPDATED — sourceSheet auto-discovery/log UI, Honda SENSING RoadView, coasted range gate)
+- LaneView/Inference.swift (UPDATED — integrates ADASTracker + 2.5s discontinuity gate + leadCoasted/laneCoasted flags)
+- LaneView/LaneViewApp.swift (UPDATED — wires HondaSensingView RoadView, removes brake warning from ADAS panel, removes duplicate RoadView)
 - Shared/HUDPolicy.swift, Shared/LaneActivity.swift, LaneView/SigningExpiry.swift,
   LaneView/Services.swift, LaneView/RTSP.swift, LaneView/Companion.swift,
   LaneView/HUDView.swift, LaneView/MapHUDView.swift, LaneView/Diagnostics.swift,

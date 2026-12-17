@@ -46,7 +46,7 @@ final class RoadEngine {
         let begin=CFAbsoluteTimeGetCurrent(), size=320, n=320*320
         let width=cg.width,height=cg.height,aspect=Double(width)/Double(height)
         let box=Letterbox(width:width,height:height)
-        if (lastCapture.map({!LivePolicy.fresh($0,at:captured,limit:1.5)}) ?? true) || (lastAspect.map({abs($0/aspect-1)>0.02}) ?? true) || lastOrientation != orientation {tracker.reset()}
+        if (lastCapture.map({!LivePolicy.fresh($0,at:captured,limit:2.5)}) ?? true) || (lastAspect.map({abs($0/aspect-1)>0.02}) ?? true) || lastOrientation != orientation {tracker.reset()}
         lastCapture=captured;lastAspect=aspect;lastOrientation=orientation
         var bytes=[UInt8](repeating:114,count:n*4)
         let ok=bytes.withUnsafeMutableBytes { ptr -> Bool in

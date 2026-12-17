@@ -80,7 +80,7 @@ check(SigningExpiry.remaining(until: t, now: t.addingTimeInterval(1)) == "Đã h
 check(SigningExpiry.shouldRenew(until: t.addingTimeInterval(48 * 3600), now: t), "SigningExpiry 48h urgent threshold")
 check(!SigningExpiry.shouldRenew(until: t.addingTimeInterval(48 * 3600 + 60), now: t), "SigningExpiry >48h non-urgent")
 
-// 5. ADASTracker: closest in-lane lead lock, anti-jitter smoothing, coast flag & lane stabilization.
+// 5. ADASTracker: closest in-lane lead lock, anti-jitter smoothing, extended coast & lane stabilization.
 func makeLane(offset: Double = 0, jitter: Double = 0) -> LanePair {
     var l: [Point] = [], r: [Point] = []
     for i in 0..<10 {
@@ -111,13 +111,13 @@ let jitteredLead = Detection(x1: 0.413, y1: 0.582, x2: 0.593, y2: 0.762, score: 
 let f2 = adas.process(boxes: [jitteredLead], lanes: makeLane(offset: 0, jitter: 0.015), at: t.addingTimeInterval(0.25))
 check(f2.leadVehicle?.x1 == closeLeadCar.x1 && f2.leadVehicle?.y2 == closeLeadCar.y2, "Micro-deadband suppresses tiny YOLOP box jitter")
 
-// Single missed frame coasts briefly with explicit coasted flags (never feeds calibrated range).
-let f3 = adas.process(boxes: [], lanes: nil, at: t.addingTimeInterval(0.50))
-check(f3.leadVehicle != nil && f3.leadCoasted, "Single missed frame coasts lead vehicle with leadCoasted == true")
-check(f3.lanes != nil && f3.laneCoasted, "Single missed lane frame coasts smoothly with laneCoasted == true")
+// Continuous coasting bridges missed AI frames (up to 2.0s / 6 frames for lead, 1.8s / 5 frames for lanes).
+let f3 = adas.process(boxes: [], lanes: nil, at: t.addingTimeInterval(0.90))
+check(f3.leadVehicle != nil && f3.leadCoasted, "Missed frame within 2.0s coasts lead vehicle with leadCoasted == true")
+check(f3.lanes != nil && f3.laneCoasted, "Missed lane frame within 1.8s coasts smoothly with laneCoasted == true")
 
-// Expired dropout releases both target and lane cleanly (never fabricates ghost car or fake lanes).
-let f4 = adas.process(boxes: [], lanes: nil, at: t.addingTimeInterval(1.40))
+// Expired dropout (> 2.0s) releases both target and lane cleanly (never fabricates ghost car or fake lanes).
+let f4 = adas.process(boxes: [], lanes: nil, at: t.addingTimeInterval(2.60))
 check(f4.leadVehicle == nil && !f4.leadCoasted, "Expired dropout releases lead target cleanly")
 check(f4.lanes == nil && !f4.laneCoasted, "Expired dropout clears lane cleanly without fabricating")
 
@@ -126,3 +126,20 @@ adas.reset()
 let steady = adas.process(boxes: [], lanes: makeLane(offset: 0), at: t)
 let wildJump = adas.process(boxes: [], lanes: makeLane(offset: 0.22), at: t.addingTimeInterval(0.2))
 check(wildJump.laneCoasted && abs((wildJump.lanes?.left.last?.x ?? 0) - (steady.lanes?.left.last?.x ?? 0)) < 0.01, "Single-frame wild lane jump is rejected and coasted")
+
+// 6. DriveGear (P / N / D only — no R) & AmbientLighting time-of-day curve.
+check(DriveGear.resolve(cameraActive: false, speedKmh: 65) == .park, "Camera off forces P regardless of speed")
+check(DriveGear.resolve(cameraActive: false, speedKmh: nil) == .park, "Camera off with nil speed stays P")
+check(DriveGear.resolve(cameraActive: true, speedKmh: nil) == .neutral, "Camera active with nil GPS shows N")
+check(DriveGear.resolve(cameraActive: true, speedKmh: 0) == .neutral, "Camera active stopped (0 km/h) shows N")
+check(DriveGear.resolve(cameraActive: true, speedKmh: 1) == .neutral, "Camera active creeping (1 km/h) stays N")
+check(DriveGear.resolve(cameraActive: true, speedKmh: 2) == .drive, "Camera active moving (>= 2 km/h) switches to D")
+check(DriveGear.resolve(cameraActive: true, speedKmh: 72) == .drive, "Highway GPS speed shows D")
+
+check(AmbientLighting.nightFactor(minutesOfDay: 12 * 60) == 0.0, "Midday (12:00) nightFactor == 0.0")
+check(AmbientLighting.nightFactor(minutesOfDay: 22 * 60) == 1.0, "Night (22:00) nightFactor == 1.0")
+check(AmbientLighting.nightFactor(minutesOfDay: 2 * 60) == 1.0, "Pre-dawn (02:00) nightFactor == 1.0")
+let duskVal = AmbientLighting.nightFactor(minutesOfDay: 17 * 60 + 45)
+check(duskVal > 0.2 && duskVal < 0.8, "Dusk (17:45) transitions smoothly between day and night")
+let dawnVal = AmbientLighting.nightFactor(minutesOfDay: 6 * 60 + 15)
+check(dawnVal > 0.2 && dawnVal < 0.8, "Dawn (06:15) transitions smoothly between night and day")
