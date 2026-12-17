@@ -617,7 +617,7 @@ struct Dashboard:View {
                     .frame(width:8,height:8)
                     .accessibilityLabel(frame != nil ? "Có kết quả nhận diện" : "Chưa có kết quả nhận diện")
             }
-            RoadView(frame:frame,cameraActive:active,speedKmh:gps.currentSpeed,distanceMetres:range.map{Int($0.metres.rounded())})
+            RoadView(frame:frame,cameraActive:active,speedKmh:gps.currentSpeed,distanceMetres:range.map{Int($0.metres.rounded())},caution:isCaution(for:frame,reading:range))
                 .frame(height:height)
                 .clipShape(RoundedRectangle(cornerRadius:8))
                 .overlay { RoundedRectangle(cornerRadius:8).strokeBorder(hairlineColor,lineWidth:1) }

@@ -1,5 +1,6 @@
 import SwiftUI
 import MapKit
+import CoreLocation
 import UIKit
 
 /// Native Apple Maps (MapKit) view on iPhone with live GPS speed readout,

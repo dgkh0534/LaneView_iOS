@@ -6,11 +6,30 @@ import Foundation
 // Coasted frames are explicitly marked so calibrated RangeProfile NEVER computes
 // metric distance from a held/coasted observation.
 
+enum SurroundingLaneSide: Equatable {
+    case left
+    case right
+}
+
+enum SurroundingKind: Equatable {
+    case vehicle
+    case motorbike
+}
+
+struct SurroundingVehicle: Equatable {
+    let id: Int
+    let box: Detection
+    let side: SurroundingLaneSide
+    let kind: SurroundingKind
+    let inBlindSpot: Bool
+}
+
 struct ADASStabilizedOutput: Equatable {
     let leadVehicle: Detection?
     let leadCoasted: Bool
     let lanes: LanePair?
     let laneCoasted: Bool
+    let surrounding: [SurroundingVehicle]
     var boxes: [Detection] { leadVehicle.map { [$0] } ?? [] }
 }
 
@@ -539,23 +558,198 @@ struct LaneStabilizer {
     }
 }
 
+// Lightweight multi-object tracker for real adjacent-lane vehicles detected by YOLOP.
+// Purely visual for the 3D surrounding-space display and blind-spot arcs; never fabricates
+// vehicles and never affects calibrated lead-vehicle distance calculations.
+struct SurroundingVehicleTracker {
+    private struct Track {
+        let id: Int
+        var box: Detection
+        var side: SurroundingLaneSide
+        var kind: SurroundingKind
+        var hits: Int
+        var misses: Int
+        var lastSeen: Date
+    }
+
+    private static let maxCoastInterval: TimeInterval = 0.90
+    private static let maxCoastFrames = 2
+    private static let maxDisplayedPerSide = 2
+
+    private var tracks: [Track] = []
+    private var nextID: Int = 1
+
+    mutating func reset() {
+        tracks.removeAll()
+        nextID = 1
+    }
+
+    mutating func update(
+        boxes: [Detection],
+        lead: Detection?,
+        lanes: LanePair?,
+        at now: Date
+    ) -> [SurroundingVehicle] {
+        // Expire stale tracks after discontinuity
+        tracks.removeAll { tr in
+            let dt = now.timeIntervalSince(tr.lastSeen)
+            return dt < 0 || dt > Self.maxCoastInterval
+        }
+
+        // Filter real non-lead adjacent-lane detections
+        var candidates: [(box: Detection, side: SurroundingLaneSide, kind: SurroundingKind)] = []
+        for b in boxes {
+            let w = b.x2 - b.x1
+            let h = b.y2 - b.y1
+            guard b.score.isFinite, b.score >= 0.34,
+                  w >= 0.036, h >= 0.036,
+                  w <= 0.65, h <= 0.72,
+                  b.y2 >= 0.42, b.y2 <= 0.99 else {
+                continue
+            }
+            // Exclude locked lead vehicle
+            if let ld = lead {
+                if b.iou(ld) >= 0.22 { continue }
+                if abs(b.center - ld.center) < 0.06 && abs(b.y2 - ld.y2) < 0.08 { continue }
+            }
+            let bounds = LeadVehicleTracker.corridorBounds(at: b.y2, lanes: lanes)
+            let span = max(0.08, bounds.right - bounds.left)
+            let egoCenter = (bounds.left + bounds.right) * 0.5
+            // Must sit clearly outside ego lane core (adjacent left or right lane)
+            let leftLimit = bounds.left + span * 0.10
+            let rightLimit = bounds.right - span * 0.10
+            let side: SurroundingLaneSide
+            if b.center < leftLimit && b.center >= max(0.01, bounds.left - span * 1.45) {
+                side = .left
+            } else if b.center > rightLimit && b.center <= min(0.99, bounds.right + span * 1.45) {
+                side = .right
+            } else {
+                // If no lead exists, ignore ego-center detections; if lead exists, classify strictly outside ego center
+                guard lead != nil, abs(b.center - egoCenter) > span * 0.42 else { continue }
+                side = b.center < egoCenter ? .left : .right
+            }
+            let aspect = w / max(0.001, h)
+            let kind: SurroundingKind = (aspect < 0.72 && w < 0.14) ? .motorbike : .vehicle
+            candidates.append((b, side, kind))
+        }
+
+        // Suppress duplicate overlapping raw candidates (NMS)
+        candidates.sort { $0.box.score > $1.box.score }
+        var cleanCandidates: [(box: Detection, side: SurroundingLaneSide, kind: SurroundingKind)] = []
+        for c in candidates {
+            if !cleanCandidates.contains(where: { $0.box.iou(c.box) >= 0.45 }) {
+                cleanCandidates.append(c)
+            }
+        }
+
+        // Greedy nearest association to existing tracks
+        var matchedTrackIndices = Set<Int>()
+        var usedCandidateIndices = Set<Int>()
+
+        for ti in tracks.indices {
+            var bestIdx: Int?
+            var bestScore = -Double.infinity
+            for (ci, cand) in cleanCandidates.enumerated() where !usedCandidateIndices.contains(ci) {
+                guard cand.side == tracks[ti].side else { continue }
+                let iou = cand.box.iou(tracks[ti].box)
+                let dist = hypot(cand.box.center - tracks[ti].box.center, cand.box.y2 - tracks[ti].box.y2)
+                guard iou >= 0.10 || dist <= 0.14 else { continue }
+                let score = iou * 2.0 - dist
+                if score > bestScore {
+                    bestScore = score
+                    bestIdx = ci
+                }
+            }
+            if let ci = bestIdx {
+                let cand = cleanCandidates[ci]
+                let blended = cand.box.blended(with: tracks[ti].box, alpha: 0.42)
+                tracks[ti].box = blended
+                tracks[ti].kind = cand.kind
+                tracks[ti].hits = min(10, tracks[ti].hits + 1)
+                tracks[ti].misses = 0
+                tracks[ti].lastSeen = now
+                matchedTrackIndices.insert(ti)
+                usedCandidateIndices.insert(ci)
+            }
+        }
+
+        // Coast unmatched tracks briefly, drop expired ones
+        var surviving: [Track] = []
+        for (ti, existing) in tracks.enumerated() {
+            var tr = existing
+            if matchedTrackIndices.contains(ti) {
+                surviving.append(tr)
+            } else if tr.misses < Self.maxCoastFrames && now.timeIntervalSince(tr.lastSeen) <= Self.maxCoastInterval {
+                tr.misses += 1
+                surviving.append(tr)
+            }
+        }
+
+        // Spawn tracks for remaining unmatched detections
+        for (ci, cand) in cleanCandidates.enumerated() where !usedCandidateIndices.contains(ci) {
+            let initialHits = cand.box.score >= 0.48 ? 2 : 1
+            surviving.append(Track(
+                id: nextID,
+                box: cand.box,
+                side: cand.side,
+                kind: cand.kind,
+                hits: initialHits,
+                misses: 0,
+                lastSeen: now
+            ))
+            nextID += 1
+        }
+        tracks = surviving
+
+        // Emit confirmed tracks (capped cleanly per side, nearest-first)
+        let confirmed = tracks.filter { $0.hits >= 2 }
+        let leftTop = confirmed
+            .filter { $0.side == .left }
+            .sorted { $0.box.y2 > $1.box.y2 }
+            .prefix(Self.maxDisplayedPerSide)
+        let rightTop = confirmed
+            .filter { $0.side == .right }
+            .sorted { $0.box.y2 > $1.box.y2 }
+            .prefix(Self.maxDisplayedPerSide)
+
+        return (Array(leftTop) + Array(rightTop)).map { tr in
+            SurroundingVehicle(
+                id: tr.id,
+                box: tr.box,
+                side: tr.side,
+                kind: tr.kind,
+                inBlindSpot: tr.box.y2 >= 0.72
+            )
+        }
+    }
+}
+
 struct ADASTracker {
     private var lead = LeadVehicleTracker()
     private var lane = LaneStabilizer()
+    private var surroundingTracker = SurroundingVehicleTracker()
 
     mutating func reset() {
         lead.reset()
         lane.reset()
+        surroundingTracker.reset()
     }
 
     mutating func process(boxes: [Detection], lanes: LanePair?, at now: Date) -> ADASStabilizedOutput {
         let stabilizedLanes = lane.update(raw: lanes, at: now)
         let stabilizedLead = lead.update(boxes: boxes, lanes: stabilizedLanes.lanes, at: now)
+        let surrounding = surroundingTracker.update(
+            boxes: boxes,
+            lead: stabilizedLead.lead,
+            lanes: stabilizedLanes.lanes,
+            at: now
+        )
         return ADASStabilizedOutput(
             leadVehicle: stabilizedLead.lead,
             leadCoasted: stabilizedLead.coasted,
             lanes: stabilizedLanes.lanes,
-            laneCoasted: stabilizedLanes.coasted
+            laneCoasted: stabilizedLanes.coasted,
+            surrounding: surrounding
         )
     }
 }

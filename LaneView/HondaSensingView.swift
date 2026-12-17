@@ -1,13 +1,25 @@
 import SwiftUI
 import Combine
 
-// Smooth 60fps display-side interpolator for Honda SENSING ACC visualization.
-// Interpolates visual coordinates between 2-3 Hz YOLOP updates so the 3D lead car
-// and lane lines glide continuously without stepping or blinking.
-// Purely visual; calibrated metric distances always come directly from RangeProfile.
+// Smooth 60fps display-side interpolator for 3D Spatial Honda SENSING visualization.
+// Interpolates visual coordinates between 2-3 Hz YOLOP updates so the 3D lead car,
+// real adjacent-lane vehicles, and curved highway corridor glide continuously without stepping.
+// Purely visual; calibrated metric distances always come directly from RangeProfile / KinematicRangeEngine.
 final class RoadDisplayAnimator: ObservableObject {
+    struct AnimatedSurrounding {
+        let id: Int
+        var centerX: Double
+        var bottomY: Double
+        var width: Double
+        var side: SurroundingLaneSide
+        var kind: SurroundingKind
+        var inBlindSpot: Bool
+        var alpha: Double
+    }
+
     private var lastTick: Date?
     var radarPhase: Double = 0
+    var bsmPhase: Double = 0
     var roadOffset: Double = 0
     var nightFactor: Double = AmbientLighting.nightFactor(for: Date())
 
@@ -20,6 +32,10 @@ final class RoadDisplayAnimator: ObservableObject {
     var laneAlpha: Double = 0
     var smoothedLeft: [Point] = []
     var smoothedRight: [Point] = []
+
+    var surroundingItems: [AnimatedSurrounding] = []
+    var leftBSMAlpha: Double = 0
+    var rightBSMAlpha: Double = 0
 
     func step(frame: RoadFrame?, cameraActive: Bool, speedKmh: Int?, now: Date) {
         let dt: Double
@@ -38,13 +54,20 @@ final class RoadDisplayAnimator: ObservableObject {
             leadAlpha = max(0, leadAlpha - dt * 4.0)
             if leadAlpha < 0.01 { leadVisible = false }
             laneAlpha = max(0, laneAlpha - dt * 4.0)
+            leftBSMAlpha = max(0, leftBSMAlpha - dt * 4.0)
+            rightBSMAlpha = max(0, rightBSMAlpha - dt * 4.0)
+            for idx in surroundingItems.indices {
+                surroundingItems[idx].alpha = max(0, surroundingItems[idx].alpha - dt * 4.0)
+            }
+            surroundingItems.removeAll { $0.alpha < 0.01 }
             return
         }
 
-        radarPhase = (radarPhase + dt * 0.62).truncatingRemainder(dividingBy: 1.0)
+        radarPhase = (radarPhase + dt * 0.65).truncatingRemainder(dividingBy: 1.0)
+        bsmPhase = (bsmPhase + dt * 2.8).truncatingRemainder(dividingBy: 1.0)
         let activeSpeed = Double(max(0, speedKmh ?? 0))
         if activeSpeed >= 2 {
-            roadOffset = (roadOffset + (activeSpeed / 3.6) * dt * 0.22).truncatingRemainder(dividingBy: 1.0)
+            roadOffset = (roadOffset + (activeSpeed / 3.6) * dt * 0.24).truncatingRemainder(dividingBy: 1.0)
         }
 
         // Exponential critically-damped visual smoothing (~60fps) between AI frames.
@@ -69,6 +92,45 @@ final class RoadDisplayAnimator: ObservableObject {
             leadAlpha = max(0.0, leadAlpha - dt * 3.5)
             if leadAlpha < 0.01 { leadVisible = false }
         }
+
+        // Smooth real adjacent-lane vehicles detected by YOLOP
+        let incoming = frame?.surrounding ?? []
+        var activeIDs = Set<Int>()
+        for sv in incoming {
+            activeIDs.insert(sv.id)
+            let tx = sv.box.center
+            let ty = sv.box.y2
+            let tw = max(0.04, sv.box.x2 - sv.box.x1)
+            if let idx = surroundingItems.firstIndex(where: { $0.id == sv.id }) {
+                surroundingItems[idx].centerX += (tx - surroundingItems[idx].centerX) * posLerp
+                surroundingItems[idx].bottomY += (ty - surroundingItems[idx].bottomY) * posLerp
+                surroundingItems[idx].width += (tw - surroundingItems[idx].width) * posLerp
+                surroundingItems[idx].side = sv.side
+                surroundingItems[idx].kind = sv.kind
+                surroundingItems[idx].inBlindSpot = sv.inBlindSpot
+                surroundingItems[idx].alpha = min(1.0, surroundingItems[idx].alpha + dt * 5.0)
+            } else {
+                surroundingItems.append(AnimatedSurrounding(
+                    id: sv.id,
+                    centerX: tx,
+                    bottomY: ty,
+                    width: tw,
+                    side: sv.side,
+                    kind: sv.kind,
+                    inBlindSpot: sv.inBlindSpot,
+                    alpha: 0.20
+                ))
+            }
+        }
+        for idx in surroundingItems.indices where !activeIDs.contains(surroundingItems[idx].id) {
+            surroundingItems[idx].alpha = max(0, surroundingItems[idx].alpha - dt * 4.5)
+        }
+        surroundingItems.removeAll { $0.alpha < 0.01 }
+
+        let hasLeftBSM = surroundingItems.contains { $0.side == .left && $0.inBlindSpot && $0.alpha > 0.25 }
+        let hasRightBSM = surroundingItems.contains { $0.side == .right && $0.inBlindSpot && $0.alpha > 0.25 }
+        leftBSMAlpha = hasLeftBSM ? min(1.0, leftBSMAlpha + dt * 6.0) : max(0.0, leftBSMAlpha - dt * 5.0)
+        rightBSMAlpha = hasRightBSM ? min(1.0, rightBSMAlpha + dt * 6.0) : max(0.0, rightBSMAlpha - dt * 5.0)
 
         if let lane = frame?.lanes, lane.left.count >= 2, lane.right.count >= 2 {
             if smoothedLeft.count != lane.left.count || laneAlpha < 0.05 {
@@ -99,16 +161,18 @@ final class RoadDisplayAnimator: ObservableObject {
     }
 }
 
-// Minimalist Honda SENSING ACC cluster view matching the approved design:
-// - Minimalist 3D Honda City RS icon ALWAYS centered (even in P or when road is clear)
-// - Matte pale ice-blue 3D clay lead car + concentric Honda SENSING radar waves & V-rays
-// - Smooth automatic time-of-day ambient tone & natural LED headlight pools
-// - Clean top-center GPS speed + bottom-right P / N / D gear (no R, no brake alert, no debug clutter)
+// Clean 3D Spatial Honda SENSING ADAS View (approved minimalist layout):
+// - Deep obsidian-slate 3D highway corridor + open atmospheric horizon glow (ZERO buildings)
+// - Glowing #6BD1FF / #FF9F0A ego corridor, spatial distance bands, 3D guardrails & sleek streetlights
+// - Real YOLOP lead vehicle (with 3D floor halo, corner lock frame, ACC radar wavefronts & distance tag)
+//   and real YOLOP adjacent-lane vehicles (cars/motorbikes + pulsing amber 3D blind-spot arcs)
+// - Minimalist HUD: ONLY top-center GPS speed and floating lead distance tag (zero corner boxes/gear badge)
 struct RoadView: View {
     let frame: RoadFrame?
     let cameraActive: Bool
     let speedKmh: Int?
     let distanceMetres: Int?
+    var caution: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var anim = RoadDisplayAnimator()
@@ -118,7 +182,7 @@ struct RoadView: View {
     }
 
     var body: some View {
-        // Animate smoothly at 60fps only while camera is active (zero animation cost when in P).
+        // Animate smoothly at 60fps ONLY while camera is active (zero animation cost when camera is off).
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !cameraActive || reduceMotion)) { timeline in
             Canvas { ctx, size in
                 anim.step(frame: frame, cameraActive: cameraActive, speedKmh: speedKmh, now: timeline.date)
@@ -130,12 +194,11 @@ struct RoadView: View {
     }
 
     private var accessibilitySummary: String {
-        let g = gear.rawValue
         let sp = cameraActive ? (speedKmh.map { "\($0) km/h" } ?? "0 km/h") : "Camera đang tắt"
         if let d = distanceMetres {
-            return "ADAS · Số \(g) · \(sp) · Xe trước khoảng \(d) mét"
+            return "ADAS 3D · \(sp) · Xe trước khoảng \(d) mét"
         }
-        return "ADAS · Số \(g) · \(sp)"
+        return "ADAS 3D · \(sp)"
     }
 
     private func lerp(_ a: Double, _ b: Double, _ t: Double) -> Double {
@@ -156,35 +219,55 @@ struct RoadView: View {
         let h = max(1, size.height)
         let isTall = h > w * 0.85
 
-        let speedFontSize = max(22, h * (isTall ? 0.112 : 0.132))
-        let unitFontSize = max(9.5, h * (isTall ? 0.031 : 0.035))
-        let gearFontSize = max(16, h * (isTall ? 0.068 : 0.075))
-        let speedY = max(speedFontSize * 0.65 + 4, h * (isTall ? 0.125 : 0.135))
-        let unitY = max(speedY + speedFontSize * 0.56 + unitFontSize * 0.5, h * (isTall ? 0.195 : 0.215))
+        let speedFontSize = max(24, h * (isTall ? 0.118 : 0.138))
+        let unitFontSize = max(9.5, h * (isTall ? 0.030 : 0.034))
+        let speedY = max(speedFontSize * 0.62 + 4, h * (isTall ? 0.115 : 0.130))
+        let unitY = max(speedY + speedFontSize * 0.54 + unitFontSize * 0.5, h * (isTall ? 0.185 : 0.210))
 
-        let horizonY = max(unitY + 8, h * (isTall ? 0.23 : 0.25))
-        let bottomY = h * 0.99
-        let egoY = h * (isTall ? 0.805 : 0.80)
+        let horizonY = max(unitY + 8, h * (isTall ? 0.225 : 0.245))
+        let bottomY = h * 1.0
+        let egoY = h * (isTall ? 0.815 : 0.805)
         let egoX = w * 0.5
         let nf = anim.nightFactor
         let isParked = gear == .park
         let isNeutral = gear == .neutral
 
-        // 1. Grounded matte background (soft slate in daytime -> deep obsidian at night)
+        let iceBlue = Color(red: 0.42, green: 0.82, blue: 1.0)
+        let mintGreen = Color(red: 0.65, green: 0.92, blue: 0.82)
+        let amberWarn = Color(red: 1.0, green: 0.62, blue: 0.04)
+        let activeAccent = caution ? amberWarn : mintGreen
+        let corridorAccent = caution ? amberWarn : iceBlue
+
+        // 1. Deep Obsidian-Slate 3D Atmosphere + Clean Open Horizon Glow (ZERO buildings)
         ctx.fill(
             Path(CGRect(origin: .zero, size: size)),
             with: .linearGradient(
                 Gradient(colors: [
-                    lerpColor((22, 28, 38), (6, 9, 15), t: nf),
-                    lerpColor((28, 36, 48), (9, 14, 22), t: nf),
-                    lerpColor((16, 21, 29), (5, 8, 13), t: nf)
+                    lerpColor((18, 25, 36), (5, 8, 15), t: nf),
+                    lerpColor((24, 34, 48), (8, 14, 24), t: nf),
+                    lerpColor((15, 22, 33), (5, 9, 16), t: nf)
                 ]),
-                startPoint: CGPoint(x: w / 2, y: 0),
-                endPoint: CGPoint(x: w / 2, y: h)
+                startPoint: CGPoint(x: w * 0.5, y: 0),
+                endPoint: CGPoint(x: w * 0.5, y: h)
             )
         )
 
-        // Coordinate mapping from camera road space (y: 0.36...0.94) to cluster view
+        // Soft atmospheric horizon band
+        let horizonBand = CGRect(x: 0, y: max(0, horizonY - h * 0.12), width: w, height: h * 0.24)
+        ctx.fill(
+            Path(horizonBand),
+            with: .radialGradient(
+                Gradient(colors: [
+                    lerpColor((72, 118, 168), (34, 78, 128), t: nf, opacity: 0.26),
+                    Color.clear
+                ]),
+                center: CGPoint(x: w * 0.5, y: horizonY),
+                startRadius: 4,
+                endRadius: w * 0.62
+            )
+        )
+
+        // Coordinate mapping from camera road space (y: 0.36...0.94) to 3D viewport
         let padX = w * 0.04
         let roadW = max(1, w - padX * 2)
         let roadH = max(1, bottomY - horizonY)
@@ -209,20 +292,21 @@ struct RoadView: View {
             return path
         }
 
-        // 2. Observed Ego Lane + Flanking Road Deck (never fabricates lanes when absent)
+        // 2. 3D Highway Deck, Glowing Ego Corridor, Spatial Depth Grid, Guardrails & Streetlights
+        // Strictly anchored to real observed YOLOP lanes (never fabricates lanes when absent)
         if !isParked && anim.laneAlpha > 0.02 && anim.smoothedLeft.count >= 2 && anim.smoothedRight.count >= 2 {
             let la = anim.laneAlpha
             let leftPts = anim.smoothedLeft
             let rightPts = anim.smoothedRight
 
-            // Derive subtle outer highway deck (2.4x ego lane width around observed center)
+            // Outer 3-lane highway deck boundaries (2.75x ego half-width)
             var deckLeft: [Point] = []
             var deckRight: [Point] = []
             for (lp, rp) in zip(leftPts, rightPts) {
-                let cx = (lp.x + rp.x) / 2
-                let hw = (rp.x - lp.x) / 2
-                deckLeft.append(Point(x: cx - hw * 2.4, y: lp.y))
-                deckRight.append(Point(x: cx + hw * 2.4, y: rp.y))
+                let cx = (lp.x + rp.x) * 0.5
+                let hw = (rp.x - lp.x) * 0.5
+                deckLeft.append(Point(x: cx - hw * 2.75, y: lp.y))
+                deckRight.append(Point(x: cx + hw * 2.75, y: rp.y))
             }
 
             var deckArea = Path()
@@ -235,16 +319,38 @@ struct RoadView: View {
                 deckArea,
                 with: .linearGradient(
                     Gradient(colors: [
-                        lerpColor((34, 43, 56), (12, 18, 28), t: nf, opacity: 0.0),
-                        lerpColor((38, 48, 62), (15, 22, 34), t: nf, opacity: 0.72 * la),
-                        lerpColor((30, 38, 50), (12, 18, 28), t: nf, opacity: 0.90 * la)
+                        lerpColor((30, 42, 58), (10, 18, 30), t: nf, opacity: 0.0),
+                        lerpColor((34, 48, 66), (14, 24, 40), t: nf, opacity: 0.82 * la),
+                        lerpColor((24, 34, 48), (10, 18, 30), t: nf, opacity: 0.96 * la)
                     ]),
-                    startPoint: CGPoint(x: w / 2, y: horizonY),
-                    endPoint: CGPoint(x: w / 2, y: bottomY)
+                    startPoint: CGPoint(x: w * 0.5, y: horizonY),
+                    endPoint: CGPoint(x: w * 0.5, y: bottomY)
                 )
             )
 
-            // Ego lane subtle carpet highlight
+            // Subtle scrolling asphalt speed ripples across the 3-lane deck
+            if let lFirst = leftPts.first, let lLast = leftPts.last, lLast.y > lFirst.y {
+                let ySpan = lLast.y - lFirst.y
+                for seg in 0..<7 {
+                    let t = (Double(seg) / 7.0 + anim.roadOffset / 7.0).truncatingRemainder(dividingBy: 1.0)
+                    if t < 0.08 { continue }
+                    let y = lFirst.y + pow(t, 1.42) * ySpan
+                    guard let lx = RoadGeometry.x(at: y, on: leftPts),
+                          let rx = RoadGeometry.x(at: y, on: rightPts) else { continue }
+                    let cx = (lx + rx) * 0.5
+                    let hw = (rx - lx) * 0.5
+                    var ripple = Path()
+                    ripple.move(to: mapPoint(Point(x: cx - hw * 2.65, y: y)))
+                    ripple.addLine(to: mapPoint(Point(x: cx + hw * 2.65, y: y)))
+                    ctx.stroke(
+                        ripple,
+                        with: .color(iceBlue.opacity(0.09 * la * sin(t * .pi))),
+                        style: StrokeStyle(lineWidth: 1.0, lineCap: .round)
+                    )
+                }
+            }
+
+            // Honda SENSING glowing ego-lane corridor
             var egoArea = Path()
             let egoAll = leftPts + Array(rightPts.reversed())
             for (i, q) in egoAll.enumerated() {
@@ -255,97 +361,231 @@ struct RoadView: View {
                 egoArea,
                 with: .linearGradient(
                     Gradient(colors: [
-                        Color.white.opacity(0.0),
-                        lerpColor((190, 214, 236), (100, 155, 205), t: nf, opacity: 0.11 * la),
-                        lerpColor((200, 222, 242), (110, 170, 225), t: nf, opacity: 0.07 * la)
+                        corridorAccent.opacity(0.0),
+                        corridorAccent.opacity((caution ? 0.22 : 0.16) * la),
+                        corridorAccent.opacity((caution ? 0.14 : 0.10) * la)
                     ]),
-                    startPoint: CGPoint(x: w / 2, y: horizonY),
-                    endPoint: CGPoint(x: w / 2, y: bottomY)
+                    startPoint: CGPoint(x: w * 0.5, y: horizonY),
+                    endPoint: CGPoint(x: w * 0.5, y: bottomY)
                 )
             )
 
-            // Subtle outer shoulders
+            // Spatial distance depth bands inside ego corridor (10m–40m visual pacing)
+            if let lFirst = leftPts.first, let lLast = leftPts.last, lLast.y > lFirst.y {
+                let ySpan = lLast.y - lFirst.y
+                for (idx, frac) in [0.22, 0.42, 0.64, 0.84].enumerated() {
+                    let y = lFirst.y + frac * ySpan
+                    guard let lx = RoadGeometry.x(at: y, on: leftPts),
+                          let rx = RoadGeometry.x(at: y, on: rightPts) else { continue }
+                    let inset = (rx - lx) * 0.08
+                    var band = Path()
+                    band.move(to: mapPoint(Point(x: lx + inset, y: y)))
+                    band.addLine(to: mapPoint(Point(x: rx - inset, y: y)))
+                    let bandColor = (caution && idx >= 2) ? amberWarn : iceBlue
+                    ctx.stroke(
+                        band,
+                        with: .color(bandColor.opacity((0.14 + Double(idx) * 0.05) * la)),
+                        style: StrokeStyle(lineWidth: 1.15, lineCap: .round)
+                    )
+                }
+            }
+
+            // Outer shoulders + scrolling dashed adjacent lane dividers
             for outer in [deckLeft, deckRight] {
                 ctx.stroke(
                     smoothPath(outer),
                     with: .linearGradient(
-                        Gradient(colors: [Color.white.opacity(0.0), Color.white.opacity(0.18 * la)]),
-                        startPoint: CGPoint(x: w / 2, y: horizonY),
-                        endPoint: CGPoint(x: w / 2, y: bottomY)
+                        Gradient(colors: [Color.white.opacity(0.0), iceBlue.opacity(0.26 * la)]),
+                        startPoint: CGPoint(x: w * 0.5, y: horizonY),
+                        endPoint: CGPoint(x: w * 0.5, y: bottomY)
                     ),
-                    style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round)
+                    style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round)
                 )
             }
 
-            // Subtle animated outer lane dashes driven by real GPS speed
             if let lFirst = leftPts.first, let lLast = leftPts.last, lLast.y > lFirst.y {
                 let ySpan = lLast.y - lFirst.y
-                for mult in [-1.72, 1.72] {
-                    for seg in 0..<6 {
-                        let t0 = (Double(seg) / 6.0 + anim.roadOffset / 6.0).truncatingRemainder(dividingBy: 1.0)
+                for mult in [-1.85, 1.85] {
+                    for seg in 0..<7 {
+                        let t0 = (Double(seg) / 7.0 + anim.roadOffset / 7.0).truncatingRemainder(dividingBy: 1.0)
                         let t1 = min(1.0, t0 + 0.055)
                         if t0 < 0.08 || t1 <= t0 { continue }
-                        let y0 = lFirst.y + pow(t0, 1.35) * ySpan
-                        let y1 = lFirst.y + pow(t1, 1.35) * ySpan
+                        let y0 = lFirst.y + pow(t0, 1.38) * ySpan
+                        let y1 = lFirst.y + pow(t1, 1.38) * ySpan
                         guard let lx0 = RoadGeometry.x(at: y0, on: leftPts),
                               let rx0 = RoadGeometry.x(at: y0, on: rightPts),
                               let lx1 = RoadGeometry.x(at: y1, on: leftPts),
                               let rx1 = RoadGeometry.x(at: y1, on: rightPts) else { continue }
-                        let x0 = (lx0 + rx0) / 2 + mult * ((rx0 - lx0) / 2)
-                        let x1 = (lx1 + rx1) / 2 + mult * ((rx1 - lx1) / 2)
+                        let x0 = (lx0 + rx0) * 0.5 + mult * ((rx0 - lx0) * 0.5)
+                        let x1 = (lx1 + rx1) * 0.5 + mult * ((rx1 - lx1) * 0.5)
                         var dash = Path()
                         dash.move(to: mapPoint(Point(x: x0, y: y0)))
                         dash.addLine(to: mapPoint(Point(x: x1, y: y1)))
-                        ctx.stroke(dash, with: .color(Color.white.opacity(0.14 * la)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+                        ctx.stroke(
+                            dash,
+                            with: .color(Color.white.opacity(0.24 * la * t0)),
+                            style: StrokeStyle(lineWidth: CGFloat(1.1 + t0 * 0.9), lineCap: .round)
+                        )
+                    }
+                }
+
+                // 3D Perspective Roadside Guardrails (beam + posts + glowing blue reflectors)
+                for sideSign in [-1.0, 1.0] {
+                    let railMult = sideSign * 2.90
+                    var topBeam = Path()
+                    var started = false
+                    for i in 0..<leftPts.count {
+                        let lp = leftPts[i]
+                        let rp = rightPts[i]
+                        let cx = (lp.x + rp.x) * 0.5
+                        let hw = (rp.x - lp.x) * 0.5
+                        let frac = Double(i) / Double(max(1, leftPts.count - 1))
+                        let basePt = mapPoint(Point(x: cx + railMult * hw, y: lp.y))
+                        let postH = CGFloat(4.0 + pow(frac, 1.45) * Double(h) * 0.055)
+                        let beamPt = CGPoint(x: basePt.x, y: basePt.y - postH)
+                        if !started {
+                            topBeam.move(to: beamPt)
+                            started = true
+                        } else {
+                            topBeam.addLine(to: beamPt)
+                        }
+                    }
+                    ctx.stroke(
+                        topBeam,
+                        with: .linearGradient(
+                            Gradient(colors: [
+                                Color.white.opacity(0.0),
+                                Color(red: 0.48, green: 0.62, blue: 0.78).opacity(0.55 * la),
+                                Color(red: 0.68, green: 0.80, blue: 0.92).opacity(0.75 * la)
+                            ]),
+                            startPoint: CGPoint(x: w * 0.5, y: horizonY),
+                            endPoint: CGPoint(x: w * 0.5, y: bottomY)
+                        ),
+                        style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round)
+                    )
+
+                    // Scrolling guardrail posts + crisp ice-blue reflectors
+                    for seg in 0..<8 {
+                        let t = (Double(seg) / 8.0 + anim.roadOffset / 8.0).truncatingRemainder(dividingBy: 1.0)
+                        if t < 0.09 { continue }
+                        let y = lFirst.y + pow(t, 1.45) * ySpan
+                        guard let lx = RoadGeometry.x(at: y, on: leftPts),
+                              let rx = RoadGeometry.x(at: y, on: rightPts) else { continue }
+                        let cx = (lx + rx) * 0.5
+                        let hw = (rx - lx) * 0.5
+                        let basePt = mapPoint(Point(x: cx + railMult * hw, y: y))
+                        let postH = CGFloat(4.0 + pow(t, 1.45) * Double(h) * 0.055)
+                        var post = Path()
+                        post.move(to: basePt)
+                        post.addLine(to: CGPoint(x: basePt.x, y: basePt.y - postH))
+                        ctx.stroke(
+                            post,
+                            with: .color(Color(red: 0.34, green: 0.46, blue: 0.60).opacity(0.65 * la * t)),
+                            style: StrokeStyle(lineWidth: CGFloat(1.0 + t * 1.4), lineCap: .round)
+                        )
+                        // Reflector dot
+                        let refR = CGFloat(1.2 + t * 1.5)
+                        let refRect = CGRect(x: basePt.x - refR, y: basePt.y - postH - refR * 0.5, width: refR * 2, height: refR * 1.2)
+                        ctx.fill(Path(roundedRect: refRect, cornerRadius: 1), with: .color(iceBlue.opacity(0.88 * la * t)))
+                    }
+
+                    // Sleek Overhead Roadside Streetlights (zero buildings, clean depth)
+                    let poleMult = sideSign * 3.18
+                    for seg in 0..<3 {
+                        let t = (Double(seg) / 3.0 + anim.roadOffset / 3.0).truncatingRemainder(dividingBy: 1.0)
+                        if t < 0.10 { continue }
+                        let y = lFirst.y + pow(t, 1.55) * ySpan
+                        guard let lx = RoadGeometry.x(at: y, on: leftPts),
+                              let rx = RoadGeometry.x(at: y, on: rightPts) else { continue }
+                        let cx = (lx + rx) * 0.5
+                        let hw = (rx - lx) * 0.5
+                        let basePt = mapPoint(Point(x: cx + poleMult * hw, y: y))
+                        let mastH = CGFloat(16.0 + pow(t, 1.45) * Double(h) * 0.34)
+                        let armLen = CGFloat(sideSign < 0 ? 1.0 : -1.0) * CGFloat(6.0 + t * Double(w) * 0.055)
+                        let topPt = CGPoint(x: basePt.x, y: basePt.y - mastH)
+                        let lampPt = CGPoint(x: topPt.x + armLen, y: topPt.y)
+
+                        var polePath = Path()
+                        polePath.move(to: basePt)
+                        polePath.addLine(to: topPt)
+                        polePath.addLine(to: lampPt)
+                        ctx.stroke(
+                            polePath,
+                            with: .color(Color(red: 0.30, green: 0.40, blue: 0.54).opacity(0.55 * la * t)),
+                            style: StrokeStyle(lineWidth: CGFloat(1.0 + t * 1.8), lineCap: .round, lineJoin: .round)
+                        )
+
+                        // Crisp LED lamp bar
+                        let lampW = CGFloat(5.0 + t * 9.0)
+                        let lampH = CGFloat(1.8 + t * 1.4)
+                        let lampRect = CGRect(x: lampPt.x - lampW * 0.5, y: lampPt.y - lampH * 0.5, width: lampW, height: lampH)
+                        ctx.fill(Path(roundedRect: lampRect, cornerRadius: 1), with: .color(Color(red: 0.88, green: 0.96, blue: 1.0).opacity(0.85 * la * t)))
+
+                        // Subtle ambient road light pool (stronger at night)
+                        let poolOpacity = (0.04 + nf * 0.14) * la * t
+                        if poolOpacity > 0.01 {
+                            let poolX = basePt.x + armLen * 1.25
+                            let poolR = CGFloat(12.0 + t * Double(w) * 0.10)
+                            let poolRect = CGRect(x: poolX - poolR, y: basePt.y - poolR * 0.35, width: poolR * 2, height: poolR * 0.70)
+                            ctx.fill(
+                                Path(ellipseIn: poolRect),
+                                with: .radialGradient(
+                                    Gradient(colors: [iceBlue.opacity(poolOpacity), Color.clear]),
+                                    center: CGPoint(x: poolX, y: basePt.y),
+                                    startRadius: 1,
+                                    endRadius: poolR
+                                )
+                            )
+                        }
                     }
                 }
             }
 
-            // Crisp understated Honda SENSING ego lane lines (clean white-silver)
+            // Crisp glowing Honda SENSING ego lane rails (bright white-ice gradient)
             for side in [leftPts, rightPts] {
                 ctx.stroke(
                     smoothPath(side),
                     with: .linearGradient(
                         Gradient(colors: [
-                            Color(red: 0.88, green: 0.93, blue: 0.98).opacity(0.05 * la),
-                            Color(red: 0.88, green: 0.93, blue: 0.98).opacity(0.68 * la),
-                            Color.white.opacity(0.92 * la)
+                            corridorAccent.opacity(0.08 * la),
+                            Color(red: 0.88, green: 0.96, blue: 1.0).opacity(0.76 * la),
+                            Color.white.opacity(0.96 * la)
                         ]),
-                        startPoint: CGPoint(x: w / 2, y: horizonY),
-                        endPoint: CGPoint(x: w / 2, y: bottomY)
+                        startPoint: CGPoint(x: w * 0.5, y: horizonY),
+                        endPoint: CGPoint(x: w * 0.5, y: bottomY)
                     ),
-                    style: StrokeStyle(lineWidth: 2.3, lineCap: .round, lineJoin: .round)
+                    style: StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round)
                 )
             }
         } else if !isParked, let partials = frame?.partialLanes, !partials.isEmpty {
             for tracePts in partials {
                 ctx.stroke(
                     smoothPath(tracePts),
-                    with: .color(Color.white.opacity(0.38)),
-                    style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round, dash: [6, 5])
+                    with: .color(iceBlue.opacity(0.45)),
+                    style: StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round, dash: [6, 5])
                 )
             }
         }
 
-        // 3. Natural, Understated Auto Time-of-Day Headlight Floor Illumination (seamless radial falloff)
-        let headlightStrength = isParked ? nf * 0.20 : (0.05 + nf * 0.70)
+        // 3. Natural Auto Time-of-Day LED Headlight Projection Cones
+        let headlightStrength = isParked ? nf * 0.18 : (0.06 + nf * 0.72)
         if headlightStrength > 0.04 {
             let beamLen = (egoY - horizonY) * CGFloat(0.42 + nf * 0.42)
-            let beamSpread = w * (isTall ? 0.36 : 0.28) * CGFloat(1.1 + nf * 0.55)
-            let clipRect = CGRect(x: 0, y: max(0, horizonY - 16), width: w, height: max(1, egoY - horizonY + 16))
+            let beamSpread = w * (isTall ? 0.34 : 0.26) * CGFloat(1.08 + nf * 0.52)
+            let clipRect = CGRect(x: 0, y: max(0, horizonY - 12), width: w, height: max(1, egoY - horizonY + 12))
             for side in [-1.0, 1.0] {
-                let originX = egoX + CGFloat(side) * (isTall ? 17 : 20)
-                let originY = egoY - (isTall ? 42 : 44)
-                let cx = originX + CGFloat(side) * beamSpread * 0.25
+                let originX = egoX + CGFloat(side) * (isTall ? 16 : 19)
+                let originY = egoY - (isTall ? 40 : 42)
+                let cx = originX + CGFloat(side) * beamSpread * 0.24
                 let cy = originY - beamLen * 0.46
-                let rad = max(beamSpread * 0.65, beamLen * 0.62)
+                let rad = max(beamSpread * 0.62, beamLen * 0.60)
                 ctx.fill(
                     Path(clipRect),
                     with: .radialGradient(
                         Gradient(colors: [
-                            Color(red: 0.91, green: 0.96, blue: 1.0).opacity(0.22 * headlightStrength),
-                            Color(red: 0.75, green: 0.87, blue: 1.0).opacity(0.10 * headlightStrength),
-                            Color(red: 0.63, green: 0.80, blue: 1.0).opacity(0.025 * headlightStrength),
+                            Color(red: 0.88, green: 0.96, blue: 1.0).opacity(0.24 * headlightStrength),
+                            Color(red: 0.68, green: 0.86, blue: 1.0).opacity(0.11 * headlightStrength),
+                            iceBlue.opacity(0.025 * headlightStrength),
                             Color.clear
                         ]),
                         center: CGPoint(x: cx, y: cy),
@@ -356,12 +596,65 @@ struct RoadView: View {
             }
         }
 
-        // Resolve ego Honda City RS 3D icon size first so radar rays originate cleanly from its nose.
+        // Resolve ego Honda City RS 3D icon size first so radar rays & BSM arcs align cleanly
         let egoResolved = ctx.resolve(Image("CityRSEgo3D"))
         let egoAspect = egoResolved.size.width > 0 ? (egoResolved.size.height / egoResolved.size.width) : 1.115
-        let egoW = isTall ? min(w * 0.28, 108) : min(w * 0.15, max(44, h * 0.34))
+        let egoW = isTall ? min(w * 0.28, 110) : min(w * 0.155, max(46, h * 0.35))
         let egoH = egoW * egoAspect
-        let noseY = egoY - egoH * 0.45
+        let noseY = egoY - egoH * 0.44
+
+        // 4. Real Adjacent-Lane 3D Surrounding Vehicles (detected directly by YOLOP Core ML)
+        let leadResolved = ctx.resolve(Image("LeadSedan3D"))
+        let leadAspect = leadResolved.size.width > 0 ? (leadResolved.size.height / leadResolved.size.width) : 1.18
+
+        if !isParked && !anim.surroundingItems.isEmpty {
+            let sortedSurrounding = anim.surroundingItems.sorted { $0.bottomY < $1.bottomY }
+            for sv in sortedSurrounding {
+                let pt = mapPoint(Point(x: sv.centerX, y: sv.bottomY))
+                let sy = min(bottomY - 16, max(horizonY + 18, pt.y - 8))
+                let sx = min(w - 22, max(22, pt.x))
+                let haloColor = sv.inBlindSpot ? amberWarn : iceBlue
+
+                if sv.kind == .motorbike {
+                    let mw = max(14, min(isTall ? w * 0.08 : w * 0.055, CGFloat(sv.width) * roadW * 0.72))
+                    let mh = mw * 1.95
+                    // Floor halo ring
+                    let ringRect = CGRect(x: sx - mw * 0.95, y: sy + mh * 0.18, width: mw * 1.90, height: mw * 0.72)
+                    ctx.stroke(
+                        Path(ellipseIn: ringRect),
+                        with: .color(haloColor.opacity((sv.inBlindSpot ? 0.75 : 0.34) * sv.alpha)),
+                        lineWidth: sv.inBlindSpot ? 1.8 : 1.2
+                    )
+                    // Sculpted 3D motorbike + rider vector icon
+                    drawMotorbike3D(ctx: ctx, center: CGPoint(x: sx, y: sy), width: mw, height: mh, alpha: sv.alpha)
+                } else {
+                    let sw = max(26, min(isTall ? w * 0.21 : w * 0.125, CGFloat(sv.width) * roadW * 0.82))
+                    let sh = sw * leadAspect
+                    // Translucent 3D floor halo ring
+                    let ringRect = CGRect(x: sx - sw * 0.64, y: sy + sh * 0.16, width: sw * 1.28, height: sh * 0.34)
+                    ctx.stroke(
+                        Path(ellipseIn: ringRect),
+                        with: .color(haloColor.opacity((sv.inBlindSpot ? 0.78 : 0.34) * sv.alpha)),
+                        lineWidth: sv.inBlindSpot ? 1.9 : 1.2
+                    )
+                    // Soft contact shadow
+                    let shadowRect = CGRect(x: sx - sw * 0.56, y: sy + sh * 0.18, width: sw * 1.12, height: sh * 0.32)
+                    ctx.fill(
+                        Path(ellipseIn: shadowRect),
+                        with: .radialGradient(
+                            Gradient(colors: [Color.black.opacity(0.62 * sv.alpha), Color.clear]),
+                            center: CGPoint(x: sx, y: sy + sh * 0.34),
+                            startRadius: 2,
+                            endRadius: sw * 0.58
+                        )
+                    )
+                    ctx.drawLayer { layer in
+                        layer.opacity = sv.alpha * 0.88
+                        layer.draw(leadResolved, in: CGRect(x: sx - sw / 2, y: sy - sh / 2, width: sw, height: sh))
+                    }
+                }
+            }
+        }
 
         // Compute smoothed lead vehicle screen position if visible
         let hasLead = !isParked && anim.leadVisible && anim.leadAlpha > 0.02
@@ -369,14 +662,13 @@ struct RoadView: View {
         let leadY = min(noseY - 26, max(horizonY + 20, leadScreen.y - 10))
         let leadX = min(w - 30, max(30, leadScreen.x))
 
-        // 4. Concentric Honda SENSING ACC Radar Wave Arcs + V-Sensor Rays
+        // 5. Animated 3D Curved ACC Radar Wavefronts + V-Sensor Rays
         if !isParked {
-            let maxReachY = hasLead ? max(horizonY + 14, leadY + 12) : (horizonY + (noseY - horizonY) * 0.44)
+            let maxReachY = hasLead ? max(horizonY + 14, leadY + 12) : (horizonY + (noseY - horizonY) * 0.42)
             let reachDist = max(22, noseY - maxReachY)
             let targetCenterX = hasLead ? leadX : egoX
-            let coneHalfTop = hasLead ? max(CGFloat(anim.leadWidth) * roadW * 0.85, 44) : (w * (isTall ? 0.22 : 0.16))
+            let coneHalfTop = hasLead ? max(CGFloat(anim.leadWidth) * roadW * 0.82, 42) : (w * (isTall ? 0.21 : 0.15))
 
-            // Draw clipped concentric radar arcs
             var coneClip = Path()
             coneClip.move(to: CGPoint(x: egoX - 4, y: noseY))
             coneClip.addLine(to: CGPoint(x: targetCenterX - coneHalfTop, y: maxReachY))
@@ -386,65 +678,69 @@ struct RoadView: View {
 
             ctx.drawLayer { layer in
                 layer.clip(to: coneClip)
-                let arcCount = 7
+                let arcCount = 5
                 for i in 0..<arcCount {
                     let prog = (Double(i) / Double(arcCount) + anim.radarPhase / Double(arcCount)).truncatingRemainder(dividingBy: 1.0)
-                    let r = CGFloat(14.0 + prog * Double(reachDist) * 1.05)
+                    let r = CGFloat(14.0 + prog * Double(reachDist) * 1.04)
                     let fade = sin(prog * .pi)
-                    let alpha = (hasLead ? 0.44 * anim.leadAlpha : 0.22) * fade
-                    let rx = r * 1.15
-                    let ry = r * 0.85
+                    let alpha = (hasLead ? (caution ? 0.68 : 0.52) * anim.leadAlpha : 0.22) * fade
+                    let rx = r * 1.12
+                    let ry = r * 0.82
                     let center = CGPoint(x: egoX, y: noseY + 4)
                     var arc = Path()
                     let segments = 20
-                    let startAngle = Double.pi * 1.12
-                    let endAngle = Double.pi * 1.88
+                    let startAngle = Double.pi * 1.15
+                    let endAngle = Double.pi * 1.85
                     for s in 0...segments {
                         let ang = startAngle + (endAngle - startAngle) * (Double(s) / Double(segments))
                         let pt = CGPoint(x: center.x + rx * CGFloat(cos(ang)), y: center.y + ry * CGFloat(sin(ang)))
                         if s == 0 { arc.move(to: pt) } else { arc.addLine(to: pt) }
                     }
-                    let arcColor = hasLead
-                        ? Color(red: 0.88, green: 0.46, blue: 0.42).opacity(alpha)
-                        : Color(red: 0.58, green: 0.77, blue: 1.0).opacity(alpha)
-                    layer.stroke(arc, with: .color(arcColor), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                    let arcColor = hasLead ? activeAccent.opacity(alpha) : iceBlue.opacity(alpha)
+                    layer.stroke(arc, with: .color(arcColor), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                 }
             }
 
-            // Thin blue-slate Honda SENSING V-rays
+            // Crisp thin V-sensor guide rays
             var vRays = Path()
             vRays.move(to: CGPoint(x: egoX - 3, y: noseY))
-            vRays.addLine(to: CGPoint(x: targetCenterX - coneHalfTop * 0.86, y: maxReachY + 6))
+            vRays.addLine(to: CGPoint(x: targetCenterX - coneHalfTop * 0.82, y: maxReachY + 6))
             vRays.move(to: CGPoint(x: egoX + 3, y: noseY))
-            vRays.addLine(to: CGPoint(x: targetCenterX + coneHalfTop * 0.86, y: maxReachY + 6))
+            vRays.addLine(to: CGPoint(x: targetCenterX + coneHalfTop * 0.82, y: maxReachY + 6))
             ctx.stroke(
                 vRays,
                 with: .linearGradient(
                     Gradient(colors: [
-                        Color(red: 0.49, green: 0.70, blue: 0.88).opacity(0.70),
-                        Color(red: 0.49, green: 0.70, blue: 0.88).opacity(0.14)
+                        corridorAccent.opacity(0.60),
+                        corridorAccent.opacity(0.10)
                     ]),
                     startPoint: CGPoint(x: egoX, y: noseY),
                     endPoint: CGPoint(x: targetCenterX, y: maxReachY)
                 ),
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
+                style: StrokeStyle(lineWidth: 1.35, lineCap: .round)
             )
         }
 
-        // 5. Locked Matte Ice-Blue 3D Clay Lead Sedan Icon
+        // 6. Locked 3D Lead Vehicle (with glowing 3D floor halo, corner lock brackets & calibrated distance tag)
         if hasLead {
-            let leadResolved = ctx.resolve(Image("LeadSedan3D"))
-            let leadAspect = leadResolved.size.width > 0 ? (leadResolved.size.height / leadResolved.size.width) : 1.18
             let scaledW = max(32, min(isTall ? w * 0.24 : w * 0.14, CGFloat(anim.leadWidth) * roadW * 0.88))
             let leadH = scaledW * leadAspect
 
+            // Glowing 3D spatial floor halo ring
+            let haloRect = CGRect(x: leadX - scaledW * 0.66, y: leadY + leadH * 0.15, width: scaledW * 1.32, height: leadH * 0.36)
+            ctx.stroke(
+                Path(ellipseIn: haloRect),
+                with: .color(activeAccent.opacity((caution ? 0.82 : 0.56) * anim.leadAlpha)),
+                lineWidth: caution ? 2.0 : 1.5
+            )
+
             // Soft contact shadow
-            let lShadowRect = CGRect(x: leadX - scaledW * 0.58, y: leadY + leadH * 0.20, width: scaledW * 1.16, height: leadH * 0.34)
+            let lShadowRect = CGRect(x: leadX - scaledW * 0.58, y: leadY + leadH * 0.18, width: scaledW * 1.16, height: leadH * 0.34)
             ctx.fill(
                 Path(ellipseIn: lShadowRect),
                 with: .radialGradient(
-                    Gradient(colors: [Color.black.opacity(0.68 * anim.leadAlpha), Color.clear]),
-                    center: CGPoint(x: leadX, y: leadY + leadH * 0.37),
+                    Gradient(colors: [Color.black.opacity(0.70 * anim.leadAlpha), Color.clear]),
+                    center: CGPoint(x: leadX, y: leadY + leadH * 0.35),
                     startRadius: 2,
                     endRadius: scaledW * 0.62
                 )
@@ -455,32 +751,67 @@ struct RoadView: View {
                 layer.draw(leadResolved, in: CGRect(x: leadX - scaledW / 2, y: leadY - leadH / 2, width: scaledW, height: leadH))
             }
 
-            // Compact calibrated distance pill ONLY when calibrated RangeProfile reading exists
+            // Minimalist 3D lock corner brackets around lead car
+            let bRect = CGRect(x: leadX - scaledW * 0.56, y: leadY - leadH * 0.50, width: scaledW * 1.12, height: leadH * 0.94)
+            let cornerLen = max(5, min(11, scaledW * 0.18))
+            var brackets = Path()
+            // Top-left
+            brackets.move(to: CGPoint(x: bRect.minX, y: bRect.minY + cornerLen))
+            brackets.addLine(to: CGPoint(x: bRect.minX, y: bRect.minY))
+            brackets.addLine(to: CGPoint(x: bRect.minX + cornerLen, y: bRect.minY))
+            // Top-right
+            brackets.move(to: CGPoint(x: bRect.maxX - cornerLen, y: bRect.minY))
+            brackets.addLine(to: CGPoint(x: bRect.maxX, y: bRect.minY))
+            brackets.addLine(to: CGPoint(x: bRect.maxX, y: bRect.minY + cornerLen))
+            // Bottom-left
+            brackets.move(to: CGPoint(x: bRect.minX, y: bRect.maxY - cornerLen))
+            brackets.addLine(to: CGPoint(x: bRect.minX, y: bRect.maxY))
+            brackets.addLine(to: CGPoint(x: bRect.minX + cornerLen, y: bRect.maxY))
+            // Bottom-right
+            brackets.move(to: CGPoint(x: bRect.maxX - cornerLen, y: bRect.maxY))
+            brackets.addLine(to: CGPoint(x: bRect.maxX, y: bRect.maxY))
+            brackets.addLine(to: CGPoint(x: bRect.maxX, y: bRect.maxY - cornerLen))
+            ctx.stroke(
+                brackets,
+                with: .color(corridorAccent.opacity((caution ? 0.72 : 0.42) * anim.leadAlpha)),
+                style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
+            )
+
+            // Crisp floating calibrated distance tag directly above lead vehicle
             if let metres = distanceMetres {
                 let label = "\(metres) m"
-                let fontSize = max(11, h * 0.030)
+                let fontSize = max(11, h * 0.031)
                 let text = ctx.resolve(
                     Text(label)
                         .font(.system(size: fontSize, weight: .semibold).monospacedDigit())
-                        .foregroundColor(Color(red: 0.95, green: 0.96, blue: 0.98))
+                        .foregroundColor(activeAccent)
                 )
                 let tSize = text.measure(in: size)
                 let pillW = tSize.width + 16
-                let pillH = max(20, tSize.height + 6)
-                let pillRect = CGRect(x: leadX - pillW / 2, y: max(horizonY + 2, leadY - leadH * 0.56 - pillH), width: pillW, height: pillH)
-                let pillPath = Path(roundedRect: pillRect, cornerRadius: pillH / 2)
-                ctx.fill(pillPath, with: .color(Color(red: 0.04, green: 0.06, blue: 0.10).opacity(0.80 * anim.leadAlpha)))
-                ctx.stroke(pillPath, with: .color(Color(red: 0.73, green: 0.88, blue: 0.97).opacity(0.35 * anim.leadAlpha)), lineWidth: 1)
+                let pillH = max(21, tSize.height + 6)
+                let pillRect = CGRect(x: leadX - pillW / 2, y: max(horizonY + 2, leadY - leadH * 0.58 - pillH), width: pillW, height: pillH)
+                let pillPath = Path(roundedRect: pillRect, cornerRadius: 6)
+                ctx.fill(pillPath, with: .color(Color(red: 0.03, green: 0.05, blue: 0.09).opacity(0.86 * anim.leadAlpha)))
+                ctx.stroke(pillPath, with: .color(activeAccent.opacity((caution ? 0.80 : 0.55) * anim.leadAlpha)), lineWidth: 1.1)
                 ctx.draw(text, at: CGPoint(x: pillRect.midX, y: pillRect.midY))
             }
         }
 
-        // 6. Centered Minimalist 3D Honda City RS Ego Icon (ALWAYS VISIBLE in D, N, and P!)
+        // 7. Pulsing 3D Side Blind-Spot Warning Arcs (left & right of Ego Honda City RS)
+        let bsmPulse = 0.55 + 0.45 * sin(anim.bsmPhase * .pi * 2.0)
+        if anim.leftBSMAlpha > 0.02 {
+            drawBlindSpotArc(ctx: ctx, egoX: egoX, egoY: egoY, egoW: egoW, egoH: egoH, side: -1, alpha: anim.leftBSMAlpha * bsmPulse, color: amberWarn)
+        }
+        if anim.rightBSMAlpha > 0.02 {
+            drawBlindSpotArc(ctx: ctx, egoX: egoX, egoY: egoY, egoW: egoW, egoH: egoH, side: 1, alpha: anim.rightBSMAlpha * bsmPulse, color: amberWarn)
+        }
+
+        // 8. Centered 3D Honda City RS Ego Icon
         let egoShadowRect = CGRect(x: egoX - egoW * 0.62, y: egoY + egoH * 0.14, width: egoW * 1.24, height: egoH * 0.40)
         ctx.fill(
             Path(ellipseIn: egoShadowRect),
             with: .radialGradient(
-                Gradient(colors: [Color.black.opacity(0.78), Color.black.opacity(0.28), Color.clear]),
+                Gradient(colors: [Color.black.opacity(0.80), Color.black.opacity(0.30), Color.clear]),
                 center: CGPoint(x: egoX, y: egoY + egoH * 0.34),
                 startRadius: 4,
                 endRadius: egoW * 0.70
@@ -491,7 +822,7 @@ struct RoadView: View {
             layer.draw(egoResolved, in: CGRect(x: egoX - egoW / 2, y: egoY - egoH / 2, width: egoW, height: egoH))
         }
 
-        // Subtle red taillight reflection when stopped at red light (N)
+        // Subtle red taillight reflection when stopped at red light
         if isNeutral {
             for side in [-1.0, 1.0] {
                 let tx = egoX + CGFloat(side) * egoW * 0.32
@@ -500,7 +831,7 @@ struct RoadView: View {
                 ctx.fill(
                     Path(ellipseIn: CGRect(x: tx - r, y: ty - r, width: r * 2, height: r * 2)),
                     with: .radialGradient(
-                        Gradient(colors: [Color(red: 1.0, green: 0.22, blue: 0.18).opacity(0.50), Color.clear]),
+                        Gradient(colors: [Color(red: 1.0, green: 0.22, blue: 0.18).opacity(0.52), Color.clear]),
                         center: CGPoint(x: tx, y: ty),
                         startRadius: 1,
                         endRadius: r
@@ -509,31 +840,75 @@ struct RoadView: View {
             }
         }
 
-        // 7. Clean Top-Center Digital Speed (zero debug labels)
+        // 9. Clean Top-Center Digital Speed ONLY (zero corner badges, zero gear box, zero clutter)
         let speedStr = isParked ? "—" : String(isNeutral ? 0 : (speedKmh ?? 0))
         let speedText = ctx.resolve(
             Text(speedStr)
-                .font(.system(size: speedFontSize, weight: .semibold).monospacedDigit())
+                .font(.system(size: speedFontSize, weight: .light).monospacedDigit())
                 .foregroundColor(isParked ? Color.white.opacity(0.42) : Color.white)
         )
         ctx.draw(speedText, at: CGPoint(x: w * 0.5, y: speedY))
 
         let unitText = ctx.resolve(
-            Text("km/h")
+            Text("KM/H")
                 .font(.system(size: unitFontSize, weight: .medium))
-                .foregroundColor(Color.white.opacity(0.68))
+                .foregroundColor(Color.white.opacity(0.56))
         )
         ctx.draw(unitText, at: CGPoint(x: w * 0.5, y: unitY))
+    }
 
-        // 8. Clean Bottom-Right Gear Indicator (P / N / D ONLY — P / N / D only)
-        let gearColor: Color = isParked
-            ? Color(red: 0.97, green: 0.44, blue: 0.44)
-            : (isNeutral ? Color(red: 0.98, green: 0.75, blue: 0.14) : Color.white)
-        let gearText = ctx.resolve(
-            Text(gear.rawValue)
-                .font(.system(size: gearFontSize, weight: .bold))
-                .foregroundColor(gearColor)
+    private func drawBlindSpotArc(
+        ctx: GraphicsContext,
+        egoX: CGFloat,
+        egoY: CGFloat,
+        egoW: CGFloat,
+        egoH: CGFloat,
+        side: CGFloat,
+        alpha: Double,
+        color: Color
+    ) {
+        let rx = egoW * 0.78
+        let ry = egoH * 0.54
+        let center = CGPoint(x: egoX + side * egoW * 0.16, y: egoY + egoH * 0.08)
+        let startDeg: Double = side < 0 ? 142.0 : -38.0
+        let endDeg: Double = side < 0 ? 218.0 : 38.0
+        var arc = Path()
+        let steps = 16
+        for i in 0...steps {
+            let deg = startDeg + (endDeg - startDeg) * (Double(i) / Double(steps))
+            let rad = deg * .pi / 180.0
+            let pt = CGPoint(x: center.x + rx * CGFloat(cos(rad)), y: center.y + ry * CGFloat(sin(rad)))
+            if i == 0 { arc.move(to: pt) } else { arc.addLine(to: pt) }
+        }
+        ctx.stroke(arc, with: .color(color.opacity(0.82 * alpha)), style: StrokeStyle(lineWidth: 4.0, lineCap: .round))
+        ctx.stroke(arc, with: .color(color.opacity(0.28 * alpha)), style: StrokeStyle(lineWidth: 9.0, lineCap: .round))
+    }
+
+    private func drawMotorbike3D(ctx: GraphicsContext, center: CGPoint, width: CGFloat, height: CGFloat, alpha: Double) {
+        let shadowRect = CGRect(x: center.x - width * 0.65, y: center.y + height * 0.22, width: width * 1.30, height: width * 0.50)
+        ctx.fill(Path(ellipseIn: shadowRect), with: .color(Color.black.opacity(0.58 * alpha)))
+
+        // Rear wheel & sleek fairing body
+        let bodyRect = CGRect(x: center.x - width * 0.34, y: center.y - height * 0.05, width: width * 0.68, height: height * 0.42)
+        ctx.fill(
+            Path(roundedRect: bodyRect, cornerRadius: width * 0.22),
+            with: .color(Color(red: 0.56, green: 0.68, blue: 0.82).opacity(0.92 * alpha))
         )
-        ctx.draw(gearText, at: CGPoint(x: w - (isTall ? 24 : 30), y: h - (isTall ? 24 : 24)), anchor: .center)
+        // Rider torso silhouette
+        let torsoRect = CGRect(x: center.x - width * 0.36, y: center.y - height * 0.30, width: width * 0.72, height: height * 0.32)
+        ctx.fill(
+            Path(roundedRect: torsoRect, cornerRadius: width * 0.26),
+            with: .color(Color(red: 0.28, green: 0.38, blue: 0.52).opacity(0.95 * alpha))
+        )
+        // Helmet sphere
+        let helmR = width * 0.28
+        let helmRect = CGRect(x: center.x - helmR, y: center.y - height * 0.48, width: helmR * 2, height: helmR * 2)
+        ctx.fill(
+            Path(ellipseIn: helmRect),
+            with: .color(Color(red: 0.86, green: 0.92, blue: 0.98).opacity(0.96 * alpha))
+        )
+        // Crisp red tail LED
+        let tailRect = CGRect(x: center.x - width * 0.16, y: center.y + height * 0.10, width: width * 0.32, height: max(2.0, height * 0.06))
+        ctx.fill(Path(roundedRect: tailRect, cornerRadius: 1), with: .color(Color(red: 1.0, green: 0.24, blue: 0.20).opacity(0.95 * alpha)))
     }
 }

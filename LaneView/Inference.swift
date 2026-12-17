@@ -7,6 +7,7 @@ import Metal
 
 struct RoadFrame {
     let boxes:[Detection]
+    let surrounding:[SurroundingVehicle]
     let lanes:LanePair?
     let partialLanes:[[Point]]
     let leadCoasted:Bool
@@ -276,6 +277,7 @@ final class RoadEngine {
 
         return RoadFrame(
             boxes:finalBoxes,
+            surrounding:stabilized.surrounding,
             lanes:stabilized.lanes,
             partialLanes:stabilized.lanes == nil ? RoadGeometry.partialTraces(cleanLanes,box:box) : [],
             leadCoasted:stabilized.leadCoasted,
