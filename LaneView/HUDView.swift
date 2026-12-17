@@ -73,7 +73,7 @@ struct DriverHUD: View {
                     .monospacedDigit()
                     .minimumScaleFactor(0.48)
                     .lineLimit(1)
-                    .foregroundStyle(speed != nil ? .white : .white.opacity(0.32))
+                    .foregroundStyle(speed != nil ? Color.white : Color.white.opacity(0.32))
                     .accessibilityLabel(speed.map { "\($0) kilomet mỗi giờ" } ?? "Chưa có tốc độ")
                 Text("km/h")
                     .font(.title3.weight(.regular))
@@ -95,7 +95,7 @@ struct DriverHUD: View {
                     Text(distance.map { String($0) } ?? "—")
                         .font(.system(size: 34, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(caution && distance != nil ? Color.orange : .white)
+                        .foregroundStyle(caution && distance != nil ? Color.orange : Color.white)
                     if distance != nil {
                         Text("m")
                             .font(.subheadline)

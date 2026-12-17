@@ -404,7 +404,7 @@ struct MapHUDView: View {
         Button(action: action) {
             Text(title)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(active ? .black : .white)
+                .foregroundStyle(active ? Color.black : Color.white)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6)
                 .background(active ? Color.white : mapSurface.opacity(0.90), in: RoundedRectangle(cornerRadius: 6))

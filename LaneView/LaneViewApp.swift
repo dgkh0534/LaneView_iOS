@@ -49,9 +49,14 @@ struct Dashboard:View {
     @State private var profiles:[String:RangeProfile] = (try? JSONDecoder().decode([String:RangeProfile].self,from:UserDefaults.standard.data(forKey:"laneview.rangeProfiles") ?? Data())) ?? [:]
     @State private var autoProfiles:[String:AutoCalibProfile] = (try? JSONDecoder().decode([String:AutoCalibProfile].self,from:UserDefaults.standard.data(forKey:"laneview.autoCalibProfiles") ?? Data())) ?? [:]
     @State private var autoCalib=AutoCalibrator()
+    @State private var kinematicEngine=KinematicRangeEngine()
+    @State private var kinematicOutput:KinematicRangeOutput?=nil
+    @StateObject private var pitchMonitor=PitchMonitor()
     @AppStorage("laneview.autoCalibEnabled") private var autoCalibEnabled=true
     @AppStorage("laneview.autoCameraHeight") private var autoCameraHeight=1.25
     @AppStorage("laneview.autoSetback") private var autoSetback=1.80
+    @AppStorage("laneview.imuPitchEnabled") private var imuPitchEnabled=false
+    @AppStorage("laneview.wifiLatencyMs") private var wifiLatencyMs=280
     @State private var thermalAlert=false
     @State private var activeURL=""
     @State private var copiedDiscoveryLog=false
@@ -85,6 +90,9 @@ struct Dashboard:View {
     private func reading(_ f:RoadFrame?,at now:Date=Date())->RangeReading? {
         // Never compute calibrated metric distance from coasted/held targets or lanes.
         guard let f=f,LivePolicy.fresh(f.captured,at:now,limit:1.5),!f.leadCoasted,!f.laneCoasted,source == .phone || rtsp.confirmedURL != nil else{return nil}
+        if let k=kinematicOutput, k.captured == f.captured, k.profileKey == profileKey {
+            return k.reading
+        }
         if let p=profiles[profileKey], p.validation != nil {
             return p.reading(boxes:f.boxes,lane:f.lanes,aspect:f.aspect,orientation:f.orientation)
         }
@@ -92,6 +100,24 @@ struct Dashboard:View {
             return ap.reading(boxes:f.boxes,lane:f.lanes,aspect:f.aspect,orientation:f.orientation)
         }
         return nil
+    }
+    private func isCaution(for f:RoadFrame?,reading r:RangeReading?)->Bool {
+        guard let r=r else{return false}
+        let refCaution = reference.map{r.lower < $0} ?? false
+        let kinematicDanger:Bool
+        if let f=f, let k=kinematicOutput, k.captured == f.captured, k.profileKey == profileKey {
+            kinematicDanger = (k.safetyLevel == .danger)
+        } else {
+            kinematicDanger = false
+        }
+        return refCaution || kinematicDanger
+    }
+    private func syncPitchMonitor() {
+        if active && imuPitchEnabled {
+            pitchMonitor.start()
+        } else {
+            pitchMonitor.stop()
+        }
     }
     private func estimated(_ f:RoadFrame?)->Double? {reading(f)?.metres}
     private var reference:Double? {guard gps.currentSpeed != nil,let speed=gps.kmh else{return nil};return RoadGeometry.threshold(speed)}
@@ -115,7 +141,7 @@ struct Dashboard:View {
             margin:r.map{Int(ceil($0.margin))},
             speed:speed,
             reference:ref.map{Int($0)},
-            caution:r.map{v in ref.map{v.lower<$0} ?? false} ?? false,
+            caution:isCaution(for:frame,reading:r),
             source:r==nil ? "GPS" : sourceName,
             captured:(r != nil || laneLive || leadLive) ? frame?.captured : nil,
             speedCaptured:gps.currentFixDate,
@@ -138,7 +164,7 @@ struct Dashboard:View {
         gps.start(background: companion.enabled || keepBackground)
         publishCompanion(force: true)
     }
-    private func saveProfile(_ p:RangeProfile){profiles[profileKey]=p;persistProfiles();autoCalib.reset();log.event("calibration_saved",["source":sourceName,"check_error_m":p.residual,"min_m":p.marks[0].metres,"max_m":p.marks[2].metres])}
+    private func saveProfile(_ p:RangeProfile){profiles[profileKey]=p;persistProfiles();autoCalib.reset();kinematicEngine.reset();kinematicOutput=nil;log.event("calibration_saved",["source":sourceName,"check_error_m":p.residual,"min_m":p.marks[0].metres,"max_m":p.marks[2].metres])}
     private func persistProfiles(){if let d=try? JSONEncoder().encode(profiles){UserDefaults.standard.set(d,forKey:"laneview.rangeProfiles")}}
     private func persistAutoProfiles(){if let d=try? JSONEncoder().encode(autoProfiles){UserDefaults.standard.set(d,forKey:"laneview.autoCalibProfiles")}}
     private func updateAutoProfileGeometry(){
@@ -166,7 +192,25 @@ struct Dashboard:View {
                     log.event("auto_calibration_saved",["source":sourceName,"horizon":done.horizon,"mad":done.horizonMAD])
                 }
             }
+            if source == .phone || rtsp.confirmedURL != nil {
+                let baseLat = source == .wifi ? Double(max(0, min(600, wifiLatencyMs))) : 40.0
+                let pitchRad = (active && imuPitchEnabled) ? pitchMonitor.pitchDeltaRadians : 0.0
+                kinematicOutput = kinematicEngine.process(
+                    frame: f,
+                    sourceRaw: source.rawValue,
+                    profileKey: profileKey,
+                    sixMarkProfile: profiles[profileKey],
+                    autoProfile: activeAutoProfile(for: f),
+                    egoSpeedKmh: gps.kmh,
+                    baseLatencyMs: baseLat,
+                    pitchDeltaRad: pitchRad
+                )
+            } else {
+                kinematicOutput = nil
+            }
             log.observation(f,source:sourceName,speed:gps.kmh,range:estimated(f))
+        } else {
+            kinematicOutput = nil
         }
         publishCompanion()
     }
@@ -214,7 +258,7 @@ struct Dashboard:View {
                             speed:gps.currentSpeed,
                             speedTimestamp:gps.currentFixDate,
                             distance:r.map{Int($0.metres.rounded())},
-                            caution:r.map{v in reference.map{v.lower<$0} ?? false} ?? false,
+                            caution:isCaution(for:frame,reading:r),
                             gpsStatus:gps.detail,
                             enabled:companion.hudActive,
                             liveActivityActive:companion.enabled,
@@ -321,7 +365,9 @@ struct Dashboard:View {
         .onChange(of:gps.fixDate){_,_ in publishCompanion()}
         .onChange(of:gps.detail){_,_ in publishCompanion()}
         .onChange(of:eco){_,v in camera.setEco(v);rtsp.setEco(v)}
-        .onChange(of:source){_,_ in autoCalib.reset()}
+        .onChange(of:source){_,_ in autoCalib.reset();kinematicEngine.reset();kinematicOutput=nil;syncPitchMonitor()}
+        .onChange(of:imuPitchEnabled){_,_ in syncPitchMonitor()}
+        .onChange(of:active){_,_ in syncPitchMonitor()}
         .onChange(of:autoCameraHeight){_,_ in updateAutoProfileGeometry()}
         .onChange(of:autoSetback){_,_ in updateAutoProfileGeometry()}
         .onChange(of:camera.frame?.captured){_,_ in recordFrame()}
@@ -435,7 +481,7 @@ struct Dashboard:View {
                     let daysText = SigningExpiry.remainingDays(until:expiry,now:tick.date)
                     Text(urgent ? "\(daysText) · Cắm cáp gia hạn" : daysText)
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(urgent ? Color.orange : .secondary)
+                        .foregroundStyle(urgent ? Color.orange : Color.secondary)
                         .monospacedDigit()
                 } else {
                     Text("Không xác định")
@@ -466,7 +512,7 @@ struct Dashboard:View {
                         Text("HUD")
                             .font(.system(size:12,weight:.semibold))
                             .tracking(0.8)
-                            .foregroundStyle(companion.hudActive ? .white : Color.white.opacity(0.46))
+                            .foregroundStyle(companion.hudActive ? Color.white : Color.white.opacity(0.46))
                     }
                     .padding(.horizontal,4)
                     .padding(.vertical,6)
@@ -799,15 +845,27 @@ struct Dashboard:View {
                 let key=profileKey
                 NavigationLink{CalibrationView(sample:f,onSave:{p in guard key==profileKey else{return};saveProfile(p)})}label:{Label("Hiệu chuẩn thủ công (6 mốc)",systemImage:"scope")}
             }
+            Group {
+                Toggle("Bù góc chúi xe (IMU)",isOn:$imuPitchEnabled)
+                Stepper(value:$wifiLatencyMs,in:0...600,step:20) {
+                    HStack {
+                        Text("Trừ hao độ trễ JASSO")
+                        Spacer()
+                        Text("\(wifiLatencyMs) ms").monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            }
             if autoProfiles[profileKey] != nil || profiles[profileKey] != nil || autoCalib.progress > 0 {
                 Button("Hiệu chuẩn lại nguồn này",role:.destructive){
                     profiles.removeValue(forKey:profileKey);persistProfiles()
                     autoProfiles.removeValue(forKey:profileKey);persistAutoProfiles()
                     autoCalib.reset()
+                    kinematicEngine.reset()
+                    kinematicOutput=nil
                 }
             }
             Toggle("Cảnh báo thử nghiệm",isOn:$experimentalWarning).disabled((gps.currentSpeed ?? 0)>1)
-            Text("Tự hiệu chuẩn gom đường chân trời khi chạy thẳng >15 km/h; kết quả là ước lượng tham khảo, không thay thế quan sát hay phanh. Hiệu chuẩn 6 mốc bằng thước sẽ luôn được ưu tiên nếu có.").font(.footnote).foregroundStyle(.secondary)
+            Text("Tự hiệu chuẩn gom đường chân trời khi chạy thẳng >15 km/h; bộ lọc Kalman 1D + bù trễ và đo lai giúp giảm nhiễu và bù độ trễ luồng cam. Chỉ bật bù IMU khi iPhone gắn cố định trên giá đỡ.").font(.footnote).foregroundStyle(.secondary)
         }
         Section("Nhật ký kiểm thử"){
             Button{if log.recording {log.stop()}else{log.start();log.event("camera_status",["source":sourceName,"state":status])}}label:{Label(log.recording ? "Dừng và lưu nhật ký":"Bắt đầu ghi nhật ký",systemImage:log.recording ? "stop.circle":"record.circle")}
@@ -905,6 +963,7 @@ struct Dashboard:View {
     }
     private func stopCamera(preserveBackground:Bool=false){
         if busy{log.event("camera_stop",["source":sourceName])}
+        pitchMonitor.stop();kinematicEngine.reset();kinematicOutput=nil
         selected=false;rtsp.onExhausted=nil;camera.stop();rtsp.stop();releaseIdle(preserveBackground:preserveBackground)
         publishCompanion(force:true)
     }
