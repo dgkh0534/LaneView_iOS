@@ -205,6 +205,7 @@ final class DestinationAnnotation: NSObject, MKAnnotation {
 
 enum RoadAlertKind: String {
     case speedCam = "Camera phạt nguội"
+    case redLightCam = "Camera đèn đỏ"
     case trafficLight = "Đèn đỏ / Giao lộ"
     case roadwork = "Công trình / Rào chắn"
     case congestion = "Ùn tắc giao thông"
@@ -1817,10 +1818,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             })
         }
 
-        // Update GOFA Camera Countdown Badge (show when OSM speed camera within 500m)
+        // Update GOFA Camera Countdown Badge (show when OSM speed or red-light camera within 500m)
         if let camDist = snap.nearbyCameraMeters, camDist <= 500, !isAdasMode {
             gofaCameraDistLabel.text = "\(camDist)m"
-            gofaCameraSubLabel.text = camDist <= 150 ? "Camera ngay trước!" : "Camera"
+            if snap.nearbyCameraIsRedLight {
+                gofaCameraSubLabel.text = camDist <= 150 ? "Đèn đỏ ngay trước!" : "Camera đèn đỏ"
+                gofaCameraBadge.layer.borderColor = UIColor(red: 249/255, green: 115/255, blue: 22/255, alpha: 1).cgColor
+            } else {
+                gofaCameraSubLabel.text = camDist <= 150 ? "Camera ngay trước!" : "Camera tốc độ"
+                gofaCameraBadge.layer.borderColor = AppTheme.accentRed.cgColor
+            }
             if gofaCameraBadge.isHidden {
                 gofaCameraBadge.isHidden = false
                 updatePipPositionForGuidance(animated: true)
@@ -1848,8 +1855,18 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                 osmAnnotations.removeAll()
             }
             for node in snap.osmNodes {
-                let kind: RoadAlertKind = node.isSpeedCamera ? .speedCam : .trafficLight
-                let sub = node.maxspeed.map { "Giới hạn \($0) km/h (OSM)" } ?? (node.isSpeedCamera ? "Camera phạt nguội (OSM)" : "Đèn tín hiệu (OSM)")
+                let kind: RoadAlertKind
+                let sub: String
+                if node.isRedLightCamera && !node.isSpeedCamera {
+                    kind = .redLightCam
+                    sub = "Camera phạt nguội đèn đỏ (OSM)"
+                } else if node.isSpeedCamera {
+                    kind = .speedCam
+                    sub = node.maxspeed.map { "Giới hạn \($0) km/h (OSM)" } ?? "Camera phạt nguội tốc độ (OSM)"
+                } else {
+                    kind = .trafficLight
+                    sub = "Đèn tín hiệu giao thông (OSM)"
+                }
                 let ann = RoadAlertAnnotation(
                     coordinate: CLLocationCoordinate2D(latitude: node.latitude, longitude: node.longitude),
                     kind: kind,
@@ -1865,15 +1882,23 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         // Sync OSM road lane markings (solid yellow centerlines + dashed white lane dividers)
         
 
-        // Proximity voice + toast warning for real OSM speed camera within 300m (throttled every 25s)
+        // Proximity voice + toast warning for real OSM speed / red-light camera within 300m (throttled every 25s)
         if let camDist = snap.nearbyCameraMeters, camDist <= 300 {
             let now = Date()
             if now.timeIntervalSince(lastCameraAlertTime) >= 25.0 {
                 lastCameraAlertTime = now
-                showToast("Camera phạt nguội phía trước ~\(camDist)m")
-                if !isAudioMuted {
-                    AudioServicesPlaySystemSound(1054)
-                    speakVietnamese("Phía trước \(camDist) mét có camera tốc độ, tối đa \(limit) ki lô mét trên giờ")
+                if snap.nearbyCameraIsRedLight {
+                    showToast("Camera phạt nguội đèn đỏ phía trước ~\(camDist)m")
+                    if !isAudioMuted {
+                        AudioServicesPlaySystemSound(1054)
+                        speakVietnamese("Phía trước \(camDist) mét có camera phạt nguội đèn đỏ")
+                    }
+                } else {
+                    showToast("Camera phạt nguội phía trước ~\(camDist)m")
+                    if !isAudioMuted {
+                        AudioServicesPlaySystemSound(1054)
+                        speakVietnamese("Phía trước \(camDist) mét có camera tốc độ, tối đa \(limit) ki lô mét trên giờ")
+                    }
                 }
             }
         }
@@ -2037,7 +2062,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
     @objc private func reportAlertTapped() {
         let sheet = UIAlertController(title: "Báo cảnh báo tại vị trí hiện tại", message: "Ghim lên bản đồ tại vị trí GPS của bạn", preferredStyle: .actionSheet)
-        let kinds: [RoadAlertKind] = [.speedCam, .trafficLight, .roadwork, .congestion]
+        let kinds: [RoadAlertKind] = [.speedCam, .redLightCam, .trafficLight, .roadwork, .congestion]
         for kind in kinds {
             sheet.addAction(UIAlertAction(title: kind.rawValue, style: .default) { [weak self] _ in
                 self?.dropUserAlert(kind: kind)
@@ -3350,6 +3375,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             case .speedCam:
                 view.markerTintColor = UIColor(red: 2/255, green: 132/255, blue: 199/255, alpha: 1)
                 view.glyphImage = UIImage(systemName: "camera.metering.center.weighted")
+            case .redLightCam:
+                view.markerTintColor = UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 1)
+                view.glyphImage = UIImage(systemName: "video.badge.exclamationmark")
             case .trafficLight:
                 view.markerTintColor = UIColor(red: 234/255, green: 88/255, blue: 12/255, alpha: 1)
                 view.glyphImage = UIImage(systemName: "light.beacon.max.fill")

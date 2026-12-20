@@ -28,7 +28,7 @@ final class OsmRoadDataEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 14
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.6.3 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.6.4 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
@@ -81,18 +81,22 @@ final class OsmRoadDataEngine {
         let nodes = TelemetryStore.shared.snapshot.osmNodes
         guard !nodes.isEmpty else { return }
         var nearestCam: Int? = nil
-        for node in nodes where node.isSpeedCamera {
+        var nearestIsRedLight = false
+        for node in nodes where (node.isSpeedCamera || node.isRedLightCamera) {
             let camLoc = CLLocation(latitude: node.latitude, longitude: node.longitude)
             let d = Int(location.distance(from: camLoc).rounded())
-            if d <= 300 {
+            if d <= 500 {
                 if nearestCam == nil || d < (nearestCam ?? Int.max) {
                     nearestCam = d
+                    nearestIsRedLight = node.isRedLightCamera && !node.isSpeedCamera
                 }
             }
         }
-        if TelemetryStore.shared.snapshot.nearbyCameraMeters != nearestCam {
+        let cur = TelemetryStore.shared.snapshot
+        if cur.nearbyCameraMeters != nearestCam || cur.nearbyCameraIsRedLight != nearestIsRedLight {
             TelemetryStore.shared.update { snap in
                 snap.nearbyCameraMeters = nearestCam
+                snap.nearbyCameraIsRedLight = nearestIsRedLight
             }
         }
     }
@@ -115,7 +119,8 @@ final class OsmRoadDataEngine {
             (
               way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction"];
               node(around:600,\(lat),\(lon))["highway"="speed_camera"];
-              node(around:600,\(lat),\(lon))["enforcement"="maxspeed"];
+              node(around:600,\(lat),\(lon))["enforcement"~"maxspeed|traffic_signals|red_light"];
+              node(around:600,\(lat),\(lon))["surveillance"="traffic"];
               node(around:450,\(lat),\(lon))["highway"="traffic_signals"];
             );
             out tags geom;
@@ -269,14 +274,21 @@ final class OsmRoadDataEngine {
                       let lon = el["lon"] as? Double {
                 let hw = (tags["highway"] as? String ?? "").lowercased()
                 let enf = (tags["enforcement"] as? String ?? "").lowercased()
+                let surv = (tags["surveillance"] as? String ?? "").lowercased()
+                let camType = (tags["camera:type"] as? String ?? "").lowercased()
                 let msStr = tags["maxspeed"] as? String
                 let ms = msStr.flatMap { Int($0.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) }
 
-                if hw == "speed_camera" || enf == "maxspeed" {
-                    cameras.append(OsmCameraNode(id: id, latitude: lat, longitude: lon, isSpeedCamera: true, maxspeed: ms))
+                let isRedLight = enf.contains("traffic_signals") || enf.contains("red_light") || camType.contains("traffic_signals") || (surv == "traffic" && hw != "speed_camera" && enf != "maxspeed")
+                let isSpeed = (hw == "speed_camera" || enf == "maxspeed")
+
+                if isSpeed || isRedLight {
+                    if !cameras.contains(where: { $0.id == id }) {
+                        cameras.append(OsmCameraNode(id: id, latitude: lat, longitude: lon, isSpeedCamera: isSpeed, isRedLightCamera: isRedLight, maxspeed: ms))
+                    }
                 } else if hw == "traffic_signals" {
                     let d = centerLoc.distance(from: CLLocation(latitude: lat, longitude: lon))
-                    let node = OsmCameraNode(id: id, latitude: lat, longitude: lon, isSpeedCamera: false, maxspeed: nil)
+                    let node = OsmCameraNode(id: id, latitude: lat, longitude: lon, isSpeedCamera: false, isRedLightCamera: false, maxspeed: nil)
                     signals.append((node, d))
                 }
             }

@@ -20,6 +20,7 @@ struct OsmCameraNode: Equatable {
     let latitude: Double
     let longitude: Double
     let isSpeedCamera: Bool
+    let isRedLightCamera: Bool
     let maxspeed: Int?
 }
 
@@ -58,6 +59,7 @@ struct TelemetrySnapshot {
     var osmNodes: [OsmCameraNode] = []
     var osmRoadGeometries: [OsmRoadGeometry] = []
     var nearbyCameraMeters: Int? = nil
+    var nearbyCameraIsRedLight: Bool = false
     var aiCameraActive: Bool = false
     var aiStatusText: String = "AI Camera tắt"
     var detectedVehicles: [DetectedVehicle] = []
