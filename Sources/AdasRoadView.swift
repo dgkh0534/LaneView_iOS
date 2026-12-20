@@ -124,7 +124,8 @@ final class AdasRoadView: UIView {
 
         // 3. Ego-Centered Straight 3D Highway Geometry (ego lane ALWAYS centered & parallel in 2/3/4 lanes!)
         let centerX = w * 0.5
-        let egoLaneIndex = laneCount / 2
+        let isMotorbike = (snap.navVehicleMode == .motorbike)
+        let egoLaneIndex = isMotorbike ? (laneCount - 1) : (laneCount == 2 ? 0 : (laneCount / 2))
         let egoCenterSlot = CGFloat(egoLaneIndex) + 0.5
         let topLaneW = (w * 0.34) / 3.0
         let botLaneW = (w * 1.56) / 3.0
@@ -180,7 +181,9 @@ final class AdasRoadView: UIView {
         ctx.clip()
         let glowBase = isDanger
             ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
-            : UIColor(red: 16/255, green: 214/255, blue: 185/255, alpha: 1)
+            : (isMotorbike
+                ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+                : UIColor(red: 14/255, green: 165/255, blue: 233/255, alpha: 1))
         let ribbonColors: [CGColor] = [
             glowBase.withAlphaComponent(0.02).cgColor,
             glowBase.withAlphaComponent(isDark ? 0.22 : 0.28).cgColor,

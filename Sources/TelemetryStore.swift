@@ -36,6 +36,7 @@ struct OsmRoadGeometry: Equatable {
     let isMajor: Bool
     let layer: Int
     let isBridge: Bool
+    let isTunnel: Bool
     let highwayType: String
 }
 
@@ -62,6 +63,7 @@ struct TelemetrySnapshot {
     var detectedVehicles: [DetectedVehicle] = []
     var fcwWarning: Bool = false
     var liveActivityRunning: Bool = false
+    var navVehicleMode: NavigationVehicleMode = .car
 }
 
 final class TelemetryStore {

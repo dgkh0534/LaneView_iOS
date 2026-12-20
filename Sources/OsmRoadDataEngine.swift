@@ -28,7 +28,7 @@ final class OsmRoadDataEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 14
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.5 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.7 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
@@ -189,8 +189,12 @@ final class OsmRoadDataEngine {
                 let isOneWay = (tags["oneway"] as? String)?.lowercased() == "yes"
                 let isLink = hw.hasSuffix("_link")
                 let isMajor = (hw == "motorway" || hw == "trunk" || hw == "primary" || hw == "secondary" || isLink)
-                let isBridge = ((tags["bridge"] as? String)?.lowercased() == "yes") || ((tags["bridge"] as? String)?.lowercased() == "viaduct")
-                let layerVal: Int = (tags["layer"] as? String).flatMap { Int($0) } ?? (isBridge ? 1 : 0)
+                let bridgeTag = (tags["bridge"] as? String ?? "").lowercased()
+                let tunnelTag = (tags["tunnel"] as? String ?? "").lowercased()
+                let rawLayer: Int? = (tags["layer"] as? String).flatMap { Int($0) }
+                let isBridge = (bridgeTag == "yes" || bridgeTag == "viaduct" || bridgeTag == "overpass" || (rawLayer ?? 0) > 0)
+                let isTunnel = (tunnelTag == "yes" || tunnelTag == "building_passage" || tunnelTag == "underpass" || (rawLayer ?? 0) < 0)
+                let layerVal: Int = rawLayer ?? (isBridge ? 1 : (isTunnel ? -1 : 0))
 
                 let wayLanes: Int
                 if let lf = tags["lanes:forward"] as? String, let n = Int(lf), n > 0 {
@@ -213,8 +217,8 @@ final class OsmRoadDataEngine {
 
                 let minDist = minDistanceToPolylineMeters(lat: centerCoord.latitude, lon: centerCoord.longitude, coords: coords)
 
-                // Keep ALL drivable roads inside the intersection/turn radius with high curve fidelity
-                let shouldIncludeForBorders = isMajor || hw == "tertiary" || hw == "unclassified" || hw == "residential" || hw == "living_street" || (hw == "service" && minDist <= 140.0)
+                // Only overlay major corridors, ramps, bridges & tunnels (zero spaghetti clutter on small alleys!)
+                let shouldIncludeForBorders = isMajor || isBridge || isTunnel
                 if shouldIncludeForBorders {
                     let simplified = simplifyCoords(coords, maxPoints: 80)
                     let totalLanesForOverlay: Int
@@ -233,6 +237,7 @@ final class OsmRoadDataEngine {
                         isMajor: isMajor,
                         layer: layerVal,
                         isBridge: isBridge,
+                        isTunnel: isTunnel,
                         highwayType: hw
                     )
                     roadGeoms.append((geom, minDist))
@@ -277,10 +282,10 @@ final class OsmRoadDataEngine {
             }
         }
 
-        // Take nearest 85 ways, then sort by vertical layer (-1 underpass -> 0 ground -> +1 bridge)
-        // and road priority so overpasses & turn ramps draw crisply ABOVE crossing surface roads
-        let nearestWays = roadGeoms.sorted { $0.1 < $1.1 }.prefix(85).map { $0.0 }
+        // Take nearest 55 major/grade-separated ways, sorted strictly: Tunnel (-1) -> Ground (0) -> Bridge (+1)
+        let nearestWays = roadGeoms.sorted { $0.1 < $1.1 }.prefix(55).map { $0.0 }
         let orderedGeoms = nearestWays.sorted { a, b in
+            if a.isTunnel != b.isTunnel { return a.isTunnel && !b.isTunnel }
             if a.layer != b.layer { return a.layer < b.layer }
             if a.isBridge != b.isBridge { return !a.isBridge && b.isBridge }
             let pa = highwayPriority(a.highwayType)
@@ -306,8 +311,9 @@ final class OsmRoadDataEngine {
                 }
                 let recentSign = snap.speedLimitFromSign && (snap.lastSignTime.map { Date().timeIntervalSince($0) < 60 } ?? false)
                 if let ms = parsedMaxSpeed, !recentSign {
-                    snap.speedLimitKmh = ms
-                    snap.speedLimitSource = "OSM"
+                    let effectiveLimit = (snap.navVehicleMode == .motorbike) ? min(ms, 60) : ms
+                    snap.speedLimitKmh = effectiveLimit
+                    snap.speedLimitSource = (snap.navVehicleMode == .motorbike) ? "OSM (Xe máy)" : "OSM"
                 }
             }
         }
