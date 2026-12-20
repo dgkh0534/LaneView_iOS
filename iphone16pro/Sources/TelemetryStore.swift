@@ -1,15 +1,36 @@
 import Foundation
 import CoreLocation
+import CoreGraphics
 import ActivityKit
+
+struct DetectedVehicle: Equatable {
+    let id: Int
+    /// -1 = left lane, 0 = center (ego) lane, +1 = right lane
+    let laneOffset: Int
+    /// 0.0 = very close (bottom), 1.0 = far (horizon)
+    let normalizedDepth: CGFloat
+    /// Estimated distance in meters (rough monocular pinhole estimate)
+    let estimatedMeters: Int
+    /// Normalized Vision bounding box (origin bottom-left 0..1)
+    let visionBox: CGRect
+}
 
 struct TelemetrySnapshot {
     var speedKmh: Int? = nil
     var speedLimitKmh: Int = 60
+    var speedLimitFromSign: Bool = false
+    var lastSignTime: Date? = nil
     var gpsDetail: String = "Đang khóa GPS…"
     var currentLocation: CLLocation? = nil
     var courseDeg: Double = 0
     var accuracyM: Double = -1
     var hasValidGpsFix: Bool = false
+    var autoLaneCount: Int = 3
+    var currentRoadName: String = ""
+    var aiCameraActive: Bool = false
+    var aiStatusText: String = "AI Camera tắt"
+    var detectedVehicles: [DetectedVehicle] = []
+    var fcwWarning: Bool = false
     var liveActivityRunning: Bool = false
 }
 
@@ -50,6 +71,7 @@ final class TelemetryStore {
             } else {
                 snap.speedLimitKmh = 60
             }
+            snap.speedLimitFromSign = false
         }
     }
 

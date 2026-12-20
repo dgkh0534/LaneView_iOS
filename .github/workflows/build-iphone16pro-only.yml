@@ -1,4 +1,4 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ v1.3.1)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v1.4.0)
 
 on:
   workflow_dispatch:
@@ -44,29 +44,29 @@ jobs:
         run: |
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry ../LaneView-iPhone16Pro-v1.3.1-Sideload.ipa Payload
+          zip -qry ../LaneView-iPhone16Pro-v1.4.0-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry ../LaneView-iPhone16Pro-v1.3.1-CarPlayCert.ipa Payload
+          zip -qry ../LaneView-iPhone16Pro-v1.4.0-CarPlayCert.ipa Payload
 
-          ls -lh ../LaneView-iPhone16Pro-v1.3.1-*.ipa
+          ls -lh ../LaneView-iPhone16Pro-v1.4.0-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v1.3.1-IPAs
-          path: LaneView-iPhone16Pro-v1.3.1-*.ipa
+          name: LaneView-iPhone16Pro-v1.4.0-IPAs
+          path: LaneView-iPhone16Pro-v1.4.0-*.ipa
           retention-days: 30
 
       - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.1-iphone16pro
-          name: LaneView iPhone 16 Pro v1.3.1 (Dark/Light Fix + Destination Pin + ADAS 3D + Live GPS)
+          tag_name: v1.4.0-iphone16pro
+          name: LaneView iPhone 16 Pro v1.4.0 (Local AI Vision: Vehicle Detection + VN Speed Sign Reader)
           files: |
-            LaneView-iPhone16Pro-v1.3.1-Sideload.ipa
-            LaneView-iPhone16Pro-v1.3.1-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v1.4.0-Sideload.ipa
+            LaneView-iPhone16Pro-v1.4.0-CarPlayCert.ipa
           draft: false
           prerelease: false

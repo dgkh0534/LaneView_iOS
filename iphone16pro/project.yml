@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.3.1"
-    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "1.4.0"
+    CURRENT_PROJECT_VERSION: "7"
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
@@ -35,8 +35,9 @@ targets:
           - comgooglemaps
         UIBackgroundModes:
           - location
-        NSLocationWhenInUseUsageDescription: Sử dụng GPS để định vị, tìm điểm đến và hiển thị tốc độ + khoảng cách tối thiểu.
-        NSLocationAlwaysAndWhenInUseUsageDescription: Sử dụng GPS nền để duy trì tốc độ và khoảng cách tối thiểu trên CarPlay và Dynamic Island.
+        NSCameraUsageDescription: Sử dụng camera sau chạy AI Vision local để nhận diện xe phía trước và đọc biển báo tốc độ Việt Nam.
+        NSLocationWhenInUseUsageDescription: Sử dụng GPS để định vị, tìm điểm đến và hiển thị tốc độ trực tiếp.
+        NSLocationAlwaysAndWhenInUseUsageDescription: Sử dụng GPS nền để duy trì tốc độ trực tiếp trên CarPlay và Dynamic Island.
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -67,6 +68,9 @@ targets:
       - sdk: CoreLocation.framework
       - sdk: MapKit.framework
       - sdk: ActivityKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: Vision.framework
+      - sdk: CoreML.framework
 
   LaneViewLiveWidget:
     type: app-extension

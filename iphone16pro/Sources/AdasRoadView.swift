@@ -1,20 +1,10 @@
 import UIKit
 
-/// LaneView 3D Straight Highway ADAS View for iPhone 16 Pro (ProMotion 60/120Hz).
-/// Straight 3D perspective road (no curving, no car tilting), studio 3D sedan sprites,
-/// glowing recommended lane, live GPS speed & Vietnam minimum safe distance bracket.
+/// LaneView 3D Straight Highway ADAS View for iPhone 16 Pro (ProMotion 60Hz).
+/// - Renders real AI-detected vehicles from AdasVisionEngine (left / center / right lanes at live depth)
+/// - Exact lane-proportional car scaling so every vehicle sits cleanly INSIDE its lane
+/// - Forward Collision Warning (FCW) crimson lane glow when closing too fast on a lead car
 final class AdasRoadView: UIView {
-
-    var laneCount: Int = 3 {
-        didSet {
-            laneCount = max(2, min(5, laneCount))
-            setNeedsDisplay()
-        }
-    }
-
-    var showLeadVehicle: Bool = true {
-        didSet { setNeedsDisplay() }
-    }
 
     private var displayLink: CADisplayLink?
     private var lastTimestamp: CFTimeInterval = 0
@@ -78,7 +68,6 @@ final class AdasRoadView: UIView {
 
         let speedKmh = CGFloat(TelemetryStore.shared.snapshot.speedKmh ?? 0)
         if speedKmh > 0.5 {
-            // Smooth forward scroll strictly proportional to real live GPS speed
             let speedFactor = max(0.35, speedKmh / 24.0)
             scrollPhase = (scrollPhase + CGFloat(dt) * speedFactor).truncatingRemainder(dividingBy: 1.0)
             setNeedsDisplay()
@@ -90,16 +79,16 @@ final class AdasRoadView: UIView {
 
         let isDark = (traitCollection.userInterfaceStyle == .dark)
         let snap = TelemetryStore.shared.snapshot
+        let laneCount = max(2, min(4, snap.autoLaneCount))
         let speedKmh = snap.speedKmh ?? 0
-        let speedLimit = snap.speedLimitKmh
-        let isOverspeed = speedKmh > speedLimit && speedKmh > 0
-        let minSafeM = SafeDistanceCalc.minSafeDistanceM(for: snap.speedKmh) ?? 10
+        let isOverspeed = speedKmh > snap.speedLimitKmh && speedKmh > 0
+        let isDanger = isOverspeed || snap.fcwWarning
 
         let w = rect.width
         let h = rect.height
-        let horizonY = h * 0.34
+        let horizonY = h * 0.30
 
-        // 1. Sky / Cockpit Backdrop Gradient
+        // 1. Sky Backdrop
         ctx.saveGState()
         let skyColors: [CGColor] = isDark
             ? [
@@ -115,7 +104,7 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 2. Ground / Shoulder Backdrop below Horizon
+        // 2. Ground / Shoulder Backdrop
         ctx.saveGState()
         let groundColors: [CGColor] = isDark
             ? [
@@ -131,9 +120,9 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 3. Straight 3D Perspective Highway Geometry (NO curving)
-        let topHalfW = w * 0.14
-        let botHalfW = w * 0.62
+        // 3. Straight 3D Highway Geometry
+        let topHalfW = w * 0.16
+        let botHalfW = w * 0.78
         let centerX = w * 0.5
 
         let roadPath = UIBezierPath()
@@ -162,7 +151,6 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // Helper for lane X at normalized depth t in [0, 1] (0 = horizon, 1 = bottom)
         func roadHalfWidth(at t: CGFloat) -> CGFloat {
             return topHalfW + (botHalfW - topHalfW) * t
         }
@@ -171,26 +159,33 @@ final class AdasRoadView: UIView {
             let frac = (index / CGFloat(laneCount)) * 2.0 - 1.0
             return centerX + hw * frac
         }
+        func singleLaneWidth(at t: CGFloat) -> CGFloat {
+            return (roadHalfWidth(at: t) * 2.0) / CGFloat(laneCount)
+        }
 
-        // 4. Glowing Recommended Center Lane Ribbon
-        let recLane = laneCount / 2
+        let egoLaneIndex = laneCount / 2
+        func laneCenterX(lane: Int, at t: CGFloat) -> CGFloat {
+            return laneX(index: CGFloat(lane) + 0.5, at: t)
+        }
+
+        // 4. Glowing Recommended Lane Ribbon (turns crimson on FCW or overspeed)
         let ribbonPath = UIBezierPath()
-        ribbonPath.move(to: CGPoint(x: laneX(index: CGFloat(recLane) + 0.08, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
-        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(recLane + 1) - 0.08, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
-        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(recLane + 1) - 0.08, at: 1.0), y: h))
-        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(recLane) + 0.08, at: 1.0), y: h))
+        ribbonPath.move(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex) + 0.06, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
+        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex + 1) - 0.06, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
+        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex + 1) - 0.06, at: 1.0), y: h))
+        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex) + 0.06, at: 1.0), y: h))
         ribbonPath.close()
 
         ctx.saveGState()
         ctx.addPath(ribbonPath.cgPath)
         ctx.clip()
-        let glowBase = isOverspeed
+        let glowBase = isDanger
             ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
             : UIColor(red: 16/255, green: 214/255, blue: 185/255, alpha: 1)
         let ribbonColors: [CGColor] = [
             glowBase.withAlphaComponent(0.02).cgColor,
-            glowBase.withAlphaComponent(isDark ? 0.24 : 0.30).cgColor,
-            glowBase.withAlphaComponent(isDark ? 0.38 : 0.42).cgColor
+            glowBase.withAlphaComponent(isDark ? 0.24 : 0.28).cgColor,
+            glowBase.withAlphaComponent(isDark ? 0.36 : 0.40).cgColor
         ]
         if let rGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: ribbonColors as CFArray, locations: [0, 0.5, 1]) {
             ctx.drawLinearGradient(rGrad, start: CGPoint(x: centerX, y: horizonY), end: CGPoint(x: centerX, y: h), options: [])
@@ -203,7 +198,7 @@ final class AdasRoadView: UIView {
             ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.65)
             : UIColor.white.withAlphaComponent(0.92)
         ctx.setStrokeColor(edgeColor.cgColor)
-        ctx.setLineWidth(3.0)
+        ctx.setLineWidth(2.8)
         ctx.move(to: CGPoint(x: centerX - topHalfW, y: horizonY))
         ctx.addLine(to: CGPoint(x: centerX - botHalfW, y: h))
         ctx.move(to: CGPoint(x: centerX + topHalfW, y: horizonY))
@@ -217,7 +212,7 @@ final class AdasRoadView: UIView {
         for laneIdx in 1..<laneCount {
             for i in 0..<dashCount {
                 let raw0 = (CGFloat(i) + scrollPhase) / CGFloat(dashCount)
-                let raw1 = raw0 + 0.48 / CGFloat(dashCount)
+                let raw1 = raw0 + 0.46 / CGFloat(dashCount)
                 let t0 = raw0 * raw0
                 let t1 = min(1.0, raw1 * raw1)
                 if t0 >= 1.0 || t1 <= 0.01 { continue }
@@ -227,8 +222,8 @@ final class AdasRoadView: UIView {
                 let x0 = laneX(index: CGFloat(laneIdx), at: t0)
                 let x1 = laneX(index: CGFloat(laneIdx), at: t1)
 
-                let lineW = max(1.2, 1.2 + t1 * 3.8)
-                let alpha = min(0.92, 0.20 + t1 * 0.78)
+                let lineW = max(1.2, 1.2 + t1 * 3.4)
+                let alpha = min(0.92, 0.22 + t1 * 0.74)
                 ctx.setStrokeColor(UIColor.white.withAlphaComponent(alpha).cgColor)
                 ctx.setLineWidth(lineW)
                 ctx.setLineCap(.round)
@@ -253,99 +248,74 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 8. Soft Elliptical Headlight Beam (Night / Dark Mode)
-        let egoCenterY = h * 0.72
+        // 8. Ego Car Geometry
+        let egoT: CGFloat = 0.56
+        let egoY = horizonY + (h - horizonY) * egoT
+        let egoCenterX = laneCenterX(lane: egoLaneIndex, at: egoT)
+        let egoLaneW = singleLaneWidth(at: egoT)
+        let egoW = egoLaneW * 0.66
+        let egoH = egoW * 0.74
+
         if isDark {
             ctx.saveGState()
             let beamColors: [CGColor] = [
-                UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.24).cgColor,
+                UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.22).cgColor,
                 UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
             ]
             if let bGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: beamColors as CFArray, locations: [0, 1]) {
-                let beamCenter = CGPoint(x: centerX, y: egoCenterY - h * 0.08)
+                let beamCenter = CGPoint(x: egoCenterX, y: egoY - egoH * 0.55)
                 ctx.drawRadialGradient(
                     bGrad,
                     startCenter: beamCenter,
-                    startRadius: 8,
-                    endCenter: CGPoint(x: centerX, y: egoCenterY - h * 0.17),
-                    endRadius: w * 0.34,
+                    startRadius: 6,
+                    endCenter: CGPoint(x: egoCenterX, y: egoY - egoH * 1.15),
+                    endRadius: egoLaneW * 1.25,
                     options: []
                 )
             }
             ctx.restoreGState()
         }
 
-        // 9. Lead Vehicle + Minimum Safe Distance Laser Bracket
-        if showLeadVehicle {
-            let leadY = horizonY + (h - horizonY) * 0.25
-            let leadW = min(w * 0.24, 112)
-            let leadH = leadW * 0.72
-            let leadRect = CGRect(x: centerX - leadW * 0.5, y: leadY - leadH * 0.5, width: leadW, height: leadH)
+        // 9. Real AI-Detected Vehicles (when AI Camera is ON, draw ONLY real detected cars at live depth & lane)
+        if snap.aiCameraActive {
+            // Draw farther vehicles first (painter's order)
+            let sortedCars = snap.detectedVehicles.sorted { $0.normalizedDepth > $1.normalizedDepth }
+            for car in sortedCars {
+                let targetLane = max(0, min(laneCount - 1, egoLaneIndex + car.laneOffset))
+                // Map normalizedDepth (0.82 far .. 0.08 close) to road perspective t (0.10 .. 0.42)
+                let t = max(0.10, min(0.42, 0.46 - car.normalizedDepth * 0.42))
+                let carY = horizonY + (h - horizonY) * t
+                let carX = laneCenterX(lane: targetLane, at: t)
+                let carW = singleLaneWidth(at: t) * 0.62
+                let carH = carW * 0.72
+                let carRect = CGRect(x: carX - carW * 0.5, y: carY - carH * 0.5, width: carW, height: carH)
 
-            // Ground shadow
-            ctx.saveGState()
-            ctx.setFillColor(UIColor.black.withAlphaComponent(0.32).cgColor)
-            ctx.fillEllipse(in: CGRect(x: leadRect.minX + leadW * 0.12, y: leadRect.maxY - leadH * 0.18, width: leadW * 0.76, height: leadH * 0.22))
-            ctx.restoreGState()
+                ctx.saveGState()
+                ctx.setFillColor(UIColor.black.withAlphaComponent(0.32).cgColor)
+                ctx.fillEllipse(in: CGRect(x: carRect.minX + carW * 0.12, y: carRect.maxY - carH * 0.18, width: carW * 0.76, height: carH * 0.22))
+                ctx.restoreGState()
 
-            if let img = leadCarImage {
-                img.draw(in: leadRect)
+                if let img = leadCarImage {
+                    img.draw(in: carRect)
+                }
+
+                // Subtle distance tag above center-lane detected vehicle
+                if car.laneOffset == 0 {
+                    let tag = "\(car.estimatedMeters)m"
+                    let tagFont = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
+                    let tagColor = snap.fcwWarning ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1) : UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
+                    let attr: [NSAttributedString.Key: Any] = [.font: tagFont, .foregroundColor: tagColor]
+                    let sz = (tag as NSString).size(withAttributes: attr)
+                    (tag as NSString).draw(in: CGRect(x: carX - sz.width * 0.5, y: carRect.minY - sz.height - 4, width: sz.width, height: sz.height), withAttributes: attr)
+                }
             }
-
-            // Laser bracket line between lead car and ego car
-            let bracketY = leadRect.maxY + 12
-            let bracketW = leadW * 0.92
-            let bracketColor = isOverspeed
-                ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.92)
-                : UIColor(red: 52/255, green: 211/255, blue: 153/255, alpha: 0.92)
-
-            ctx.saveGState()
-            ctx.setStrokeColor(bracketColor.cgColor)
-            ctx.setLineWidth(2.4)
-            ctx.setLineCap(.round)
-            ctx.move(to: CGPoint(x: centerX - bracketW * 0.5, y: bracketY - 5))
-            ctx.addLine(to: CGPoint(x: centerX - bracketW * 0.5, y: bracketY))
-            ctx.addLine(to: CGPoint(x: centerX + bracketW * 0.5, y: bracketY))
-            ctx.addLine(to: CGPoint(x: centerX + bracketW * 0.5, y: bracketY - 5))
-            ctx.strokePath()
-            ctx.restoreGState()
-
-            // Safe distance badge pill on road
-            let badgeText = "Tối thiểu \(minSafeM) m"
-            let badgeFont = UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold)
-            let badgeAttr: [NSAttributedString.Key: Any] = [.font: badgeFont, .foregroundColor: UIColor.white]
-            let txtSize = (badgeText as NSString).size(withAttributes: badgeAttr)
-            let pillRect = CGRect(
-                x: centerX - (txtSize.width + 20) * 0.5,
-                y: bracketY + 8,
-                width: txtSize.width + 20,
-                height: txtSize.height + 10
-            )
-            ctx.saveGState()
-            let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillRect.height * 0.5)
-            ctx.setFillColor(UIColor(red: 12/255, green: 18/255, blue: 28/255, alpha: 0.85).cgColor)
-            ctx.addPath(pillPath.cgPath)
-            ctx.fillPath()
-            ctx.setStrokeColor(bracketColor.cgColor)
-            ctx.setLineWidth(1.5)
-            ctx.addPath(pillPath.cgPath)
-            ctx.strokePath()
-            ctx.restoreGState()
-
-            (badgeText as NSString).draw(
-                in: CGRect(x: pillRect.minX + 10, y: pillRect.minY + 5, width: txtSize.width, height: txtSize.height),
-                withAttributes: badgeAttr
-            )
         }
 
-        // 10. Studio 3D Ego Sedan Sprite (Bottom Center, Straight)
-        let egoW = min(w * 0.44, 200)
-        let egoH = egoW * 0.74
-        let egoRect = CGRect(x: centerX - egoW * 0.5, y: egoCenterY - egoH * 0.5, width: egoW, height: egoH)
-
+        // 10. Studio 3D Ego Sedan Sprite (Cleanly inside ego lane)
+        let egoRect = CGRect(x: egoCenterX - egoW * 0.5, y: egoY - egoH * 0.5, width: egoW, height: egoH)
         ctx.saveGState()
-        ctx.setFillColor(UIColor.black.withAlphaComponent(0.45).cgColor)
-        ctx.fillEllipse(in: CGRect(x: egoRect.minX + egoW * 0.08, y: egoRect.maxY - egoH * 0.22, width: egoW * 0.84, height: egoH * 0.24))
+        ctx.setFillColor(UIColor.black.withAlphaComponent(0.42).cgColor)
+        ctx.fillEllipse(in: CGRect(x: egoRect.minX + egoW * 0.10, y: egoRect.maxY - egoH * 0.20, width: egoW * 0.80, height: egoH * 0.22))
         ctx.restoreGState()
 
         if let egoImg = egoCarImage {
