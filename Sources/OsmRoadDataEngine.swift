@@ -1,9 +1,10 @@
 import Foundation
 import CoreLocation
 
-/// Live OpenStreetMap (Overpass API) Road Metadata & Lane-Geometry Engine for Vietnam.
-/// Fetches real road `lanes`, `maxspeed`, `turn:lanes`, road centerline geometries (for solid/dashed
-/// lane-marking overlays), `highway=speed_camera`, and `highway=traffic_signals` around live GPS.
+/// High-Precision OpenStreetMap Road Metadata & Lane-Geometry Engine for Vietnam (v1.5.2).
+/// - Strict <= 26m GPS accuracy gate & 28m perpendicular segment-distance road snapping
+/// - Prevents residential streets from inheriting a parallel highway's speed limit
+/// - Vietnam road-class speed limit defaults (50/60/80/100) when OSM `maxspeed` tag is missing
 final class OsmRoadDataEngine {
 
     static let shared = OsmRoadDataEngine()
@@ -22,19 +23,24 @@ final class OsmRoadDataEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 9
         cfg.timeoutIntervalForResource = 12
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.0 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.2 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
     func updateIfNeeded(for location: CLLocation) {
         updateNearbyCameraDistance(from: location)
 
+        // Reject noisy fixes (> 26m) for road snapping so we never snap onto a parallel highway
+        if location.horizontalAccuracy < 0 || location.horizontalAccuracy > 26.0 {
+            return
+        }
+
         let now = Date()
         if isFetching { return }
         if let prev = lastQueryLocation {
             let moved = location.distance(from: prev)
             let elapsed = now.timeIntervalSince(lastQueryTime)
-            if moved < 120 && elapsed < 20 {
+            if moved < 90 && elapsed < 16 {
                 return
             }
         }
@@ -68,11 +74,10 @@ final class OsmRoadDataEngine {
         let lat = String(format: "%.6f", coord.latitude)
         let lon = String(format: "%.6f", coord.longitude)
 
-        // Overpass QL: current road ways (45m) + major roads for lane markings (240m) + cameras & lights
         let ql = """
         [out:json][timeout:8];
         (
-          way(around:45,\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|service"];
+          way(around:32,\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian"];
           way(around:240,\(lat),\(lon))["highway"~"^(motorway|trunk|primary|secondary|tertiary)$"];
           node(around:600,\(lat),\(lon))["highway"="speed_camera"];
           node(around:600,\(lat),\(lon))["enforcement"="maxspeed"];
@@ -134,7 +139,6 @@ final class OsmRoadDataEngine {
                 let isOneWay = (tags["oneway"] as? String)?.lowercased() == "yes"
                 let isMajor = (hw == "motorway" || hw == "trunk" || hw == "primary" || hw == "secondary")
 
-                // Parse lane count
                 let wayLanes: Int
                 if let lf = tags["lanes:forward"] as? String, let n = Int(lf), n > 0 {
                     wayLanes = max(2, min(4, n))
@@ -144,21 +148,20 @@ final class OsmRoadDataEngine {
                     wayLanes = defaultLanesForHighway(hw)
                 }
 
-                // Extract geometry and compute minimum distance to user
                 var coords: [OsmCoord] = []
-                var minDist = Double.greatestFiniteMagnitude
                 if let geomArr = el["geometry"] as? [[String: Any]] {
                     for pt in geomArr {
                         if let pLat = pt["lat"] as? Double, let pLon = pt["lon"] as? Double {
                             coords.append(OsmCoord(latitude: pLat, longitude: pLon))
-                            let d = userLoc.distance(from: CLLocation(latitude: pLat, longitude: pLon))
-                            if d < minDist { minDist = d }
                         }
                     }
                 }
+                guard coords.count >= 2 else { continue }
 
-                // Add road geometry for lane-marking overlay (major roads or current road within 50m)
-                if coords.count >= 2 && (isMajor || hw == "tertiary" || minDist <= 50.0) {
+                // True perpendicular distance from user GPS to closest road segment
+                let minDist = minDistanceToPolylineMeters(lat: userCoord.latitude, lon: userCoord.longitude, coords: coords)
+
+                if isMajor || hw == "tertiary" || minDist <= 38.0 {
                     let simplified = simplifyCoords(coords, maxPoints: 36)
                     let totalLanesForOverlay: Int
                     if let lStr = tags["lanes"] as? String, let n = Int(lStr), n > 0 {
@@ -176,10 +179,10 @@ final class OsmRoadDataEngine {
                     roadGeoms.append((geom, minDist))
                 }
 
-                // Only use ways within 48m of the user for current-road metadata
-                if minDist <= 48.0 {
+                // Distance-first snapping within 28m so residential streets never pick up a nearby highway
+                if minDist <= 28.0 {
                     let prio = Double(highwayPriority(hw))
-                    let score = prio * 10.0 - minDist * 0.5
+                    let score = -minDist * 3.0 + prio * 1.4
                     if score > bestWayScore {
                         bestWayScore = score
                         if let name = tags["name"] as? String, !name.isEmpty {
@@ -187,12 +190,8 @@ final class OsmRoadDataEngine {
                         }
                         parsedLanes = wayLanes
 
-                        if let msStr = tags["maxspeed"] as? String {
-                            let digits = msStr.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
-                            if let spd = Int(digits), spd >= 20 && spd <= 130 {
-                                parsedMaxSpeed = spd
-                            }
-                        }
+                        let explicitMs = parseMaxSpeedTag(tags)
+                        parsedMaxSpeed = explicitMs ?? vietnamDefaultSpeedLimit(hw: hw, isOneWay: isOneWay, lanes: wayLanes)
 
                         let tlRaw = (tags["turn:lanes:forward"] as? String) ?? (tags["turn:lanes"] as? String)
                         if let tl = tlRaw, !tl.isEmpty {
@@ -219,7 +218,6 @@ final class OsmRoadDataEngine {
             }
         }
 
-        // Keep nearest 22 road geometries + all speed cameras + nearest 8 traffic signals
         let topGeoms = roadGeoms.sorted { $0.1 < $1.1 }.prefix(22).map { $0.0 }
         let nearestSignals = signals.sorted { $0.1 < $1.1 }.prefix(8).map { $0.0 }
         let combinedNodes = cameras + nearestSignals
@@ -243,6 +241,50 @@ final class OsmRoadDataEngine {
                 snap.speedLimitSource = "OSM"
             }
         }
+    }
+
+    private func parseMaxSpeedTag(_ tags: [String: Any]) -> Int? {
+        for key in ["maxspeed:forward", "maxspeed:car", "maxspeed"] {
+            if let raw = tags[key] as? String {
+                let digits = raw.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+                if let spd = Int(digits), spd >= 20 && spd <= 120 {
+                    return spd
+                }
+            }
+        }
+        return nil
+    }
+
+    private func vietnamDefaultSpeedLimit(hw: String, isOneWay: Bool, lanes: Int) -> Int {
+        switch hw {
+        case "motorway": return 100
+        case "motorway_link", "trunk_link": return 60
+        case "trunk": return (isOneWay || lanes >= 3) ? 80 : 60
+        case "primary", "secondary": return (isOneWay || lanes >= 3) ? 60 : 50
+        case "tertiary", "residential", "unclassified": return 50
+        case "living_street", "service": return 40
+        default: return 50
+        }
+    }
+
+    private func minDistanceToPolylineMeters(lat: Double, lon: Double, coords: [OsmCoord]) -> Double {
+        let cosLat = max(0.2, cos(lat * .pi / 180.0))
+        var best = Double.greatestFiniteMagnitude
+        for i in 0..<(coords.count - 1) {
+            let ax = (coords[i].longitude - lon) * 111320.0 * cosLat
+            let ay = (coords[i].latitude - lat) * 111320.0
+            let bx = (coords[i + 1].longitude - lon) * 111320.0 * cosLat
+            let by = (coords[i + 1].latitude - lat) * 111320.0
+            let dx = bx - ax
+            let dy = by - ay
+            let len2 = dx * dx + dy * dy
+            let t = len2 < 1e-6 ? 0.0 : max(0.0, min(1.0, (-ax * dx - ay * dy) / len2))
+            let px = ax + t * dx
+            let py = ay + t * dy
+            let d = hypot(px, py)
+            if d < best { best = d }
+        }
+        return best
     }
 
     private func simplifyCoords(_ coords: [OsmCoord], maxPoints: Int) -> [OsmCoord] {

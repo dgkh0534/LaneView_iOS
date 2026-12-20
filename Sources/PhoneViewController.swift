@@ -2,6 +2,7 @@ import UIKit
 import MapKit
 import CoreLocation
 import AudioToolbox
+import AVFoundation
 
 // MARK: - Unified Apple Typography (100% SF Pro & SF Pro Rounded)
 enum AppleFont {
@@ -264,6 +265,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     private var activeRoute: MKRoute?
     private var activeRoutePolyline: MKPolyline?
     private var currentDestAnnotation: DestinationAnnotation?
+    private var isNavigating = false
+    private var activeStepIndex = 0
+    private var lastSpokenStepKey = ""
+    private var lastRerouteTime: Date = .distantPast
+    private let speechSynthesizer = AVSpeechSynthesizer()
 
     // Floating Top Controls
     private let menuBtn = UIButton(type: .system)
@@ -873,16 +879,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         routeSubLabel.font = AppleFont.sf(13, weight: .regular)
         routeSubLabel.textColor = AppTheme.textSecondary
 
-        var wazeCfg = UIButton.Configuration.filled()
-        wazeCfg.title = "Waze"
-        wazeCfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 13, weight: .semibold, rounded: true)
-        wazeCfg.cornerStyle = .capsule
-        wazeCfg.baseBackgroundColor = AppTheme.accentCyan
-        wazeCfg.baseForegroundColor = .white
-        wazeCfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
-        routeWazeBtn.configuration = wazeCfg
+        var navCfg = UIButton.Configuration.filled()
+        navCfg.title = "Bắt đầu"
+        navCfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 13, weight: .semibold, rounded: true)
+        navCfg.cornerStyle = .capsule
+        navCfg.baseBackgroundColor = AppTheme.accentGreen
+        navCfg.baseForegroundColor = .white
+        navCfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14)
+        routeWazeBtn.configuration = navCfg
         routeWazeBtn.translatesAutoresizingMaskIntoConstraints = false
-        routeWazeBtn.addTarget(self, action: #selector(openInExternalWaze), for: .touchUpInside)
+        routeWazeBtn.addTarget(self, action: #selector(toggleInAppNavigation), for: .touchUpInside)
 
         routeClearBtn.translatesAutoresizingMaskIntoConstraints = false
         routeClearBtn.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)), for: .normal)
@@ -996,7 +1002,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         titleLbl.textColor = AppTheme.textPrimary
 
         let verLbl = UILabel()
-        verLbl.text = "v1.5.0 • Hybrid VN Search & OSM Lanes"
+        verLbl.text = "v1.5.2 • Precision GPS, Nav & Ego ADAS"
         verLbl.font = AppleFont.sf(13, weight: .regular)
         verLbl.textColor = AppTheme.textSecondary
 
@@ -1179,6 +1185,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
                     AudioServicesPlaySystemSound(1054)
                 }
             }
+        }
+
+        // Live standalone turn-by-turn navigation tracking
+        if isNavigating, let loc = snap.currentLocation, loc.horizontalAccuracy <= 45 {
+            updateLiveNavigationProgress(location: loc)
         }
 
         // First accurate GPS lock — use native 120Hz Apple MapKit camera (zero gesture conflict!)
@@ -1413,6 +1424,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     }
 
     @objc private func clearActiveRoute() {
+        stopInAppNavigation(announce: false)
         activeDestination = nil
         activeRoute = nil
         laneGuidanceCard.isHidden = true
@@ -1427,13 +1439,181 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         routeBanner.isHidden = true
     }
 
-    @objc private func openInExternalWaze() {
-        guard let dest = activeDestination else { return }
-        if let url = URL(string: "waze://?ll=\(dest.latitude),\(dest.longitude)&navigate=yes"), UIApplication.shared.canOpenURL(url) {
-            UIApplication.shared.open(url)
-        } else if let appleUrl = URL(string: "http://maps.apple.com/?daddr=\(dest.latitude),\(dest.longitude)&dirflg=d") {
-            UIApplication.shared.open(appleUrl)
+    @objc private func toggleInAppNavigation() {
+        if isNavigating {
+            stopInAppNavigation(announce: false)
+        } else {
+            startInAppNavigation()
         }
+    }
+
+    private func startInAppNavigation() {
+        guard let route = activeRoute else { return }
+        isNavigating = true
+        activeStepIndex = 0
+        lastSpokenStepKey = ""
+        updateNavButtonStyle()
+
+        if let loc = TelemetryStore.shared.snapshot.currentLocation {
+            let cam = MKMapCamera(
+                lookingAtCenter: loc.coordinate,
+                fromDistance: 240,
+                pitch: is3DMode ? 62 : 0,
+                heading: max(0, TelemetryStore.shared.snapshot.courseDeg)
+            )
+            mapView.setCamera(cam, animated: true)
+            mapView.setUserTrackingMode(.followWithHeading, animated: true)
+            updateLiveNavigationProgress(location: loc)
+        } else {
+            mapView.setUserTrackingMode(.followWithHeading, animated: true)
+        }
+
+        let firstInstr = route.steps.first(where: { !$0.instructions.isEmpty && $0.distance > 15 })?.instructions ?? "Bắt đầu dẫn đường"
+        showToast("Đang dẫn đường trực tiếp trong LaneView")
+        speakVietnamese("Bắt đầu dẫn đường. \(firstInstr)")
+    }
+
+    private func stopInAppNavigation(announce: Bool) {
+        if !isNavigating { return }
+        isNavigating = false
+        speechSynthesizer.stopSpeaking(at: .immediate)
+        updateNavButtonStyle()
+        if announce {
+            showToast("Đã đến đích!")
+            speakVietnamese("Bạn đã đến nơi")
+        }
+    }
+
+    private func updateNavButtonStyle() {
+        var cfg = routeWazeBtn.configuration ?? UIButton.Configuration.filled()
+        cfg.title = isNavigating ? "Dừng" : "Bắt đầu"
+        cfg.baseBackgroundColor = isNavigating ? AppTheme.accentRed : AppTheme.accentGreen
+        routeWazeBtn.configuration = cfg
+    }
+
+    private func updateLiveNavigationProgress(location: CLLocation) {
+        guard let route = activeRoute, let dest = activeDestination else { return }
+        let destLoc = CLLocation(latitude: dest.latitude, longitude: dest.longitude)
+        let distToDest = location.distance(from: destLoc)
+
+        // Arrival check (<= 30m)
+        if distToDest <= 30.0 {
+            stopInAppNavigation(announce: true)
+            return
+        }
+
+        // Advance active step based on proximity to maneuver points
+        let validSteps = route.steps.filter { !$0.instructions.isEmpty }
+        if !validSteps.isEmpty {
+            let safeIdx = min(activeStepIndex, validSteps.count - 1)
+            let curStep = validSteps[safeIdx]
+            let stepEndCoord = curStep.polyline.coordinate
+            let distToManeuver = location.distance(from: CLLocation(latitude: stepEndCoord.latitude, longitude: stepEndCoord.longitude))
+
+            if distToManeuver < 24.0 && safeIdx + 1 < validSteps.count {
+                activeStepIndex = safeIdx + 1
+            }
+
+            let step = validSteps[min(activeStepIndex, validSteps.count - 1)]
+            let targetCoord = step.polyline.coordinate
+            let liveDistM = Int(location.distance(from: CLLocation(latitude: targetCoord.latitude, longitude: targetCoord.longitude)).rounded())
+
+            // Update Intersection Turn + Lane Guidance card live
+            updateTurnCard(instructions: step.instructions, distM: max(10, liveDistM))
+
+            // Update live remaining total distance & ETA
+            let speedMps = max(8.0, Double(TelemetryStore.shared.snapshot.speedKmh ?? 30) / 3.6)
+            let etaMins = max(1, Int((distToDest / speedMps / 60.0).rounded()))
+            routeSubLabel.text = String(format: "Còn %.1f km • ~%d phút", distToDest / 1000.0, etaMins)
+
+            // Voice guidance at 300m and 80m thresholds
+            if liveDistM <= 310 && liveDistM >= 220 {
+                let key = "\(activeStepIndex)_300"
+                if lastSpokenStepKey != key {
+                    lastSpokenStepKey = key
+                    speakVietnamese("Còn 300 mét, \(step.instructions)")
+                }
+            } else if liveDistM <= 85 && liveDistM >= 20 {
+                let key = "\(activeStepIndex)_80"
+                if lastSpokenStepKey != key {
+                    lastSpokenStepKey = key
+                    speakVietnamese("Chuẩn bị \(step.instructions)")
+                }
+            }
+        }
+
+        // Auto off-route rerouting (> 75m from polyline, throttled every 12s)
+        let offRouteDist = distanceFrom(location: location, to: route.polyline)
+        if offRouteDist > 75.0 && Date().timeIntervalSince(lastRerouteTime) >= 12.0 {
+            lastRerouteTime = Date()
+            showToast("Lệch tuyến — Đang tính lại lộ trình…")
+            speakVietnamese("Đang tính lại lộ trình")
+            recalculateRouteInPlace(from: location.coordinate, to: dest)
+        }
+    }
+
+    private func updateTurnCard(instructions: String, distM: Int) {
+        let lower = instructions.lowercased()
+        let mainSymbol: String
+        if lower.contains("u-turn") || lower.contains("quay đầu") {
+            mainSymbol = "arrow.uturn.left"
+        } else if lower.contains("left") || lower.contains("trái") {
+            mainSymbol = "arrow.turn.up.left"
+        } else if lower.contains("right") || lower.contains("phải") {
+            mainSymbol = "arrow.turn.up.right"
+        } else {
+            mainSymbol = "arrow.up"
+        }
+        turnIconView.image = UIImage(systemName: mainSymbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .bold))
+        turnDistLabel.text = distM >= 1000 ? String(format: "%.1f km", Double(distM) / 1000.0) : "\(distM) m"
+        turnRoadLabel.text = instructions
+        laneGuidanceCard.isHidden = false
+    }
+
+    private func recalculateRouteInPlace(from origin: CLLocationCoordinate2D, to dest: SavedPlaceItem) {
+        let req = MKDirections.Request()
+        req.source = MKMapItem(placemark: MKPlacemark(coordinate: origin))
+        req.destination = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: dest.latitude, longitude: dest.longitude)))
+        req.transportType = .automobile
+        MKDirections(request: req).calculate { [weak self] resp, _ in
+            guard let self = self, let newRoute = resp?.routes.first else { return }
+            if let old = self.activeRoutePolyline {
+                self.mapView.removeOverlay(old)
+            }
+            self.activeRoute = newRoute
+            self.activeRoutePolyline = newRoute.polyline
+            self.activeStepIndex = 0
+            self.lastSpokenStepKey = ""
+            self.mapView.addOverlay(newRoute.polyline, level: .aboveRoads)
+            self.updateIntersectionLaneGuidance(from: newRoute)
+        }
+    }
+
+    private func distanceFrom(location: CLLocation, to polyline: MKPolyline) -> Double {
+        let pts = polyline.points()
+        let count = polyline.pointCount
+        guard count > 0 else { return 0 }
+        let userPt = MKMapPoint(location.coordinate)
+        var minDist = Double.greatestFiniteMagnitude
+        let step = max(1, count / 80)
+        var i = 0
+        while i < count {
+            let d = userPt.distance(to: pts[i])
+            if d < minDist { minDist = d }
+            i += step
+        }
+        return minDist
+    }
+
+    private func speakVietnamese(_ text: String) {
+        guard !isAudioMuted else { return }
+        if speechSynthesizer.isSpeaking {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+        }
+        let utt = AVSpeechUtterance(string: text)
+        utt.voice = AVSpeechSynthesisVoice(language: "vi-VN")
+        utt.rate = 0.50
+        speechSynthesizer.speak(utt)
     }
 
     @objc private func openDrawer() {

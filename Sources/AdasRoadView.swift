@@ -122,16 +122,28 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 3. Straight 3D Highway Geometry (spacious perspective lanes)
-        let topHalfW = w * 0.17
-        let botHalfW = w * 0.80
+        // 3. Ego-Centered Straight 3D Highway Geometry (ego lane ALWAYS centered & parallel in 2/3/4 lanes!)
         let centerX = w * 0.5
+        let egoLaneIndex = laneCount / 2
+        let egoCenterSlot = CGFloat(egoLaneIndex) + 0.5
+        let topLaneW = (w * 0.34) / 3.0
+        let botLaneW = (w * 1.56) / 3.0
+
+        func singleLaneWidth(at t: CGFloat) -> CGFloat {
+            return topLaneW + (botLaneW - topLaneW) * t
+        }
+        func laneX(index: CGFloat, at t: CGFloat) -> CGFloat {
+            return centerX + (index - egoCenterSlot) * singleLaneWidth(at: t)
+        }
+        func laneCenterX(lane: Int, at t: CGFloat) -> CGFloat {
+            return laneX(index: CGFloat(lane) + 0.5, at: t)
+        }
 
         let roadPath = UIBezierPath()
-        roadPath.move(to: CGPoint(x: centerX - topHalfW, y: horizonY))
-        roadPath.addLine(to: CGPoint(x: centerX + topHalfW, y: horizonY))
-        roadPath.addLine(to: CGPoint(x: centerX + botHalfW, y: h))
-        roadPath.addLine(to: CGPoint(x: centerX - botHalfW, y: h))
+        roadPath.move(to: CGPoint(x: laneX(index: 0, at: 0), y: horizonY))
+        roadPath.addLine(to: CGPoint(x: laneX(index: CGFloat(laneCount), at: 0), y: horizonY))
+        roadPath.addLine(to: CGPoint(x: laneX(index: CGFloat(laneCount), at: 1), y: h))
+        roadPath.addLine(to: CGPoint(x: laneX(index: 0, at: 1), y: h))
         roadPath.close()
 
         ctx.saveGState()
@@ -153,22 +165,7 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        func roadHalfWidth(at t: CGFloat) -> CGFloat {
-            return topHalfW + (botHalfW - topHalfW) * t
-        }
-        func laneX(index: CGFloat, at t: CGFloat) -> CGFloat {
-            let hw = roadHalfWidth(at: t)
-            let frac = (index / CGFloat(laneCount)) * 2.0 - 1.0
-            return centerX + hw * frac
-        }
-        func singleLaneWidth(at t: CGFloat) -> CGFloat {
-            return (roadHalfWidth(at: t) * 2.0) / CGFloat(laneCount)
-        }
 
-        let egoLaneIndex = laneCount / 2
-        func laneCenterX(lane: Int, at t: CGFloat) -> CGFloat {
-            return laneX(index: CGFloat(lane) + 0.5, at: t)
-        }
 
         // 4. Glowing Recommended Lane Ribbon
         let ribbonPath = UIBezierPath()
@@ -201,10 +198,10 @@ final class AdasRoadView: UIView {
             : UIColor.white.withAlphaComponent(0.92)
         ctx.setStrokeColor(edgeColor.cgColor)
         ctx.setLineWidth(2.8)
-        ctx.move(to: CGPoint(x: centerX - topHalfW, y: horizonY))
-        ctx.addLine(to: CGPoint(x: centerX - botHalfW, y: h))
-        ctx.move(to: CGPoint(x: centerX + topHalfW, y: horizonY))
-        ctx.addLine(to: CGPoint(x: centerX + botHalfW, y: h))
+        ctx.move(to: CGPoint(x: laneX(index: 0, at: 0), y: horizonY))
+        ctx.addLine(to: CGPoint(x: laneX(index: 0, at: 1), y: h))
+        ctx.move(to: CGPoint(x: laneX(index: CGFloat(laneCount), at: 0), y: horizonY))
+        ctx.addLine(to: CGPoint(x: laneX(index: CGFloat(laneCount), at: 1), y: h))
         ctx.strokePath()
         ctx.restoreGState()
 
