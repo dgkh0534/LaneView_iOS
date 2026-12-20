@@ -46,7 +46,7 @@ final class MotorbikeRoutingEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 9
         cfg.timeoutIntervalForResource = 12
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.8 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.9 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
@@ -56,62 +56,68 @@ final class MotorbikeRoutingEngine {
         mode: NavigationVehicleMode,
         completion: @escaping (UnifiedNavRoute?) -> Void
     ) {
-        switch mode {
-        case .car:
-            calculateAppleRoute(from: origin, to: destination, mode: .car, avoidHighways: false, sourceLabel: "Ô tô", completion: completion)
-        case .motorbike:
-            // Use Apple MapKit with highwayPreference = .avoid & tollPreference = .avoid so the route
-            // snaps 100% pixel-aligned onto Apple Maps roads with zero lateral drift while avoiding expressways
-            calculateAppleRoute(
-                from: origin,
-                to: destination,
-                mode: .motorbike,
-                avoidHighways: true,
-                sourceLabel: "Xe máy",
-                completion: completion
-            )
+        calculateRoutes(from: origin, to: destination, mode: mode) { routes in
+            completion(routes.first)
         }
     }
 
-    // MARK: - Apple MapKit Directions (Car primary / Motorbike fallback avoiding highways)
-    private func calculateAppleRoute(
+    func calculateRoutes(
+        from origin: CLLocationCoordinate2D,
+        to destination: CLLocationCoordinate2D,
+        mode: NavigationVehicleMode,
+        completion: @escaping ([UnifiedNavRoute]) -> Void
+    ) {
+        switch mode {
+        case .car:
+            calculateAppleRoutes(from: origin, to: destination, mode: .car, avoidHighways: false, sourceLabel: "Ô tô", completion: completion)
+        case .motorbike:
+            calculateAppleRoutes(from: origin, to: destination, mode: .motorbike, avoidHighways: true, sourceLabel: "Xe máy", completion: completion)
+        }
+    }
+
+    // MARK: - Apple MapKit Directions (Up to 3 Alternate Routes, 100% Pixel-Snapped to Apple Maps)
+    private func calculateAppleRoutes(
         from origin: CLLocationCoordinate2D,
         to destination: CLLocationCoordinate2D,
         mode: NavigationVehicleMode,
         avoidHighways: Bool,
         sourceLabel: String,
-        completion: @escaping (UnifiedNavRoute?) -> Void
+        completion: @escaping ([UnifiedNavRoute]) -> Void
     ) {
         let req = MKDirections.Request()
         req.source = MKMapItem(placemark: MKPlacemark(coordinate: origin))
         req.destination = MKMapItem(placemark: MKPlacemark(coordinate: destination))
         req.transportType = .automobile
+        req.requestsAlternateRoutes = true
         req.highwayPreference = avoidHighways ? .avoid : .any
         req.tollPreference = avoidHighways ? .avoid : .any
 
         MKDirections(request: req).calculate { resp, _ in
-            guard let mkRoute = resp?.routes.first else {
-                DispatchQueue.main.async { completion(nil) }
+            guard let mkRoutes = resp?.routes, !mkRoutes.isEmpty else {
+                DispatchQueue.main.async { completion([]) }
                 return
             }
-            let steps: [NavRouteStep] = mkRoute.steps.compactMap { s in
-                let text = s.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return nil }
-                return NavRouteStep(
-                    instructions: text,
-                    distanceM: s.distance,
-                    maneuverCoordinate: s.polyline.coordinate
+            let sorted = mkRoutes.sorted { $0.expectedTravelTime < $1.expectedTravelTime }.prefix(3)
+            let unifiedList: [UnifiedNavRoute] = sorted.map { mkRoute in
+                let steps: [NavRouteStep] = mkRoute.steps.compactMap { s in
+                    let text = s.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return nil }
+                    return NavRouteStep(
+                        instructions: text,
+                        distanceM: s.distance,
+                        maneuverCoordinate: s.polyline.coordinate
+                    )
+                }
+                return UnifiedNavRoute(
+                    mode: mode,
+                    polyline: mkRoute.polyline,
+                    distanceM: mkRoute.distance,
+                    expectedTravelTimeSec: mkRoute.expectedTravelTime,
+                    steps: steps,
+                    sourceLabel: sourceLabel
                 )
             }
-            let unified = UnifiedNavRoute(
-                mode: mode,
-                polyline: mkRoute.polyline,
-                distanceM: mkRoute.distance,
-                expectedTravelTimeSec: mkRoute.expectedTravelTime,
-                steps: steps,
-                sourceLabel: sourceLabel
-            )
-            DispatchQueue.main.async { completion(unified) }
+            DispatchQueue.main.async { completion(unifiedList) }
         }
     }
 
