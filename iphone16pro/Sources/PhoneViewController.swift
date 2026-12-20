@@ -784,9 +784,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, CLLocation
     @objc private func expandSheet() {
         sheetExpanded = true
         sheetHeightConstraint.constant = activeDest != nil ? 350 : 300
-        UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.5) {
+        UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0.5, options: [], animations: {
             self.view.layoutIfNeeded()
-        }
+        }, completion: nil)
     }
 
     @objc private func collapseSheet() {
@@ -865,7 +865,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, CLLocation
         guard let dest = activeDest else { return }
         let urlStr = "waze://?ll=\(dest.latitude),\(dest.longitude)&navigate=yes"
         if let url = URL(string: urlStr), UIApplication.shared.canOpenURL(url) {
-            UIApplication.shared.open(url)
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
         } else {
             openActiveInAppleMaps()
         }
@@ -905,7 +905,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, CLLocation
 
     @objc private func recenterCamera() {
         let center = mapView.userLocation.location?.coordinate ?? CLLocationCoordinate2D(latitude: 10.8482, longitude: 106.7718)
-        let heading = mapView.userLocation.heading?.trueHeading ?? 0
+        let heading: CLLocationDirection = max(0, mapView.userLocation.location?.course ?? 0)
         let cam = MKMapCamera(lookingAtCenter: center, fromDistance: 650, pitch: is3DMode ? 48 : 0, heading: heading)
         mapView.setCamera(cam, animated: true)
     }
@@ -985,7 +985,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, CLLocation
 
     private func renderAlertMarkerImage(kind: RoadAlertKind) -> UIImage {
         let size = CGSize(width: 34, height: 34)
-        return UIGraphicsImageRenderer(size: size).image { ctx in
+        return UIGraphicsImageRenderer(size: size).image { _ in
             let rect = CGRect(origin: .zero, size: size).insetBy(dx: 3, dy: 3)
             switch kind {
             case .speedCam:
