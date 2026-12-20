@@ -1,6 +1,6 @@
 import UIKit
 
-/// Minimal OLED / CarPlay Speed + Minimum Safe Distance Widget (zero logo).
+/// Minimal OLED / CarPlay Speed + Minimum Safe Distance Widget (zero logo, live GPS only).
 /// Works seamlessly on iPhone 16 Pro (ProMotion OLED) and Apple CarPlay (full & Dashboard).
 final class SpeedWidgetView: UIView {
 
@@ -41,7 +41,7 @@ final class SpeedWidgetView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext(), rect.width > 10, rect.height > 10 else { return }
 
         let snap = TelemetryStore.shared.snapshot
-        let activeSpeedKmh: Int? = snap.demoMode ? 64 : snap.speedKmh
+        let activeSpeedKmh: Int? = snap.speedKmh
         let minSafeM = SafeDistanceCalc.minSafeDistanceM(for: activeSpeedKmh)
 
         ctx.setFillColor(bgColor.cgColor)

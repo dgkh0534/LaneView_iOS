@@ -1,10 +1,15 @@
 import Foundation
+import CoreLocation
 import ActivityKit
 
 struct TelemetrySnapshot {
     var speedKmh: Int? = nil
-    var gpsDetail: String = "Đang chờ GPS"
-    var demoMode: Bool = false
+    var speedLimitKmh: Int = 60
+    var gpsDetail: String = "Đang khóa GPS…"
+    var currentLocation: CLLocation? = nil
+    var courseDeg: Double = 0
+    var accuracyM: Double = -1
+    var hasValidGpsFix: Bool = false
     var liveActivityRunning: Bool = false
 }
 
@@ -37,11 +42,15 @@ final class TelemetryStore {
         }
     }
 
-    func toggleDemo() {
+    func cycleSpeedLimit() {
+        let presets = [50, 60, 80, 100, 120]
         update { snap in
-            snap.demoMode.toggle()
+            if let idx = presets.firstIndex(of: snap.speedLimitKmh) {
+                snap.speedLimitKmh = presets[(idx + 1) % presets.count]
+            } else {
+                snap.speedLimitKmh = 60
+            }
         }
-        pushLiveActivityIfNeeded(snap: snapshot, force: true)
     }
 
     func toggleLiveActivity() {
@@ -55,10 +64,9 @@ final class TelemetryStore {
     func startLiveActivity() {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let snap = snapshot
-        let activeSpeed = snap.demoMode ? 64 : snap.speedKmh
         let state = LaneSpeedAttributes.ContentState(
-            speedKmh: activeSpeed,
-            minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: activeSpeed)
+            speedKmh: snap.speedKmh,
+            minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: snap.speedKmh)
         )
         let content = ActivityContent(state: state, staleDate: nil)
         do {
@@ -89,10 +97,9 @@ final class TelemetryStore {
         let now = Date()
         if !force && now.timeIntervalSince(lastLiveUpdate) < 0.9 { return }
         lastLiveUpdate = now
-        let activeSpeed = snap.demoMode ? 64 : snap.speedKmh
         let state = LaneSpeedAttributes.ContentState(
-            speedKmh: activeSpeed,
-            minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: activeSpeed)
+            speedKmh: snap.speedKmh,
+            minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: snap.speedKmh)
         )
         let content = ActivityContent(state: state, staleDate: nil)
         Task {

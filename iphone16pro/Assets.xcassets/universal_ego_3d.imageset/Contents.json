@@ -1,0 +1,12 @@
+{
+  "images" : [
+    {
+      "filename" : "universal_ego_3d.png",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}

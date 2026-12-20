@@ -1,4 +1,4 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ v1.3.0)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v1.3.1)
 
 on:
   workflow_dispatch:
@@ -23,7 +23,7 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Build iPhone 16 Pro v1.3.0 IPAs
+      - name: Build Release IPA for iPhone 16 Pro (iOS 18.0+)
         working-directory: iphone16pro
         run: |
           set -o pipefail
@@ -37,39 +37,36 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            build 2>&1 | tee ../build.log
+            build 2>&1 | tee build.log
 
+      - name: Package Sideload & CarPlay-Cert IPAs
+        working-directory: iphone16pro
+        run: |
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry ../LaneView-iPhone16Pro-v1.3.0-Sideload.ipa Payload
+          zip -qry ../LaneView-iPhone16Pro-v1.3.1-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry ../LaneView-iPhone16Pro-v1.3.0-CarPlayCert.ipa Payload
+          zip -qry ../LaneView-iPhone16Pro-v1.3.1-CarPlayCert.ipa Payload
 
-          ls -lh ../LaneView-iPhone16Pro-v1.3.0-*.ipa
+          ls -lh ../LaneView-iPhone16Pro-v1.3.1-*.ipa
 
-      - name: Upload IPAs
+      - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v1.3.0-IPAs
-          path: LaneView-iPhone16Pro-v1.3.0-*.ipa
+          name: LaneView-iPhone16Pro-v1.3.1-IPAs
+          path: LaneView-iPhone16Pro-v1.3.1-*.ipa
           retention-days: 30
 
-      - name: Publish Release
+      - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.0-iphone16pro
-          name: LaneView iPhone 16 Pro v1.3.0 (Waze 3D Map + Alerts + CarPlay + Dynamic Island)
+          tag_name: v1.3.1-iphone16pro
+          name: LaneView iPhone 16 Pro v1.3.1 (Dark/Light Fix + Destination Pin + ADAS 3D + Live GPS)
           files: |
-            LaneView-iPhone16Pro-v1.3.0-Sideload.ipa
-            LaneView-iPhone16Pro-v1.3.0-CarPlayCert.ipa
-
-      - name: Upload Build Log on Failure
-        uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: build-log
-          path: build.log
-          if-no-files-found: ignore
+            LaneView-iPhone16Pro-v1.3.1-Sideload.ipa
+            LaneView-iPhone16Pro-v1.3.1-CarPlayCert.ipa
+          draft: false
+          prerelease: false
