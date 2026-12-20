@@ -1,0 +1,65 @@
+name: LaneViewCarPlay
+options:
+  deploymentTarget:
+    iOS: "15.0"
+  bundleIdPrefix: vn.laneview
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "2"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  LaneViewCarPlay:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Assets.xcassets
+    entitlements:
+      path: LaneViewCarPlay.entitlements
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: LaneView
+        CFBundleName: LaneView
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - location
+        NSLocationWhenInUseUsageDescription: LaneView sử dụng GPS để hiển thị tốc độ trực tiếp và khoảng cách an toàn trên màn hình CarPlay.
+        NSLocationAlwaysAndWhenInUseUsageDescription: LaneView sử dụng GPS nền để duy trì tốc độ trực tiếp trên CarPlay ngay cả khi màn hình iPhone tắt.
+        NSLocalNetworkUsageDescription: LaneView kết nối Wi-Fi cục bộ để dò và nhận tín hiệu camera hành trình LNKJ_26f360.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).PhoneSceneDelegate
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneConfigurationName: CarPlay Configuration
+                UISceneClassName: CPTemplateApplicationScene
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlaySceneDelegate
+            CPTemplateApplicationDashboardSceneSessionRoleApplication:
+              - UISceneConfigurationName: CarPlay Dashboard
+                UISceneClassName: CPTemplateApplicationDashboardScene
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlayDashboardSceneDelegate
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: vn.laneview.carplay
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGNING_ALLOWED: "NO"
+        ENABLE_BITCODE: "NO"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    dependencies:
+      - sdk: CarPlay.framework
+      - sdk: CoreLocation.framework
+      - sdk: Network.framework
+      - sdk: QuartzCore.framework

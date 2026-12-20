@@ -1,0 +1,91 @@
+name: Build LaneView v1.1.0 iOS IPAs (iPhone 7 iOS 15 + iPhone 16 Pro)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios15-carplay:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check iOS 15 folder
+        id: chk
+        run: |
+          if [ -f "ios15_carplay/project.yml" ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Install XcodeGen
+        if: steps.chk.outputs.exists == 'true'
+        run: brew install xcodegen
+      - name: Build iOS 15 CarPlay TrollStore IPA
+        if: steps.chk.outputs.exists == 'true'
+        working-directory: ios15_carplay
+        run: |
+          set -o pipefail
+          xcodegen generate
+          xcodebuild -project LaneViewCarPlay.xcodeproj -scheme LaneViewCarPlay -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/LaneViewCarPlay.app Payload/
+          codesign --force --sign - --entitlements LaneViewCarPlay.entitlements Payload/LaneViewCarPlay.app
+          zip -qry ../LaneView-CarPlay-iOS15-v1.1.0-TrollStore.ipa Payload
+      - name: Upload iOS 15 IPA
+        if: steps.chk.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaneView-CarPlay-iOS15-v1.1.0-TrollStore-IPA
+          path: LaneView-CarPlay-iOS15-v1.1.0-TrollStore.ipa
+          retention-days: 30
+      - name: Release iOS 15 IPA
+        if: steps.chk.outputs.exists == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.0-ios-all
+          name: LaneView v1.1.0 iOS IPAs (iPhone 7 iOS 15 + iPhone 16 Pro)
+          files: LaneView-CarPlay-iOS15-v1.1.0-TrollStore.ipa
+
+  build-iphone16pro:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check iPhone 16 Pro folder
+        id: chk
+        run: |
+          if [ -f "iphone16pro/project.yml" ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Install XcodeGen
+        if: steps.chk.outputs.exists == 'true'
+        run: brew install xcodegen
+      - name: Build iPhone 16 Pro IPAs (Sideload + CarPlayCert)
+        if: steps.chk.outputs.exists == 'true'
+        working-directory: iphone16pro
+        run: |
+          set -o pipefail
+          xcodegen generate
+          xcodebuild -project LaneViewPro.xcodeproj -scheme LaneViewPro -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          rm -rf Payload && mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
+          zip -qry ../LaneView-iPhone16Pro-v1.1.0-Sideload.ipa Payload
+          rm -rf Payload && mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
+          codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
+          zip -qry ../LaneView-iPhone16Pro-v1.1.0-CarPlayCert.ipa Payload
+      - name: Upload iPhone 16 Pro IPAs
+        if: steps.chk.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaneView-iPhone16Pro-v1.1.0-IPAs
+          path: LaneView-iPhone16Pro-v1.1.0-*.ipa
+          retention-days: 30
+      - name: Release iPhone 16 Pro IPAs
+        if: steps.chk.outputs.exists == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.0-ios-all
+          name: LaneView v1.1.0 iOS IPAs (iPhone 7 iOS 15 + iPhone 16 Pro)
+          files: |
+            LaneView-iPhone16Pro-v1.1.0-Sideload.ipa
+            LaneView-iPhone16Pro-v1.1.0-CarPlayCert.ipa
