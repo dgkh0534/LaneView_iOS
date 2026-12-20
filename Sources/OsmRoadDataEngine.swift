@@ -23,7 +23,7 @@ final class OsmRoadDataEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 9
         cfg.timeoutIntervalForResource = 12
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.2 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.3 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
@@ -40,7 +40,7 @@ final class OsmRoadDataEngine {
         if let prev = lastQueryLocation {
             let moved = location.distance(from: prev)
             let elapsed = now.timeIntervalSince(lastQueryTime)
-            if moved < 90 && elapsed < 16 {
+            if moved < 45 && elapsed < 10 {
                 return
             }
         }
@@ -78,7 +78,7 @@ final class OsmRoadDataEngine {
         [out:json][timeout:8];
         (
           way(around:32,\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian"];
-          way(around:240,\(lat),\(lon))["highway"~"^(motorway|trunk|primary|secondary|tertiary)$"];
+          way(around:260,\(lat),\(lon))["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link)$"];
           node(around:600,\(lat),\(lon))["highway"="speed_camera"];
           node(around:600,\(lat),\(lon))["enforcement"="maxspeed"];
           node(around:450,\(lat),\(lon))["highway"="traffic_signals"];
@@ -137,7 +137,7 @@ final class OsmRoadDataEngine {
             if type == "way", let wayId = el["id"] as? Int64 {
                 let hw = (tags["highway"] as? String ?? "").lowercased()
                 let isOneWay = (tags["oneway"] as? String)?.lowercased() == "yes"
-                let isMajor = (hw == "motorway" || hw == "trunk" || hw == "primary" || hw == "secondary")
+                let isMajor = (hw == "motorway" || hw == "trunk" || hw == "primary" || hw == "secondary" || hw.hasSuffix("_link"))
 
                 let wayLanes: Int
                 if let lf = tags["lanes:forward"] as? String, let n = Int(lf), n > 0 {
@@ -218,7 +218,7 @@ final class OsmRoadDataEngine {
             }
         }
 
-        let topGeoms = roadGeoms.sorted { $0.1 < $1.1 }.prefix(22).map { $0.0 }
+        let topGeoms = roadGeoms.sorted { $0.1 < $1.1 }.prefix(30).map { $0.0 }
         let nearestSignals = signals.sorted { $0.1 < $1.1 }.prefix(8).map { $0.0 }
         let combinedNodes = cameras + nearestSignals
 

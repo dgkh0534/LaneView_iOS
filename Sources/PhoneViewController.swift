@@ -234,6 +234,7 @@ enum TurnIntent {
 }
 
 enum LaneMarkingStyle {
+    case solidRoadEdge
     case solidYellowCenter
     case dashedYellowCenter
     case dashedWhiteLane
@@ -258,6 +259,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     private var osmAnnotations: [RoadAlertAnnotation] = []
     private var laneMarkingOverlays: [LaneMarkingPolyline] = []
     private var lastCameraAlertTime: Date = .distantPast
+    private var pipTopNormalConstraint: NSLayoutConstraint?
+    private var pipTopBelowGuidanceConstraint: NSLayoutConstraint?
 
     private var is3DMode = true
     private var isAudioMuted = false
@@ -536,8 +539,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         aiCameraPip.isHidden = true
         aiCameraPip.alpha = 0
         view.addSubview(aiCameraPip)
+        let normalTop = aiCameraPip.topAnchor.constraint(equalTo: menuBtn.bottomAnchor, constant: 10)
+        pipTopNormalConstraint = normalTop
         NSLayoutConstraint.activate([
-            aiCameraPip.topAnchor.constraint(equalTo: menuBtn.bottomAnchor, constant: 10),
+            normalTop,
             aiCameraPip.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             aiCameraPip.widthAnchor.constraint(equalToConstant: 120),
             aiCameraPip.heightAnchor.constraint(equalToConstant: 158)
@@ -673,6 +678,20 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
             mainCol.bottomAnchor.constraint(equalTo: laneGuidanceCard.bottomAnchor, constant: -10),
             laneArrowsStack.heightAnchor.constraint(equalToConstant: 26)
         ])
+
+        pipTopBelowGuidanceConstraint = aiCameraPip.topAnchor.constraint(equalTo: laneGuidanceCard.bottomAnchor, constant: 10)
+        pipTopBelowGuidanceConstraint?.isActive = false
+    }
+
+    private func updatePipPositionForGuidance(animated: Bool = true) {
+        let showingGuidance = !laneGuidanceCard.isHidden
+        pipTopNormalConstraint?.isActive = !showingGuidance
+        pipTopBelowGuidanceConstraint?.isActive = showingGuidance
+        if animated {
+            UIView.animate(withDuration: 0.22) {
+                self.view.layoutIfNeeded()
+            }
+        }
     }
 
     private func updateIntersectionLaneGuidance(from route: MKRoute) {
@@ -734,6 +753,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         }
 
         laneGuidanceCard.isHidden = false
+        updatePipPositionForGuidance()
     }
 
     // MARK: - 5. Bottom HUD (Clean — Zero "Khoảng cách tối thiểu" pill)
@@ -789,7 +809,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         limitCircle.layer.shadowOpacity = 0.22
         limitCircle.layer.shadowRadius = 6
         limitCircle.layer.shadowOffset = CGSize(width: 0, height: 2)
-        limitCircle.addTarget(self, action: #selector(cycleSpeedLimit), for: .touchUpInside)
+        limitCircle.isUserInteractionEnabled = false
         view.addSubview(limitCircle)
 
         alertBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -1002,7 +1022,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         titleLbl.textColor = AppTheme.textPrimary
 
         let verLbl = UILabel()
-        verLbl.text = "v1.5.2 • Precision GPS, Nav & Ego ADAS"
+        verLbl.text = "v1.5.3"
         verLbl.font = AppleFont.sf(13, weight: .regular)
         verLbl.textColor = AppTheme.textSecondary
 
@@ -1242,10 +1262,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         }
     }
 
-    @objc private func cycleSpeedLimit() {
-        TelemetryStore.shared.cycleSpeedLimit()
-    }
-
     @objc private func toggleAiCamera() {
         let currentlyActive = TelemetryStore.shared.snapshot.aiCameraActive
         if currentlyActive {
@@ -1259,6 +1275,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
             AdasVisionEngine.shared.start { [weak self] ok in
                 guard let self = self else { return }
                 if ok {
+                    self.updatePipPositionForGuidance(animated: false)
                     self.aiCameraPip.isHidden = false
                     UIView.animate(withDuration: 0.25) {
                         self.aiCameraPip.alpha = 1
@@ -1428,6 +1445,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         activeDestination = nil
         activeRoute = nil
         laneGuidanceCard.isHidden = true
+        updatePipPositionForGuidance()
         if let oldRoute = activeRoutePolyline {
             mapView.removeOverlay(oldRoute)
             activeRoutePolyline = nil
@@ -1567,7 +1585,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         turnIconView.image = UIImage(systemName: mainSymbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .bold))
         turnDistLabel.text = distM >= 1000 ? String(format: "%.1f km", Double(distM) / 1000.0) : "\(distM) m"
         turnRoadLabel.text = instructions
-        laneGuidanceCard.isHidden = false
+        if laneGuidanceCard.isHidden {
+            laneGuidanceCard.isHidden = false
+            updatePipPositionForGuidance()
+        }
     }
 
     private func recalculateRouteInPlace(from origin: CLLocationCoordinate2D, to dest: SavedPlaceItem) {
@@ -1671,6 +1692,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
             guard road.coordinates.count >= 2 else { continue }
             let coords = road.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
 
+            // Crisp road outer edge borders to clearly distinguish overlapping roads & multi-level intersections
+            let halfWidth = max(2.8, Double(max(2, road.lanes)) * 1.65)
+            newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -halfWidth, style: .solidRoadEdge))
+            newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: halfWidth, style: .solidRoadEdge))
+
             if !road.isOneWay {
                 let centerPoly = makeLanePolyline(coords: coords, offsetMeters: 0.0, style: (road.isMajor || road.lanes >= 3) ? .solidYellowCenter : .dashedYellowCenter)
                 newOverlays.append(centerPoly)
@@ -1748,9 +1774,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         pill.clipsToBounds = true
         pill.alpha = 0
         view.addSubview(pill)
+        let topAnchorTarget = laneGuidanceCard.isHidden ? adasToggleBtn.bottomAnchor : laneGuidanceCard.bottomAnchor
         NSLayoutConstraint.activate([
             pill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            pill.topAnchor.constraint(equalTo: adasToggleBtn.bottomAnchor, constant: 12),
+            pill.topAnchor.constraint(equalTo: topAnchorTarget, constant: 10),
             pill.heightAnchor.constraint(equalToConstant: 32)
         ])
         UIView.animate(withDuration: 0.2, animations: { pill.alpha = 1 }) { _ in
@@ -1772,6 +1799,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
             let renderer = MKPolylineRenderer(polyline: lanePoly)
             renderer.lineJoin = .round
             switch lanePoly.style {
+            case .solidRoadEdge:
+                let isDark = traitCollection.userInterfaceStyle == .dark
+                renderer.strokeColor = isDark
+                    ? UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.62)
+                    : UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 0.52)
+                renderer.lineWidth = 1.6
+                renderer.lineCap = .round
             case .solidYellowCenter:
                 renderer.strokeColor = UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 0.88)
                 renderer.lineWidth = 2.1

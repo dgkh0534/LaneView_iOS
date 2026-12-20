@@ -4,12 +4,18 @@ import Vision
 import CoreML
 import UIKit
 
-/// On-device Apple Neural Engine AI Vision Engine for LaneView Pro (iPhone 16 Pro / A18 Pro).
-/// - Captures 720p back camera frames throttled to ~12 fps for cool windshield thermals.
-/// - Stage 1 (Vehicle Detection): Uses bundled CoreML YOLO model if present, otherwise Apple Vision
-///   Neural Engine Objectness Saliency constrained to the driving road corridor with temporal smoothing.
-/// - Stage 2 (VN Speed Sign Reader): Uses Apple Vision fast OCR on the roadside sign ROI + red-ring
-///   color verification (VN QCVN 41:2019 P.127) + 2-frame debounce to prevent false positives.
+/// On-device Apple Neural Engine AI Vision Engine for LaneView Pro (v1.5.3 — iPhone 16 Pro / A18 Pro).
+/// - Captures 720p back camera frames throttled to ~10 fps for cool windshield thermals.
+/// - Stage 1 (Two-Stage Vehicle Verification):
+///     1A) Candidate proposals via CoreML YOLO (if bundled) or Apple Vision Objectness Saliency
+///         constrained to the forward road corridor.
+///     1B) Per-candidate Apple Neural Engine `VNClassifyImageRequest` verification requiring real
+///         vehicle taxonomy labels (car, vehicle, truck, bus, motorcycle, etc.) to eliminate false
+///         positives on non-vehicles (keyboards, dashboards, signs, buildings).
+///     1C) Multi-frame temporal tracker (`hits >= 3` confirmation, EMA `alpha = 0.22` box & distance
+///         smoothing, lane hysteresis, and `missed <= 4` coasting grace) for rock-steady ADAS 3D rendering.
+/// - Stage 2 (VN Speed Sign Reader): Apple Vision fast OCR on roadside sign ROI + red-ring color
+///   verification (VN QCVN 41:2019 P.127) + 2-frame debounce.
 final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     static let shared = AdasVisionEngine()
@@ -28,7 +34,20 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     // Optional CoreML detector (automatically used if YOLO11n.mlmodelc is bundled in future)
     private var coreMLModel: VNCoreMLModel?
 
-    // Temporal smoothing state
+    // Multi-frame temporal vehicle tracker state
+    private struct TrackedVehicle {
+        let id: Int
+        var box: CGRect
+        var normalizedDepth: CGFloat
+        var estimatedMeters: Double
+        var laneOffset: Int
+        var hits: Int
+        var missed: Int
+    }
+    private var trackedVehicles: [TrackedVehicle] = []
+    private var nextTrackId: Int = 1
+
+    // FCW & Speed Sign temporal state
     private var smoothedCenterWidth: CGFloat = 0
     private var prevCenterWidth: CGFloat = 0
     private var candidateSignValue: Int?
@@ -36,6 +55,23 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var lastSignCandidateTime: Date = .distantPast
 
     private let validVnLimits: Set<Int> = [30, 40, 50, 60, 70, 80, 90, 100, 120]
+
+    // Apple Vision VNClassifyImageRequest taxonomy identifiers for real road vehicles
+    private let vehicleClassTokens: Set<String> = [
+        "car", "vehicle", "automobile", "sedan", "suv", "truck", "bus", "van", "minivan",
+        "taxi", "cab", "pickup", "motorcycle", "motorbike", "scooter", "motor_vehicle",
+        "land_vehicle", "wheeled_vehicle", "coupe", "hatchback", "limousine", "jeep",
+        "ambulance", "police_van", "fire_engine", "tractor", "trailer", "sports_car",
+        "convertible", "station_wagon", "recreational_vehicle", "moving_van", "tow_truck",
+        "school_bus", "trolleybus", "moped", "bicycle", "transport", "traffic"
+    ]
+
+    // Strong non-vehicle indoor/office tokens to reject accidental desk/keyboard false triggers
+    private let nonVehicleIndoorTokens: Set<String> = [
+        "keyboard", "computer_keyboard", "laptop", "notebook_computer", "computer",
+        "monitor", "screen", "television", "desk", "furniture", "indoor", "room",
+        "electronics", "mouse", "document", "text", "hand", "finger", "person", "face"
+    ]
 
     private override init() {
         super.init()
@@ -90,8 +126,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 self.captureSession.stopRunning()
             }
             self.isRunning = false
-            self.smoothedCenterWidth = 0
-            self.prevCenterWidth = 0
+            self.inferenceQueue.async {
+                self.trackedVehicles.removeAll()
+                self.smoothedCenterWidth = 0
+                self.prevCenterWidth = 0
+            }
             TelemetryStore.shared.update {
                 $0.aiCameraActive = false
                 $0.aiStatusText = "AI Camera tắt"
@@ -135,7 +174,6 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         captureSession.addInput(input)
 
-        // Optimize camera for driving: continuous auto-focus & low thermal 24fps sensor cap
         if (try? device.lockForConfiguration()) != nil {
             if device.isFocusModeSupported(.continuousAutoFocus) {
                 device.focusMode = .continuousAutoFocus
@@ -164,11 +202,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         isConfigured = true
     }
 
-    // MARK: - Frame Processing (~12 fps Vehicle Detection, ~4 fps Sign OCR)
+    // MARK: - Frame Processing (~10 fps Two-Stage Vehicle Detection, ~4 fps Sign OCR)
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard isRunning, !isProcessingFrame else { return }
         let now = CACurrentMediaTime()
-        if now - lastFrameTimestamp < 0.085 { return } // ~11-12 fps thermal-safe cap
+        if now - lastFrameTimestamp < 0.095 { return } // ~10 fps thermal-safe cap
         lastFrameTimestamp = now
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -179,30 +217,30 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         if runSignOcr { lastSignTimestamp = now }
 
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-        var requests: [VNRequest] = []
+        var stage1Requests: [VNRequest] = []
 
-        var detectedVehicles: [DetectedVehicle] = []
+        var rawVerifiedBoxes: [CGRect] = []
+        var saliencyCandidates: [CGRect] = []
         var recognizedLimit: Int? = nil
 
-        // 1. Vehicle Detection Request
+        // 1A. Vehicle Candidate Proposal
         if let mlModel = coreMLModel {
             let mlReq = VNCoreMLRequest(model: mlModel) { req, _ in
                 if let objs = req.results as? [VNRecognizedObjectObservation] {
-                    detectedVehicles = self.parseCoreMLVehicles(objs)
+                    rawVerifiedBoxes = self.extractCoreMLBoxes(objs)
                 }
             }
             mlReq.imageCropAndScaleOption = .scaleFill
-            requests.append(mlReq)
+            stage1Requests.append(mlReq)
         } else {
             let salReq = VNGenerateObjectnessBasedSaliencyImageRequest { req, _ in
                 if let obs = req.results?.first as? VNSaliencyImageObservation,
                    let boxes = obs.salientObjects {
-                    detectedVehicles = self.parseSaliencyVehicles(boxes)
+                    saliencyCandidates = self.extractSaliencyCandidateBoxes(boxes)
                 }
             }
-            // Focus strictly on the forward road corridor (exclude sky and car hood)
             salReq.regionOfInterest = CGRect(x: 0.08, y: 0.24, width: 0.84, height: 0.48)
-            requests.append(salReq)
+            stage1Requests.append(salReq)
         }
 
         // 2. Vietnam Speed Limit Sign Recognition (Upper-Right & Upper-Center roadside ROI)
@@ -215,28 +253,59 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             ocrReq.recognitionLevel = .fast
             ocrReq.usesLanguageCorrection = false
             ocrReq.minimumTextHeight = 0.035
-            // Roadside sign zone (upper half, favoring right & overhead gantry)
             ocrReq.regionOfInterest = CGRect(x: 0.20, y: 0.48, width: 0.78, height: 0.44)
-            requests.append(ocrReq)
+            stage1Requests.append(ocrReq)
         }
 
         do {
-            try handler.perform(requests)
+            try handler.perform(stage1Requests)
         } catch {
             return
         }
 
-        // 3. Evaluate Forward Collision Warning (FCW) on center-lane lead vehicle
+        // 1B. Two-Stage Neural Engine Vehicle Classifier Verification (eliminates non-vehicles like keyboards/walls)
+        if coreMLModel == nil && !saliencyCandidates.isEmpty {
+            let topCandidates = Array(saliencyCandidates.prefix(4))
+            var classifyReqs: [VNRequest] = []
+            var verifiedFlags = Array(repeating: false, count: topCandidates.count)
+
+            for (idx, box) in topCandidates.enumerated() {
+                let padded = paddedROI(for: box)
+                let clsReq = VNClassifyImageRequest { req, _ in
+                    if let obs = req.results as? [VNClassificationObservation] {
+                        verifiedFlags[idx] = self.isVerifiedVehicleClassification(obs)
+                    }
+                }
+                clsReq.regionOfInterest = padded
+                classifyReqs.append(clsReq)
+            }
+
+            if !classifyReqs.isEmpty {
+                do {
+                    try handler.perform(classifyReqs)
+                } catch {
+                    // Leave verifiedFlags false on error
+                }
+                for (idx, ok) in verifiedFlags.enumerated() where ok {
+                    rawVerifiedBoxes.append(topCandidates[idx])
+                }
+            }
+        }
+
+        // 1C. Multi-Frame Temporal Tracking & EMA Smoothing (rock-steady, zero wild jitter)
+        let stableVehicles = updateVehicleTracks(with: rawVerifiedBoxes)
+
+        // 3. Evaluate Forward Collision Warning (FCW) on confirmed center-lane lead vehicle
         let egoSpeed = TelemetryStore.shared.snapshot.speedKmh ?? 0
         var fcw = false
-        if let lead = detectedVehicles.first(where: { $0.laneOffset == 0 }) {
+        if let lead = stableVehicles.first(where: { $0.laneOffset == 0 }) {
             let curW = lead.visionBox.width
             if smoothedCenterWidth == 0 {
                 smoothedCenterWidth = curW
                 prevCenterWidth = curW
             } else {
                 prevCenterWidth = smoothedCenterWidth
-                smoothedCenterWidth = smoothedCenterWidth * 0.65 + curW * 0.35
+                smoothedCenterWidth = smoothedCenterWidth * 0.72 + curW * 0.28
             }
             let growth = smoothedCenterWidth - prevCenterWidth
             if egoSpeed >= 18 && lead.estimatedMeters <= 12 && growth > 0.012 {
@@ -247,7 +316,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             prevCenterWidth = 0
         }
 
-        // 4. Debounce Recognized Speed Sign (2 confirmations within 2s)
+        // 4. Debounce Recognized Speed Sign (2 confirmations within 2.2s)
         var confirmedLimit: Int? = nil
         if let val = recognizedLimit {
             let nowDate = Date()
@@ -265,93 +334,210 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
 
         TelemetryStore.shared.update { snap in
-            snap.detectedVehicles = detectedVehicles
+            snap.detectedVehicles = stableVehicles
             snap.fcwWarning = fcw
             if let limit = confirmedLimit {
                 snap.speedLimitKmh = limit
                 snap.speedLimitFromSign = true
+                snap.speedLimitSource = "Biển báo AI"
                 snap.lastSignTime = Date()
                 snap.aiStatusText = "Biển báo: \(limit) km/h"
-            } else if !detectedVehicles.isEmpty {
-                let nearest = detectedVehicles.map { $0.estimatedMeters }.min() ?? 0
-                snap.aiStatusText = "Phát hiện \(detectedVehicles.count) xe • ~\(nearest)m"
+            } else if !stableVehicles.isEmpty {
+                let nearest = stableVehicles.map { $0.estimatedMeters }.min() ?? 0
+                snap.aiStatusText = "Phát hiện \(stableVehicles.count) xe • ~\(nearest)m"
             } else {
                 snap.aiStatusText = "AI Vision đang quét"
             }
         }
     }
 
-    // MARK: - Vehicle Parsers
-    private func parseCoreMLVehicles(_ observations: [VNRecognizedObjectObservation]) -> [DetectedVehicle] {
+    // MARK: - Stage 1A/1B: Candidate Extraction & Neural Engine Vehicle Classification
+    private func extractCoreMLBoxes(_ observations: [VNRecognizedObjectObservation]) -> [CGRect] {
         let vehicleLabels: Set<String> = ["car", "truck", "bus", "motorcycle", "motorbike", "van", "suv"]
-        var result: [DetectedVehicle] = []
-        var nextId = 1
-        for obs in observations where obs.confidence >= 0.35 {
+        var boxes: [CGRect] = []
+        for obs in observations where obs.confidence >= 0.40 {
             guard let top = obs.labels.first, vehicleLabels.contains(top.identifier.lowercased()) else { continue }
-            if let v = makeVehicle(id: nextId, box: obs.boundingBox) {
-                result.append(v)
-                nextId += 1
-            }
+            let b = obs.boundingBox
+            guard b.midY >= 0.26 && b.midY <= 0.74 else { continue }
+            boxes.append(b)
         }
-        return deduplicateByLane(result)
+        return boxes
     }
 
-    private func parseSaliencyVehicles(_ boxes: [VNRectangleObservation]) -> [DetectedVehicle] {
-        var result: [DetectedVehicle] = []
-        var nextId = 1
+    private func extractSaliencyCandidateBoxes(_ boxes: [VNRectangleObservation]) -> [CGRect] {
+        var result: [CGRect] = []
         for obs in boxes {
             let b = obs.boundingBox
-            // Map ROI-relative coordinates back to full frame
             let fullBox = CGRect(
                 x: 0.08 + b.origin.x * 0.84,
                 y: 0.24 + b.origin.y * 0.48,
                 width: b.width * 0.84,
                 height: b.height * 0.48
             )
-            // Filter out noise or giant sky/road blobs
-            guard fullBox.width >= 0.055 && fullBox.width <= 0.52 else { continue }
-            guard fullBox.height >= 0.045 && fullBox.height <= 0.42 else { continue }
+            // Strict geometric bounds inside the forward driving road corridor
+            guard fullBox.width >= 0.065 && fullBox.width <= 0.50 else { continue }
+            guard fullBox.height >= 0.050 && fullBox.height <= 0.40 else { continue }
+            guard fullBox.midY >= 0.26 && fullBox.midY <= 0.74 else { continue }
             let aspect = fullBox.width / max(0.001, fullBox.height)
-            guard aspect >= 0.65 && aspect <= 2.6 else { continue }
-
-            if let v = makeVehicle(id: nextId, box: fullBox) {
-                result.append(v)
-                nextId += 1
-            }
+            guard aspect >= 0.70 && aspect <= 2.40 else { continue }
+            result.append(fullBox)
         }
-        return deduplicateByLane(result)
+        // Prioritize larger (closer) road candidates
+        return result.sorted { ($0.width * $0.height) > ($1.width * $1.height) }
     }
 
-    private func makeVehicle(id: Int, box: CGRect) -> DetectedVehicle? {
-        let cx = box.midX
-        let laneOffset: Int
-        if cx < 0.37 {
-            laneOffset = -1
-        } else if cx > 0.63 {
-            laneOffset = 1
-        } else {
-            laneOffset = 0
+    private func paddedROI(for box: CGRect) -> CGRect {
+        let padX = box.width * 0.16
+        let padY = box.height * 0.16
+        let minX = max(0.0, box.origin.x - padX)
+        let minY = max(0.0, box.origin.y - padY)
+        let maxX = min(1.0, box.maxX + padX)
+        let maxY = min(1.0, box.maxY + padY)
+        return CGRect(x: minX, y: minY, width: max(0.02, maxX - minX), height: max(0.02, maxY - minY))
+    }
+
+    private func isVerifiedVehicleClassification(_ observations: [VNClassificationObservation]) -> Bool {
+        var bestVehicleConf: Float = 0
+        var bestNonVehicleConf: Float = 0
+
+        for obs in observations.prefix(24) {
+            if obs.confidence < 0.08 { break }
+            let id = obs.identifier.lowercased()
+            if vehicleClassTokens.contains(id) {
+                if obs.confidence > bestVehicleConf {
+                    bestVehicleConf = obs.confidence
+                }
+            } else if nonVehicleIndoorTokens.contains(id) {
+                if obs.confidence > bestNonVehicleConf {
+                    bestNonVehicleConf = obs.confidence
+                }
+            }
         }
 
-        // Monocular pinhole distance approximation for ~1.8m sedan width on iPhone 16 Pro Wide lens
-        let estM = max(4, min(85, Int((2.2 / max(0.03, Double(box.width))).rounded())))
-        // Map estimated distance (4m..70m) to normalized ADAS depth (0.08 near .. 0.82 horizon)
-        let normDepth = max(0.08, min(0.82, CGFloat(estM) / 70.0))
+        // Require clear vehicle classification >= 0.22 and reject strong indoor/keyboard scenes
+        if bestVehicleConf < 0.22 { return false }
+        if bestNonVehicleConf > 0.45 && bestNonVehicleConf > bestVehicleConf + 0.20 {
+            return false
+        }
+        return true
+    }
 
-        return DetectedVehicle(
-            id: id,
-            laneOffset: laneOffset,
-            normalizedDepth: normDepth,
-            estimatedMeters: estM,
-            visionBox: box
-        )
+    // MARK: - Stage 1C: Multi-Frame Temporal Tracker + EMA Smoother
+    private func updateVehicleTracks(with boxes: [CGRect]) -> [DetectedVehicle] {
+        var matchedTrackIndices: Set<Int> = []
+        let alpha: CGFloat = 0.22
+
+        for box in boxes {
+            let estMeters = Double(max(4, min(85, Int((2.2 / max(0.03, Double(box.width))).rounded()))))
+            let normDepth = max(0.08, min(0.82, CGFloat(estMeters) / 70.0))
+
+            var bestIdx: Int? = nil
+            var bestScore: CGFloat = 0
+
+            for idx in trackedVehicles.indices where !matchedTrackIndices.contains(idx) {
+                let tr = trackedVehicles[idx]
+                let iou = boxIoU(tr.box, box)
+                let dist = hypot(tr.box.midX - box.midX, tr.box.midY - box.midY)
+                if iou >= 0.20 || dist <= 0.16 {
+                    let score = iou + max(0, 0.20 - dist)
+                    if score > bestScore {
+                        bestScore = score
+                        bestIdx = idx
+                    }
+                }
+            }
+
+            if let idx = bestIdx {
+                matchedTrackIndices.insert(idx)
+                var tr = trackedVehicles[idx]
+                tr.box = CGRect(
+                    x: tr.box.origin.x * (1 - alpha) + box.origin.x * alpha,
+                    y: tr.box.origin.y * (1 - alpha) + box.origin.y * alpha,
+                    width: tr.box.width * (1 - alpha) + box.width * alpha,
+                    height: tr.box.height * (1 - alpha) + box.height * alpha
+                )
+                tr.estimatedMeters = tr.estimatedMeters * Double(1 - alpha) + estMeters * Double(alpha)
+                tr.normalizedDepth = tr.normalizedDepth * (1 - alpha) + normDepth * alpha
+                tr.laneOffset = laneOffsetWithHysteresis(midX: tr.box.midX, previousLane: tr.laneOffset)
+                tr.hits = min(30, tr.hits + 1)
+                tr.missed = 0
+                trackedVehicles[idx] = tr
+            } else if trackedVehicles.count < 8 {
+                let lane = laneOffsetWithHysteresis(midX: box.midX, previousLane: nil)
+                let newTrack = TrackedVehicle(
+                    id: nextTrackId,
+                    box: box,
+                    normalizedDepth: normDepth,
+                    estimatedMeters: estMeters,
+                    laneOffset: lane,
+                    hits: 1,
+                    missed: 0
+                )
+                nextTrackId += 1
+                trackedVehicles.append(newTrack)
+                matchedTrackIndices.insert(trackedVehicles.count - 1)
+            }
+        }
+
+        // Increment missed counter for unmatched tracks and drop stale ones
+        for idx in trackedVehicles.indices where !matchedTrackIndices.contains(idx) {
+            trackedVehicles[idx].missed += 1
+        }
+        trackedVehicles.removeAll { tr in
+            // Drop unconfirmed tracks immediately after 1 miss; coast confirmed tracks up to 4 frames
+            if tr.hits < 3 {
+                return tr.missed >= 2
+            }
+            return tr.missed > 4
+        }
+
+        // Emit only confirmed tracks (hits >= 3), deduplicated to closest 1 per lane (max 3 vehicles)
+        let confirmed = trackedVehicles
+            .filter { $0.hits >= 3 }
+            .map { tr in
+                DetectedVehicle(
+                    id: tr.id,
+                    laneOffset: tr.laneOffset,
+                    normalizedDepth: tr.normalizedDepth,
+                    estimatedMeters: max(4, min(85, Int(tr.estimatedMeters.rounded()))),
+                    visionBox: tr.box
+                )
+            }
+
+        return deduplicateByLane(confirmed)
+    }
+
+    private func laneOffsetWithHysteresis(midX: CGFloat, previousLane: Int?) -> Int {
+        guard let prev = previousLane else {
+            if midX < 0.37 { return -1 }
+            if midX > 0.63 { return 1 }
+            return 0
+        }
+        switch prev {
+        case -1:
+            return midX > 0.42 ? 0 : -1
+        case 1:
+            return midX < 0.58 ? 0 : 1
+        default:
+            if midX < 0.33 { return -1 }
+            if midX > 0.67 { return 1 }
+            return 0
+        }
+    }
+
+    private func boxIoU(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let inter = a.intersection(b)
+        if inter.isNull || inter.isEmpty { return 0 }
+        let interArea = inter.width * inter.height
+        let unionArea = (a.width * a.height) + (b.width * b.height) - interArea
+        guard unionArea > 0.0001 else { return 0 }
+        return interArea / unionArea
     }
 
     private func deduplicateByLane(_ items: [DetectedVehicle]) -> [DetectedVehicle] {
         var byLane: [Int: DetectedVehicle] = [:]
         for v in items {
             if let existing = byLane[v.laneOffset] {
-                // Keep closest vehicle in each lane
                 if v.estimatedMeters < existing.estimatedMeters {
                     byLane[v.laneOffset] = v
                 }
@@ -371,7 +557,6 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                   let num = Int(digits),
                   validVnLimits.contains(num) else { continue }
 
-            // Convert ROI box to full normalized frame box
             let b = obs.boundingBox
             let fullBox = CGRect(
                 x: 0.20 + b.origin.x * 0.78,
@@ -379,7 +564,6 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 width: b.width * 0.78,
                 height: b.height * 0.44
             )
-            // Verify red circular border surrounding the digits (Vietnam P.127 speed sign)
             if hasRedBorderRing(around: fullBox, in: pixelBuffer) {
                 return num
             }
@@ -397,7 +581,6 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let ptr = base.assumingMemoryBound(to: UInt8.self)
 
-        // Vision coordinates have origin at bottom-left; CVPixelBuffer has origin at top-left
         let cx = normBox.midX * CGFloat(width)
         let cy = (1.0 - normBox.midY) * CGFloat(height)
         let rx = max(10, normBox.width * CGFloat(width) * 0.85)
@@ -414,12 +597,10 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             let b = Int(ptr[offset])
             let g = Int(ptr[offset + 1])
             let r = Int(ptr[offset + 2])
-            // Crisp red ring criterion: strong red channel dominating green & blue
             if r > 125 && r > g + 42 && r > b + 42 {
                 redHits += 1
             }
         }
-        // Require at least 4 of 16 ring perimeter samples to be red
         return redHits >= 4
     }
 }
