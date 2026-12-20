@@ -263,6 +263,33 @@ final class LaneMarkingPolyline: MKPolyline {
 }
 
 // MARK: - Main Phone ViewController (v1.5.0 — OSM Lane Markings, Driving POIs, Hybrid VN Search)
+/// Smooth right-edge fade mask container so long destination names never crowd action buttons.
+final class FadingTextContainerView: UIView {
+    private let fadeMask = CAGradientLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        fadeMask.colors = [
+            UIColor.black.cgColor,
+            UIColor.black.cgColor,
+            UIColor.clear.cgColor
+        ]
+        fadeMask.locations = [0.0, 0.84, 1.0]
+        fadeMask.startPoint = CGPoint(x: 0.0, y: 0.5)
+        fadeMask.endPoint = CGPoint(x: 1.0, y: 0.5)
+        layer.mask = fadeMask
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        fadeMask.frame = bounds
+    }
+}
+
 final class PhoneViewController: UIViewController, MKMapViewDelegate {
 
     private let mapView = MKMapView()
@@ -326,6 +353,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
 
     // Bottom Sheet
     private let bottomSheet = UIView()
+    private var bottomSheetBottomConstraint: NSLayoutConstraint?
+    private var isBottomSheetCollapsed = false
+    private var sheetPanStartConstant: CGFloat = 0
+    private let routeTextContainer = FadingTextContainerView()
     private let searchTriggerBtn = UIButton(type: .system)
     private let searchPlaceholderLabel = UILabel()
     private let routeBanner = UIView()
@@ -382,7 +413,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         applySavedTheme()
-        OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(around: mapView.centerCoordinate, cameraDistanceM: mapView.camera.centerCoordinateDistance)
     }
 
     deinit {
@@ -890,11 +920,22 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         bottomSheet.layer.shadowOffset = CGSize(width: 0, height: -4)
         view.addSubview(bottomSheet)
 
+        let handleTapArea = UIView()
+        handleTapArea.translatesAutoresizingMaskIntoConstraints = false
+        handleTapArea.backgroundColor = .clear
+        handleTapArea.tag = 910
+        handleTapArea.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleBottomSheetCollapsed)))
+        bottomSheet.addSubview(handleTapArea)
+
         let handle = UIView()
         handle.translatesAutoresizingMaskIntoConstraints = false
-        handle.backgroundColor = AppTheme.textSecondary.withAlphaComponent(0.38)
+        handle.backgroundColor = AppTheme.textSecondary.withAlphaComponent(0.42)
         handle.layer.cornerRadius = 2.5
-        bottomSheet.addSubview(handle)
+        handleTapArea.addSubview(handle)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleBottomSheetPan(_:)))
+        pan.cancelsTouchesInView = false
+        bottomSheet.addGestureRecognizer(pan)
 
         searchTriggerBtn.translatesAutoresizingMaskIntoConstraints = false
         searchTriggerBtn.backgroundColor = AppTheme.subtleBg
@@ -920,30 +961,46 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         routeBanner.layer.borderColor = AppTheme.border.withAlphaComponent(0.65).cgColor
         routeBanner.isHidden = true
 
+        routeTextContainer.translatesAutoresizingMaskIntoConstraints = false
+        routeTextContainer.clipsToBounds = true
+        routeTextContainer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         routeTitleLabel.translatesAutoresizingMaskIntoConstraints = false
         routeTitleLabel.font = AppleFont.sf(15, weight: .bold)
         routeTitleLabel.textColor = AppTheme.textPrimary
-        routeTitleLabel.lineBreakMode = .byTruncatingTail
+        routeTitleLabel.numberOfLines = 1
+        routeTitleLabel.lineBreakMode = .byClipping
+        routeTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         routeSubLabel.translatesAutoresizingMaskIntoConstraints = false
         routeSubLabel.font = AppleFont.sf(12.5, weight: .medium)
         routeSubLabel.textColor = AppTheme.textSecondary
-        routeSubLabel.lineBreakMode = .byTruncatingTail
+        routeSubLabel.numberOfLines = 1
+        routeSubLabel.lineBreakMode = .byClipping
+        routeSubLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        routeTextContainer.addSubview(routeTitleLabel)
+        routeTextContainer.addSubview(routeSubLabel)
 
         var navCfg = UIButton.Configuration.filled()
         navCfg.title = "Bắt đầu"
+        navCfg.titleLineBreakMode = .byClipping
         navCfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 13, weight: .bold, rounded: true)
         navCfg.cornerStyle = .capsule
         navCfg.baseBackgroundColor = AppTheme.accentGreen
         navCfg.baseForegroundColor = .white
-        navCfg.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 15, bottom: 7, trailing: 15)
+        navCfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 13, bottom: 6, trailing: 13)
         routeWazeBtn.configuration = navCfg
         routeWazeBtn.translatesAutoresizingMaskIntoConstraints = false
+        routeWazeBtn.setContentHuggingPriority(.required, for: .horizontal)
+        routeWazeBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         routeWazeBtn.addTarget(self, action: #selector(toggleInAppNavigation), for: .touchUpInside)
 
         routeClearBtn.translatesAutoresizingMaskIntoConstraints = false
-        routeClearBtn.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 21, weight: .semibold)), for: .normal)
+        routeClearBtn.setImage(UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)), for: .normal)
         routeClearBtn.tintColor = AppTheme.textSecondary
+        routeClearBtn.setContentHuggingPriority(.required, for: .horizontal)
+        routeClearBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         routeClearBtn.addTarget(self, action: #selector(clearActiveRoute), for: .touchUpInside)
 
         routeModeDivider.translatesAutoresizingMaskIntoConstraints = false
@@ -962,8 +1019,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         modeRow.distribution = .fillEqually
         modeRow.tag = 909
 
-        routeBanner.addSubview(routeTitleLabel)
-        routeBanner.addSubview(routeSubLabel)
+        routeBanner.addSubview(routeTextContainer)
         routeBanner.addSubview(routeWazeBtn)
         routeBanner.addSubview(routeClearBtn)
         routeBanner.addSubview(routeModeDivider)
@@ -990,53 +1046,72 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         sheetStack.spacing = 12
         bottomSheet.addSubview(sheetStack)
 
+        let bsBottom = bottomSheet.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0)
+        bottomSheetBottomConstraint = bsBottom
+
         NSLayoutConstraint.activate([
             speedCircle.bottomAnchor.constraint(equalTo: bottomSheet.topAnchor, constant: -14),
             alertBtn.bottomAnchor.constraint(equalTo: bottomSheet.topAnchor, constant: -16),
 
             bottomSheet.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomSheet.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomSheet.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            bsBottom,
 
-            handle.topAnchor.constraint(equalTo: bottomSheet.topAnchor, constant: 10),
-            handle.centerXAnchor.constraint(equalTo: bottomSheet.centerXAnchor),
-            handle.widthAnchor.constraint(equalToConstant: 38),
+            handleTapArea.topAnchor.constraint(equalTo: bottomSheet.topAnchor),
+            handleTapArea.leadingAnchor.constraint(equalTo: bottomSheet.leadingAnchor),
+            handleTapArea.trailingAnchor.constraint(equalTo: bottomSheet.trailingAnchor),
+            handleTapArea.heightAnchor.constraint(equalToConstant: 26),
+
+            handle.centerYAnchor.constraint(equalTo: handleTapArea.centerYAnchor),
+            handle.centerXAnchor.constraint(equalTo: handleTapArea.centerXAnchor),
+            handle.widthAnchor.constraint(equalToConstant: 42),
             handle.heightAnchor.constraint(equalToConstant: 5),
 
-            searchTriggerBtn.heightAnchor.constraint(equalToConstant: 46),
+            searchTriggerBtn.heightAnchor.constraint(equalToConstant: 44),
             searchIcon.leadingAnchor.constraint(equalTo: searchTriggerBtn.leadingAnchor, constant: 16),
             searchIcon.centerYAnchor.constraint(equalTo: searchTriggerBtn.centerYAnchor),
             searchPlaceholderLabel.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 10),
             searchPlaceholderLabel.centerYAnchor.constraint(equalTo: searchTriggerBtn.centerYAnchor),
 
-            routeBanner.heightAnchor.constraint(equalToConstant: 108),
-            routeTitleLabel.leadingAnchor.constraint(equalTo: routeBanner.leadingAnchor, constant: 14),
-            routeTitleLabel.topAnchor.constraint(equalTo: routeBanner.topAnchor, constant: 10),
-            routeTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: routeWazeBtn.leadingAnchor, constant: -8),
-            routeSubLabel.leadingAnchor.constraint(equalTo: routeTitleLabel.leadingAnchor),
-            routeSubLabel.topAnchor.constraint(equalTo: routeTitleLabel.bottomAnchor, constant: 2),
-            routeSubLabel.trailingAnchor.constraint(lessThanOrEqualTo: routeWazeBtn.leadingAnchor, constant: -8),
-            routeClearBtn.trailingAnchor.constraint(equalTo: routeBanner.trailingAnchor, constant: -10),
-            routeClearBtn.topAnchor.constraint(equalTo: routeBanner.topAnchor, constant: 15),
-            routeWazeBtn.trailingAnchor.constraint(equalTo: routeClearBtn.leadingAnchor, constant: -6),
-            routeWazeBtn.centerYAnchor.constraint(equalTo: routeClearBtn.centerYAnchor),
+            routeBanner.heightAnchor.constraint(equalToConstant: 104),
+            routeTextContainer.leadingAnchor.constraint(equalTo: routeBanner.leadingAnchor, constant: 13),
+            routeTextContainer.topAnchor.constraint(equalTo: routeBanner.topAnchor, constant: 9),
+            routeTextContainer.trailingAnchor.constraint(equalTo: routeWazeBtn.leadingAnchor, constant: -8),
+            routeTextContainer.heightAnchor.constraint(equalToConstant: 38),
 
-            routeModeDivider.topAnchor.constraint(equalTo: routeBanner.topAnchor, constant: 56),
+            routeTitleLabel.leadingAnchor.constraint(equalTo: routeTextContainer.leadingAnchor),
+            routeTitleLabel.topAnchor.constraint(equalTo: routeTextContainer.topAnchor),
+            routeTitleLabel.trailingAnchor.constraint(equalTo: routeTextContainer.trailingAnchor),
+
+            routeSubLabel.leadingAnchor.constraint(equalTo: routeTextContainer.leadingAnchor),
+            routeSubLabel.topAnchor.constraint(equalTo: routeTitleLabel.bottomAnchor, constant: 2),
+            routeSubLabel.trailingAnchor.constraint(equalTo: routeTextContainer.trailingAnchor),
+
+            routeClearBtn.trailingAnchor.constraint(equalTo: routeBanner.trailingAnchor, constant: -10),
+            routeClearBtn.centerYAnchor.constraint(equalTo: routeTextContainer.centerYAnchor),
+            routeClearBtn.widthAnchor.constraint(equalToConstant: 28),
+            routeClearBtn.heightAnchor.constraint(equalToConstant: 28),
+
+            routeWazeBtn.trailingAnchor.constraint(equalTo: routeClearBtn.leadingAnchor, constant: -6),
+            routeWazeBtn.centerYAnchor.constraint(equalTo: routeTextContainer.centerYAnchor),
+            routeWazeBtn.heightAnchor.constraint(equalToConstant: 32),
+
+            routeModeDivider.topAnchor.constraint(equalTo: routeBanner.topAnchor, constant: 54),
             routeModeDivider.leadingAnchor.constraint(equalTo: routeBanner.leadingAnchor, constant: 12),
             routeModeDivider.trailingAnchor.constraint(equalTo: routeBanner.trailingAnchor, constant: -12),
             routeModeDivider.heightAnchor.constraint(equalToConstant: 1),
 
-            modeRow.topAnchor.constraint(equalTo: routeModeDivider.bottomAnchor, constant: 8),
+            modeRow.topAnchor.constraint(equalTo: routeModeDivider.bottomAnchor, constant: 7),
             modeRow.leadingAnchor.constraint(equalTo: routeBanner.leadingAnchor, constant: 12),
             modeRow.trailingAnchor.constraint(equalTo: routeBanner.trailingAnchor, constant: -12),
-            modeRow.bottomAnchor.constraint(equalTo: routeBanner.bottomAnchor, constant: -9),
+            modeRow.bottomAnchor.constraint(equalTo: routeBanner.bottomAnchor, constant: -8),
 
-            chipRow.heightAnchor.constraint(equalToConstant: 42),
+            chipRow.heightAnchor.constraint(equalToConstant: 40),
 
-            sheetStack.topAnchor.constraint(equalTo: handle.bottomAnchor, constant: 12),
+            sheetStack.topAnchor.constraint(equalTo: handleTapArea.bottomAnchor, constant: 2),
             sheetStack.leadingAnchor.constraint(equalTo: bottomSheet.leadingAnchor, constant: 16),
             sheetStack.trailingAnchor.constraint(equalTo: bottomSheet.trailingAnchor, constant: -16),
-            sheetStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8)
+            sheetStack.bottomAnchor.constraint(equalTo: bottomSheet.bottomAnchor, constant: -30)
         ])
     }
 
@@ -1075,23 +1150,52 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         drawerPanel.layer.shadowRadius = 18
         view.addSubview(drawerPanel)
 
+        let logoImgView = UIImageView(image: UIImage(named: "AppLogoHeader"))
+        logoImgView.translatesAutoresizingMaskIntoConstraints = false
+        logoImgView.contentMode = .scaleAspectFill
+        logoImgView.layer.cornerRadius = 11
+        logoImgView.clipsToBounds = true
+        NSLayoutConstraint.activate([
+            logoImgView.widthAnchor.constraint(equalToConstant: 40),
+            logoImgView.heightAnchor.constraint(equalToConstant: 40)
+        ])
+
         let titleLbl = UILabel()
-        titleLbl.text = "LaneView Pro"
-        titleLbl.font = AppleFont.rounded(22, weight: .bold)
+        titleLbl.text = "LaneView"
+        titleLbl.font = AppleFont.rounded(21, weight: .bold)
         titleLbl.textColor = AppTheme.textPrimary
 
+        let proBadge = UILabel()
+        proBadge.text = " PRO "
+        proBadge.font = AppleFont.rounded(11, weight: .heavy)
+        proBadge.textColor = .white
+        proBadge.backgroundColor = UIColor(red: 14/255, green: 165/255, blue: 233/255, alpha: 1.0)
+        proBadge.layer.cornerRadius = 6
+        proBadge.clipsToBounds = true
+        proBadge.setContentHuggingPriority(.required, for: .horizontal)
+
+        let nameRow = UIStackView(arrangedSubviews: [titleLbl, proBadge, UIView()])
+        nameRow.axis = .horizontal
+        nameRow.alignment = .center
+        nameRow.spacing = 6
+
         let verLbl = UILabel()
-        verLbl.text = "v1.5.7"
-        verLbl.font = AppleFont.sf(13, weight: .regular)
+        verLbl.text = "v1.5.8"
+        verLbl.font = AppleFont.sf(12.5, weight: .medium)
         verLbl.textColor = AppTheme.textSecondary
 
-        drawerGpsLabel.text = "Đang khóa GPS…"
-        drawerGpsLabel.font = AppleFont.sf(13, weight: .semibold)
-        drawerGpsLabel.textColor = AppTheme.accentGreen
+        let titleCol = UIStackView(arrangedSubviews: [nameRow, verLbl])
+        titleCol.axis = .vertical
+        titleCol.spacing = 2
 
-        drawerLaneInfoLabel.text = "Phân làn tự động: 3 làn"
-        drawerLaneInfoLabel.font = AppleFont.sf(13, weight: .medium)
-        drawerLaneInfoLabel.textColor = AppTheme.textSecondary
+        let brandHeaderRow = UIStackView(arrangedSubviews: [logoImgView, titleCol])
+        brandHeaderRow.axis = .horizontal
+        brandHeaderRow.alignment = .center
+        brandHeaderRow.spacing = 11
+
+        drawerGpsLabel.text = "Đang khóa GPS…"
+        drawerGpsLabel.font = AppleFont.sf(12.5, weight: .semibold)
+        drawerGpsLabel.textColor = AppTheme.accentGreen
 
         let themeTitle = UILabel()
         themeTitle.text = "Giao diện Sáng / Tối"
@@ -1130,7 +1234,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         }
 
         let aiRow = makeSwitchRow(title: "AI Camera (Xe & Biển báo)", sw: drawerAiSwitch, tint: AppTheme.accentGreen, isOn: false, action: #selector(toggleAiCamera))
-        let lanesRow = makeSwitchRow(title: "Vạch kẻ làn đường (OSM)", sw: drawerLaneMarkingsSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showLaneMarkings, action: #selector(toggleLaneMarkingsOverlay))
         let poisRow = makeSwitchRow(title: "Địa điểm bản đồ (POI)", sw: drawerPoisSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showDrivingPOIs, action: #selector(toggleDrivingPois))
         let trafficRow = makeSwitchRow(title: "Mật độ giao thông Apple", sw: drawerTrafficSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showTraffic, action: #selector(toggleTrafficOverlay))
         let liveRow = makeSwitchRow(title: "Dynamic Island", sw: drawerLiveSwitch, tint: AppTheme.accentCyan, isOn: false, action: #selector(toggleLiveActivity))
@@ -1153,15 +1256,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         scroll.showsVerticalScrollIndicator = false
         drawerPanel.addSubview(scroll)
 
-        let stack = UIStackView(arrangedSubviews: [titleLbl, verLbl, drawerGpsLabel, drawerLaneInfoLabel, themeTitle, drawerThemeControl, vehicleTitle, drawerVehicleBtn, aiRow, lanesRow, poisRow, trafficRow, liveRow, adasMenuBtn])
+        let stack = UIStackView(arrangedSubviews: [brandHeaderRow, drawerGpsLabel, themeTitle, drawerThemeControl, vehicleTitle, drawerVehicleBtn, aiRow, poisRow, trafficRow, liveRow, adasMenuBtn])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
-        stack.spacing = 13
-        stack.setCustomSpacing(3, after: titleLbl)
-        stack.setCustomSpacing(4, after: drawerGpsLabel)
-        stack.setCustomSpacing(14, after: drawerLaneInfoLabel)
-        stack.setCustomSpacing(8, after: themeTitle)
-        stack.setCustomSpacing(8, after: vehicleTitle)
+        stack.spacing = 12
+        stack.setCustomSpacing(8, after: brandHeaderRow)
+        stack.setCustomSpacing(14, after: drawerGpsLabel)
+        stack.setCustomSpacing(7, after: themeTitle)
+        stack.setCustomSpacing(7, after: vehicleTitle)
+        stack.setCustomSpacing(16, after: liveRow)
         scroll.addSubview(stack)
 
         let leading = drawerPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: -310)
@@ -1218,11 +1321,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         }
 
         drawerGpsLabel.text = snap.gpsDetail
-        if snap.currentRoadName.isEmpty {
-            drawerLaneInfoLabel.text = "Phân làn tự động: \(snap.autoLaneCount) làn"
-        } else {
-            drawerLaneInfoLabel.text = "\(snap.currentRoadName) • Tự động \(snap.autoLaneCount) làn"
-        }
+
         drawerLiveSwitch.isOn = snap.liveActivityRunning
         drawerAiSwitch.isOn = snap.aiCameraActive
         styleDrawerVehicleButton()
@@ -1263,7 +1362,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         }
 
         // Sync OSM road lane markings (solid yellow centerlines + dashed white lane dividers)
-        syncLaneMarkingOverlays(from: snap.osmRoadGeometries, force: false)
+        
 
         // Proximity warning for real OSM speed camera within 250m (throttled every 20s)
         if let camDist = snap.nearbyCameraMeters, camDist <= 250 {
@@ -1417,7 +1516,66 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     }
 
     @objc private func openSearch() {
+        setBottomSheetCollapsed(false, animated: true)
         presentSearch(assignMode: nil)
+    }
+
+    @objc private func toggleBottomSheetCollapsed() {
+        setBottomSheetCollapsed(!isBottomSheetCollapsed, animated: true)
+    }
+
+    @objc private func handleBottomSheetPan(_ gesture: UIPanGestureRecognizer) {
+        let maxCollapse = max(110, bottomSheet.bounds.height - view.safeAreaInsets.bottom - 34)
+        switch gesture.state {
+        case .began:
+            sheetPanStartConstant = bottomSheetBottomConstraint?.constant ?? 0
+        case .changed:
+            let dy = gesture.translation(in: view).y
+            let raw = sheetPanStartConstant + dy
+            let clamped: CGFloat
+            if raw < 0 {
+                clamped = raw * 0.18 // gentle top rubber-band
+            } else if raw > maxCollapse {
+                clamped = maxCollapse + (raw - maxCollapse) * 0.18
+            } else {
+                clamped = raw
+            }
+            bottomSheetBottomConstraint?.constant = clamped
+            view.layoutIfNeeded()
+        case .ended, .cancelled:
+            let velocityY = gesture.velocity(in: view).y
+            let cur = bottomSheetBottomConstraint?.constant ?? 0
+            let shouldCollapse: Bool
+            if abs(velocityY) > 350 {
+                shouldCollapse = velocityY > 0
+            } else {
+                shouldCollapse = cur > maxCollapse * 0.38
+            }
+            setBottomSheetCollapsed(shouldCollapse, animated: true)
+        default:
+            break
+        }
+    }
+
+    private func setBottomSheetCollapsed(_ collapsed: Bool, animated: Bool) {
+        isBottomSheetCollapsed = collapsed
+        let maxCollapse = max(110, bottomSheet.bounds.height - view.safeAreaInsets.bottom - 34)
+        bottomSheetBottomConstraint?.constant = collapsed ? maxCollapse : 0
+        if animated {
+            UIView.animate(
+                withDuration: 0.36,
+                delay: 0,
+                usingSpringWithDamping: 0.84,
+                initialSpringVelocity: 0.5,
+                options: [.allowUserInteraction, .beginFromCurrentState],
+                animations: {
+                    self.view.layoutIfNeeded()
+                },
+                completion: nil
+            )
+        } else {
+            view.layoutIfNeeded()
+        }
     }
 
     @objc private func goHomeTapped() {
@@ -1473,6 +1631,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         }
 
         routeBanner.isHidden = false
+        setBottomSheetCollapsed(false, animated: true)
         routeTitleLabel.text = item.name
         routeSubLabel.text = "Đang tính lộ trình…"
 
@@ -1495,7 +1654,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
                 self.mapView.addOverlay(route.polyline, level: .aboveRoads)
                 let km = route.distanceM / 1000.0
                 let mins = max(1, Int((route.expectedTravelTimeSec / 60.0).rounded()))
-                self.routeSubLabel.text = String(format: "%.1f km • %d phút • %@", km, mins, route.sourceLabel)
+                self.routeSubLabel.text = String(format: "%.1f km • %dp • %@", km, mins, route.sourceLabel)
 
                 self.updateIntersectionLaneGuidance(from: route)
 
@@ -1786,8 +1945,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         cfg.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
         drawerVehicleBtn.configuration = cfg
         drawerVehicleBtn.contentHorizontalAlignment = .leading
-        drawerVehicleBtn.layer.borderWidth = 1
-        drawerVehicleBtn.layer.borderColor = AppTheme.border.cgColor
+        drawerVehicleBtn.layer.borderWidth = 0
         drawerVehicleBtn.layer.cornerRadius = 12
     }
 
@@ -1972,15 +2130,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     }
 
     // MARK: - MKMapViewDelegate
-    func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
-        if AppTheme.showLaneMarkings && !isAdasMode {
-            OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(
-                around: mapView.centerCoordinate,
-                cameraDistanceM: mapView.camera.centerCoordinateDistance
-            )
-        }
-    }
-
     func mapView(_ mapView: MKMapView, didChange mode: MKUserTrackingMode, animated: Bool) {
         let active = (mode == .follow || mode == .followWithHeading)
         recenterBtn.backgroundColor = active

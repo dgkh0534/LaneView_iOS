@@ -46,7 +46,7 @@ final class MotorbikeRoutingEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 9
         cfg.timeoutIntervalForResource = 12
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.6 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.8 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
@@ -58,23 +58,18 @@ final class MotorbikeRoutingEngine {
     ) {
         switch mode {
         case .car:
-            calculateAppleRoute(from: origin, to: destination, mode: .car, avoidHighways: false, sourceLabel: "Đường ô tô", completion: completion)
+            calculateAppleRoute(from: origin, to: destination, mode: .car, avoidHighways: false, sourceLabel: "Ô tô", completion: completion)
         case .motorbike:
-            calculateValhallaMotorbikeRoute(from: origin, to: destination) { [weak self] route in
-                if let route = route {
-                    DispatchQueue.main.async { completion(route) }
-                } else {
-                    // Seamless fallback: Apple Directions avoiding highways/expressways
-                    self?.calculateAppleRoute(
-                        from: origin,
-                        to: destination,
-                        mode: .motorbike,
-                        avoidHighways: true,
-                        sourceLabel: "Xe máy • Tránh cao tốc",
-                        completion: completion
-                    )
-                }
-            }
+            // Use Apple MapKit with highwayPreference = .avoid & tollPreference = .avoid so the route
+            // snaps 100% pixel-aligned onto Apple Maps roads with zero lateral drift while avoiding expressways
+            calculateAppleRoute(
+                from: origin,
+                to: destination,
+                mode: .motorbike,
+                avoidHighways: true,
+                sourceLabel: "Xe máy",
+                completion: completion
+            )
         }
     }
 
@@ -92,6 +87,7 @@ final class MotorbikeRoutingEngine {
         req.destination = MKMapItem(placemark: MKPlacemark(coordinate: destination))
         req.transportType = .automobile
         req.highwayPreference = avoidHighways ? .avoid : .any
+        req.tollPreference = avoidHighways ? .avoid : .any
 
         MKDirections(request: req).calculate { resp, _ in
             guard let mkRoute = resp?.routes.first else {

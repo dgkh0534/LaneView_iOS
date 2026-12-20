@@ -296,29 +296,24 @@ final class AdasRoadView: UIView {
         ctx.addLine(to: CGPoint(x: safeRightX, y: safeY + tickH))
         ctx.strokePath()
 
-        // Compact distance pill label (shifts gently to right edge of ego lane if a lead car is right on the line)
+        // Clean borderless distance number directly above bar (no pill/box!)
         let safeText = "\(safeDistM)m"
-        let safeFont = UIFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
-        let safeAttr: [NSAttributedString.Key: Any] = [.font: safeFont, .foregroundColor: UIColor.white]
+        let safeFont = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold)
+        let textShadow = NSShadow()
+        textShadow.shadowColor = UIColor.black.withAlphaComponent(0.65)
+        textShadow.shadowBlurRadius = 3
+        textShadow.shadowOffset = CGSize(width: 0, height: 1)
+        let safeAttr: [NSAttributedString.Key: Any] = [
+            .font: safeFont,
+            .foregroundColor: isTooClose ? UIColor(red: 252/255, green: 165/255, blue: 165/255, alpha: 1) : UIColor.white,
+            .shadow: textShadow
+        ]
         let safeSz = (safeText as NSString).size(withAttributes: safeAttr)
-        let pillW = safeSz.width + 12
-        let pillH = safeSz.height + 5
-
         let leadT: CGFloat? = centerLeadCar.map { max(0.10, min(0.40, 0.44 - $0.normalizedDepth * 0.40)) }
         let nearLead = leadT.map { abs($0 - safeT) < 0.065 } ?? false
-        let pillCenterX = nearLead ? (safeRightX - pillW * 0.5 - 2) : ((safeLeftX + safeRightX) * 0.5)
-        let pillRect = CGRect(x: pillCenterX - pillW * 0.5, y: safeY - pillH - 4, width: pillW, height: pillH)
-
-        let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5)
-        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.86).cgColor)
-        ctx.addPath(pillPath.cgPath)
-        ctx.fillPath()
-        ctx.setStrokeColor(barColor.withAlphaComponent(0.9).cgColor)
-        ctx.setLineWidth(1.0)
-        ctx.addPath(pillPath.cgPath)
-        ctx.strokePath()
+        let textCenterX = nearLead ? (safeRightX - safeSz.width * 0.5 - 2) : ((safeLeftX + safeRightX) * 0.5)
         (safeText as NSString).draw(
-            in: CGRect(x: pillRect.minX + 6, y: pillRect.minY + 2.5, width: safeSz.width, height: safeSz.height),
+            in: CGRect(x: textCenterX - safeSz.width * 0.5, y: safeY - safeSz.height - 5, width: safeSz.width, height: safeSz.height),
             withAttributes: safeAttr
         )
         ctx.restoreGState()
