@@ -1,6 +1,7 @@
 import UIKit
 import MapKit
 import CoreLocation
+import AudioToolbox
 
 // MARK: - Unified Apple Typography (100% SF Pro & SF Pro Rounded)
 enum AppleFont {
@@ -214,7 +215,7 @@ enum TurnIntent {
 }
 
 // MARK: - Main Phone ViewController (v1.3.2 — Apple SF Pro, Auto Lanes, Intersection Lane Guidance, Smooth Nav)
-final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureRecognizerDelegate {
+final class PhoneViewController: UIViewController, MKMapViewDelegate {
 
     private let mapView = MKMapView()
     private let adasRoadView = AdasRoadView()
@@ -222,11 +223,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
 
     private var telemetryObserver: NSObjectProtocol?
     private var hasCenteredOnRealGPS = false
-    private var isTrackingNavigation = false
-    private var smoothLat: Double?
-    private var smoothLon: Double?
-    private var smoothHeading: Double = 0
-    private var lastCameraUpdateTime: Date = .distantPast
+    private var lastOverspeedBeepTime: Date = .distantPast
+    private var lastOsmNodeIds: [Int64] = []
+    private var osmAnnotations: [RoadAlertAnnotation] = []
+    private var lastCameraAlertTime: Date = .distantPast
 
     private var is3DMode = true
     private var isAudioMuted = false
@@ -236,6 +236,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
 
     // Floating Top Controls
     private let menuBtn = UIButton(type: .system)
+    private let adasBackBtn = UIButton(type: .system)
     private let adasToggleBtn = UIButton(type: .system)
     private let rightStack = UIStackView()
     private let audioBtn = UIButton(type: .system)
@@ -358,12 +359,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
         mapView.isZoomEnabled = true
         mapView.isScrollEnabled = true
 
+        mapView.showsBuildings = true
         applyMapConfiguration()
-
-        // Pause smooth auto-follow immediately when the user manually pans or pinches the map
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(userInteractedWithMap))
-        pan.delegate = self
-        mapView.addGestureRecognizer(pan)
 
         view.addSubview(mapView)
         NSLayoutConstraint.activate([
@@ -374,27 +371,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
         ])
 
         let initCoord = CLLocationCoordinate2D(latitude: 10.8482, longitude: 106.7718)
-        let cam = MKMapCamera(lookingAtCenter: initCoord, fromDistance: 1000, pitch: 42, heading: 0)
+        let cam = MKMapCamera(lookingAtCenter: initCoord, fromDistance: 460, pitch: 60, heading: 0)
         mapView.setCamera(cam, animated: false)
     }
 
     private func applyMapConfiguration() {
-        let config = MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: .muted)
+        let config = MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: .default)
         config.showsTraffic = AppTheme.showTraffic
-        // Exclude noisy POI icons so street names & lane direction arrows stay crisp and readable
         config.pointOfInterestFilter = .excludingAll
         mapView.preferredConfiguration = config
-    }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        return true
-    }
-
-    @objc private func userInteractedWithMap(_ gr: UIPanGestureRecognizer) {
-        if gr.state == .began {
-            isTrackingNavigation = false
-            recenterBtn.backgroundColor = UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.90)
-        }
     }
 
     // MARK: - 2. LaneView 3D ADAS View Setup
@@ -427,6 +412,26 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
         menuBtn.layer.shadowOffset = CGSize(width: 0, height: 3)
         menuBtn.addTarget(self, action: #selector(openDrawer), for: .touchUpInside)
         view.addSubview(menuBtn)
+
+        // Dedicated Back Button (‹ Bản đồ) shown cleanly at top-left when in ADAS 3D mode
+        var backCfg = UIButton.Configuration.filled()
+        backCfg.title = "Bản đồ"
+        backCfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 15, weight: .semibold, rounded: true)
+        backCfg.image = UIImage(systemName: "chevron.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .bold))
+        backCfg.imagePadding = 6
+        backCfg.cornerStyle = .capsule
+        backCfg.baseBackgroundColor = AppTheme.accentCyan
+        backCfg.baseForegroundColor = .white
+        backCfg.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 14, bottom: 9, trailing: 16)
+        adasBackBtn.configuration = backCfg
+        adasBackBtn.translatesAutoresizingMaskIntoConstraints = false
+        adasBackBtn.isHidden = true
+        adasBackBtn.layer.shadowColor = UIColor.black.cgColor
+        adasBackBtn.layer.shadowOpacity = 0.22
+        adasBackBtn.layer.shadowRadius = 8
+        adasBackBtn.layer.shadowOffset = CGSize(width: 0, height: 3)
+        adasBackBtn.addTarget(self, action: #selector(toggleAdasMode), for: .touchUpInside)
+        view.addSubview(adasBackBtn)
 
         adasToggleBtn.translatesAutoresizingMaskIntoConstraints = false
         adasToggleBtn.layer.cornerRadius = 22
@@ -470,8 +475,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
             adasToggleBtn.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             adasToggleBtn.heightAnchor.constraint(equalToConstant: 42),
 
+            adasBackBtn.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            adasBackBtn.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            adasBackBtn.heightAnchor.constraint(equalToConstant: 44),
+
             rightStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
-            rightStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14)
+            rightStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
+            rightStack.widthAnchor.constraint(equalToConstant: 44)
         ])
 
         // Compact AI Camera PiP Preview (top-left below Menu button when AI Camera is active)
@@ -608,7 +618,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
 
             laneGuidanceCard.topAnchor.constraint(equalTo: adasToggleBtn.bottomAnchor, constant: 10),
             laneGuidanceCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            laneGuidanceCard.trailingAnchor.constraint(equalTo: rightStack.leadingAnchor, constant: -10),
+            laneGuidanceCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -72),
 
             mainCol.topAnchor.constraint(equalTo: laneGuidanceCard.topAnchor, constant: 11),
             mainCol.leadingAnchor.constraint(equalTo: laneGuidanceCard.leadingAnchor, constant: 14),
@@ -945,7 +955,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
         titleLbl.textColor = AppTheme.textPrimary
 
         let verLbl = UILabel()
-        verLbl.text = "v1.4.0 • AI Vision & CarPlay"
+        verLbl.text = "v1.4.2 • OpenStreetMap & AI Vision"
         verLbl.font = AppleFont.sf(13, weight: .regular)
         verLbl.textColor = AppTheme.textSecondary
 
@@ -1055,9 +1065,20 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
         speedNumLabel.text = "\(speed)"
         limitCircle.setTitle("\(limit)", for: .normal)
         let overspeed = speed > limit && speed > 0
+        speedNumLabel.textColor = overspeed ? AppTheme.accentRed : .white
         speedCircle.layer.borderColor = overspeed
             ? AppTheme.accentRed.cgColor
             : UIColor.white.withAlphaComponent(0.18).cgColor
+        speedCircle.layer.borderWidth = overspeed ? 3.5 : 2.0
+
+        // Gentle overspeed alert chime (max once every 6s, respects mute button)
+        if overspeed && !isAudioMuted {
+            let now = Date()
+            if now.timeIntervalSince(lastOverspeedBeepTime) >= 6.0 {
+                lastOverspeedBeepTime = now
+                AudioServicesPlaySystemSound(1052)
+            }
+        }
 
         drawerGpsLabel.text = snap.gpsDetail
         if snap.currentRoadName.isEmpty {
@@ -1067,71 +1088,65 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
         }
         drawerLiveSwitch.isOn = snap.liveActivityRunning
         drawerAiSwitch.isOn = snap.aiCameraActive
-        aiCameraPip.update(with: snap)
 
-        // Highlight AI Camera button when active
+        if snap.aiCameraActive {
+            aiCameraPip.update(with: snap)
+        }
+
         aiCamBtn.backgroundColor = snap.aiCameraActive ? AppTheme.accentGreen : AppTheme.cardBg
         aiCamBtn.tintColor = snap.aiCameraActive ? .white : AppTheme.iconPrimary
 
-        // Announce newly detected VN speed sign once
         if snap.speedLimitFromSign, let st = snap.lastSignTime, st != lastAnnouncedSignTime {
             lastAnnouncedSignTime = st
             showToast("Đã đọc biển báo: \(snap.speedLimitKmh) km/h")
         }
 
-        // First accurate GPS lock
-        if !hasCenteredOnRealGPS, let loc = snap.currentLocation, loc.horizontalAccuracy <= 40 {
-            hasCenteredOnRealGPS = true
-            isTrackingNavigation = true
-            smoothLat = loc.coordinate.latitude
-            smoothLon = loc.coordinate.longitude
-            smoothHeading = max(0, snap.courseDeg)
-            recenterBtn.backgroundColor = AppTheme.accentCyan
-            let cam = MKMapCamera(
-                lookingAtCenter: loc.coordinate,
-                fromDistance: 520,
-                pitch: is3DMode ? 46 : 0,
-                heading: smoothHeading
-            )
-            mapView.setCamera(cam, animated: true)
-            return
+        // Sync real OpenStreetMap speed cameras & traffic signals onto 3D map (only when changed)
+        let currentIds = snap.osmNodes.map { $0.id }
+        if currentIds != lastOsmNodeIds {
+            lastOsmNodeIds = currentIds
+            if !osmAnnotations.isEmpty {
+                mapView.removeAnnotations(osmAnnotations)
+                osmAnnotations.removeAll()
+            }
+            for node in snap.osmNodes {
+                let kind: RoadAlertKind = node.isSpeedCamera ? .speedCam : .trafficLight
+                let sub = node.maxspeed.map { "Giới hạn \($0) km/h (OSM)" } ?? (node.isSpeedCamera ? "Camera phạt nguội (OSM)" : "Đèn tín hiệu (OSM)")
+                let ann = RoadAlertAnnotation(
+                    coordinate: CLLocationCoordinate2D(latitude: node.latitude, longitude: node.longitude),
+                    kind: kind,
+                    subtitle: sub
+                )
+                osmAnnotations.append(ann)
+            }
+            if !osmAnnotations.isEmpty {
+                mapView.addAnnotations(osmAnnotations)
+            }
         }
 
-        // Smoothly follow user during navigation without snapping
-        if isTrackingNavigation, !isAdasMode, let loc = snap.currentLocation {
+        // Proximity warning for real OSM speed camera within 250m (throttled every 20s)
+        if let camDist = snap.nearbyCameraMeters, camDist <= 250 {
             let now = Date()
-            if now.timeIntervalSince(lastCameraUpdateTime) >= 0.45 {
-                lastCameraUpdateTime = now
-                let targetLat = loc.coordinate.latitude
-                let targetLon = loc.coordinate.longitude
-                let targetHead = max(0, snap.courseDeg)
-
-                if let sLat = smoothLat, let sLon = smoothLon {
-                    smoothLat = sLat + (targetLat - sLat) * 0.42
-                    smoothLon = sLon + (targetLon - sLon) * 0.42
-                    // Shortest angular delta for heading interpolation
-                    var delta = targetHead - smoothHeading
-                    if delta > 180 { delta -= 360 }
-                    if delta < -180 { delta += 360 }
-                    smoothHeading = (smoothHeading + delta * 0.35 + 360).truncatingRemainder(dividingBy: 360)
-                } else {
-                    smoothLat = targetLat
-                    smoothLon = targetLon
-                    smoothHeading = targetHead
+            if now.timeIntervalSince(lastCameraAlertTime) >= 20.0 {
+                lastCameraAlertTime = now
+                showToast("Camera phạt nguội phía trước ~\(camDist)m")
+                if !isAudioMuted {
+                    AudioServicesPlaySystemSound(1054)
                 }
-
-                let center = CLLocationCoordinate2D(latitude: smoothLat ?? targetLat, longitude: smoothLon ?? targetLon)
-                let dist: CLLocationDistance = speed > 60 ? 680 : (speed > 25 ? 480 : 380)
-                let cam = MKMapCamera(
-                    lookingAtCenter: center,
-                    fromDistance: dist,
-                    pitch: is3DMode ? 48 : 0,
-                    heading: is3DMode ? smoothHeading : 0
-                )
-                UIView.animate(withDuration: 0.65, delay: 0, options: [.curveEaseOut, .allowUserInteraction], animations: {
-                    self.mapView.camera = cam
-                }, completion: nil)
             }
+        }
+
+        // First accurate GPS lock — use native 120Hz Apple MapKit camera (zero gesture conflict!)
+        if !hasCenteredOnRealGPS, let loc = snap.currentLocation, loc.horizontalAccuracy <= 40 {
+            hasCenteredOnRealGPS = true
+            let cam = MKMapCamera(
+                lookingAtCenter: loc.coordinate,
+                fromDistance: 420,
+                pitch: is3DMode ? 60 : 0,
+                heading: max(0, snap.courseDeg)
+            )
+            mapView.setCamera(cam, animated: true)
+            mapView.setUserTrackingMode(is3DMode ? .followWithHeading : .follow, animated: true)
         }
     }
 
@@ -1140,6 +1155,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
         isAdasMode.toggle()
         styleAdasToggleButton()
 
+        menuBtn.isHidden = isAdasMode
+        adasBackBtn.isHidden = !isAdasMode
+        adasToggleBtn.isHidden = isAdasMode
         toggle3DBtn.isHidden = isAdasMode
         zoomInBtn.isHidden = isAdasMode
         zoomOutBtn.isHidden = isAdasMode
@@ -1209,7 +1227,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
         is3DMode.toggle()
         toggle3DBtn.setTitle(is3DMode ? "3D" : "2D", for: .normal)
         let cam = mapView.camera.copy() as! MKMapCamera
-        cam.pitch = is3DMode ? 48 : 0
+        cam.pitch = is3DMode ? 60 : 0
         mapView.setCamera(cam, animated: true)
     }
 
@@ -1231,15 +1249,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
             showToast("Đang chờ tín hiệu GPS…")
             return
         }
-        isTrackingNavigation = true
-        recenterBtn.backgroundColor = AppTheme.accentCyan
-        smoothLat = coord.latitude
-        smoothLon = coord.longitude
-        smoothHeading = max(0, TelemetryStore.shared.snapshot.courseDeg)
-        let cam = MKMapCamera(lookingAtCenter: coord, fromDistance: 460, pitch: is3DMode ? 48 : 0, heading: is3DMode ? smoothHeading : 0)
-        UIView.animate(withDuration: 0.55, delay: 0, options: [.curveEaseOut, .allowUserInteraction], animations: {
-            self.mapView.camera = cam
-        }, completion: nil)
+        let cam = MKMapCamera(lookingAtCenter: coord, fromDistance: 420, pitch: is3DMode ? 60 : 0, heading: is3DMode ? max(0, TelemetryStore.shared.snapshot.courseDeg) : 0)
+        mapView.setCamera(cam, animated: true)
+        mapView.setUserTrackingMode(is3DMode ? .followWithHeading : .follow, animated: true)
     }
 
     @objc private func reportAlertTapped() {
@@ -1341,7 +1353,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
 
                 self.updateIntersectionLaneGuidance(from: route)
 
-                self.isTrackingNavigation = false
                 let pad = UIEdgeInsets(top: 170, left: 48, bottom: 250, right: 48)
                 self.mapView.setVisibleMapRect(route.polyline.boundingMapRect, edgePadding: pad, animated: true)
             } else {
@@ -1430,6 +1441,12 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, UIGestureR
     }
 
     // MARK: - MKMapViewDelegate
+    func mapView(_ mapView: MKMapView, didChange mode: MKUserTrackingMode, animated: Bool) {
+        let active = (mode == .follow || mode == .followWithHeading)
+        recenterBtn.backgroundColor = active
+            ? AppTheme.accentCyan
+            : UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.90)
+    }
     func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
         if let poly = overlay as? MKPolyline {
             let renderer = MKPolylineRenderer(polyline: poly)

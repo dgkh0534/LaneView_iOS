@@ -10,6 +10,7 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
     private var smoothSpeedMs: Double = 0
     private var lastValidLocation: CLLocation?
     private var lastHeadingDeg: Double = 0
+    private var lastHeadingPublishTime: Date = .distantPast
     private var lastGeocodeTime: Date = .distantPast
     private var lastGeocodeLocation: CLLocation?
 
@@ -18,8 +19,8 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         manager.activityType = .automotiveNavigation
-        manager.distanceFilter = kCLDistanceFilterNone
-        manager.headingFilter = 2
+        manager.distanceFilter = 2.0
+        manager.headingFilter = 8.0
         manager.pausesLocationUpdatesAutomatically = false
     }
 
@@ -73,12 +74,20 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
     func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
         guard newHeading.headingAccuracy >= 0 else { return }
         let deg = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
-        if deg >= 0 {
-            lastHeadingDeg = deg
-            if smoothSpeedMs < 1.2 {
-                TelemetryStore.shared.update { snap in
-                    snap.courseDeg = deg
-                }
+        guard deg >= 0 else { return }
+
+        // Throttle heading notifications so we NEVER spam the main thread or cause map touch stutter
+        let now = Date()
+        var delta = abs(deg - lastHeadingDeg)
+        if delta > 180 { delta = 360 - delta }
+        if delta < 6.0 || now.timeIntervalSince(lastHeadingPublishTime) < 0.45 {
+            return
+        }
+        lastHeadingDeg = deg
+        lastHeadingPublishTime = now
+        if smoothSpeedMs < 1.2 {
+            TelemetryStore.shared.update { snap in
+                snap.courseDeg = deg
             }
         }
     }
@@ -121,7 +130,7 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
         } else if smoothSpeedMs < 0.5 {
             smoothSpeedMs = rawSpeedMs
         } else {
-            smoothSpeedMs = smoothSpeedMs * 0.42 + rawSpeedMs * 0.58
+            smoothSpeedMs = smoothSpeedMs * 0.40 + rawSpeedMs * 0.60
         }
 
         let finalKmh = Int((smoothSpeedMs * 3.6).rounded())
@@ -134,25 +143,16 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
             snap.accuracyM = acc
             snap.hasValidGpsFix = true
             snap.gpsDetail = "GPS ±\(Int(acc.rounded()))m"
-            // Speed-assisted fallback if road name hasn't resolved yet
-            if snap.currentRoadName.isEmpty {
-                if finalKmh >= 75 {
-                    snap.autoLaneCount = 4
-                } else if finalKmh >= 40 {
-                    snap.autoLaneCount = 3
-                } else {
-                    snap.autoLaneCount = 3
-                }
-            }
         }
 
+        OsmRoadDataEngine.shared.updateIfNeeded(for: loc)
         detectRoadAndLanesIfNeeded(for: loc, speedKmh: finalKmh)
     }
 
     private func detectRoadAndLanesIfNeeded(for loc: CLLocation, speedKmh: Int) {
         let now = Date()
-        if now.timeIntervalSince(lastGeocodeTime) < 10.0 {
-            if let prev = lastGeocodeLocation, loc.distance(from: prev) < 100 {
+        if now.timeIntervalSince(lastGeocodeTime) < 8.0 {
+            if let prev = lastGeocodeLocation, loc.distance(from: prev) < 60 {
                 return
             }
         }
@@ -168,27 +168,55 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
             let lower = road.lowercased()
             let lanes: Int
             let limit: Int
-            if lower.contains("cao tốc") || lower.contains("expressway") || lower.contains("ct") {
+
+            // 1. Expressways (4 lanes, 100 km/h)
+            if lower.contains("cao tốc") || lower.contains("expressway") || lower.contains("ct0") {
                 lanes = 4
                 limit = 100
+            // 2. Major highways / boulevards / overpasses (4 lanes, 80 km/h)
             } else if lower.contains("xa lộ") || lower.contains("đại lộ") || lower.contains("quốc lộ")
-                        || lower.contains("ql") || lower.contains("võ nguyên giáp")
-                        || lower.contains("phạm văn đồng") || lower.contains("mai chí thọ")
-                        || lower.contains("nguyễn văn linh") || lower.contains("overpass") {
+                        || lower.contains("ql1") || lower.contains("ql52") || lower.contains("ql13")
+                        || lower.contains("võ nguyên giáp") || lower.contains("vo nguyen giap")
+                        || lower.contains("phạm văn đồng") || lower.contains("pham van dong")
+                        || lower.contains("mai chí thọ") || lower.contains("mai chi tho")
+                        || lower.contains("nguyễn văn linh") || lower.contains("nguyen van linh")
+                        || lower.contains("overpass") || lower.contains("highway") || lower.contains("boulevard") {
                 lanes = 4
                 limit = 80
-            } else if lower.contains("hẻm") || lower.contains("alley") || lower.contains("ngõ") || lower.contains("đường số") {
+            // 3. Alleys, numbered streets, residential side streets (2 lanes, 50 km/h)
+            } else if lower.contains("hẻm") || lower.contains("hem ") || lower.contains("alley")
+                        || lower.contains("ngõ") || lower.contains("kiệt")
+                        || lower.contains("đường số") || lower.contains("duong so")
+                        || lower.contains("street no") || lower.contains("st. no")
+                        || lower.contains("lane ") || lower.contains("group ") {
                 lanes = 2
                 limit = 50
-            } else {
-                lanes = speedKmh >= 70 ? 4 : 3
+            // 4. Major urban arterial roads (3 lanes, 60 km/h)
+            } else if lower.contains("võ văn ngân") || lower.contains("vo van ngan")
+                        || lower.contains("kha vạn cân") || lower.contains("kha van can")
+                        || lower.contains("tô vĩnh diện") || lower.contains("to vinh dien")
+                        || lower.contains("lê văn việt") || lower.contains("le van viet")
+                        || lower.contains("hoàng diệu") || lower.contains("hoang dieu")
+                        || lower.contains("đặng văn bi") || lower.contains("dang van bi")
+                        || lower.contains("điện biên phủ") || lower.contains("dien bien phu")
+                        || speedKmh >= 55 {
+                lanes = 3
                 limit = 60
+            // 5. Default inner-city street (2 lanes, 50 km/h in residential zones)
+            } else {
+                lanes = 2
+                limit = 50
             }
 
             TelemetryStore.shared.update { snap in
-                snap.currentRoadName = road
-                snap.autoLaneCount = lanes
-                snap.speedLimitKmh = limit
+                if !snap.osmDataReady {
+                    snap.currentRoadName = road
+                    snap.autoLaneCount = lanes
+                }
+                let recentSign = snap.speedLimitFromSign && (snap.lastSignTime.map { Date().timeIntervalSince($0) < 60 } ?? false)
+                if !recentSign && snap.speedLimitSource != "OSM" && snap.speedLimitSource != "Thủ công" {
+                    snap.speedLimitKmh = limit
+                }
             }
         }
     }

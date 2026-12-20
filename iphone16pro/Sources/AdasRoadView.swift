@@ -1,9 +1,9 @@
 import UIKit
 
 /// LaneView 3D Straight Highway ADAS View for iPhone 16 Pro (ProMotion 60Hz).
-/// - Renders real AI-detected vehicles from AdasVisionEngine (left / center / right lanes at live depth)
-/// - Exact lane-proportional car scaling so every vehicle sits cleanly INSIDE its lane
-/// - Forward Collision Warning (FCW) crimson lane glow when closing too fast on a lead car
+/// - Uses true native image aspect ratio (zero squashing!)
+/// - Compact 48% lane-width car scaling so ego & lead cars sit cleanly inside their lane
+/// - Skips redraws when hidden so Map touch stays 120fps silky smooth
 final class AdasRoadView: UIView {
 
     private var displayLink: CADisplayLink?
@@ -32,7 +32,8 @@ final class AdasRoadView: UIView {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.setNeedsDisplay()
+            guard let self = self, !self.isHidden, self.alpha > 0.01 else { return }
+            self.setNeedsDisplay()
         }
     }
 
@@ -59,6 +60,7 @@ final class AdasRoadView: UIView {
     }
 
     @objc private func handleFrame(_ link: CADisplayLink) {
+        guard !isHidden else { return }
         if lastTimestamp == 0 {
             lastTimestamp = link.timestamp
             return
@@ -86,7 +88,7 @@ final class AdasRoadView: UIView {
 
         let w = rect.width
         let h = rect.height
-        let horizonY = h * 0.30
+        let horizonY = h * 0.28
 
         // 1. Sky Backdrop
         ctx.saveGState()
@@ -120,9 +122,9 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 3. Straight 3D Highway Geometry
-        let topHalfW = w * 0.16
-        let botHalfW = w * 0.78
+        // 3. Straight 3D Highway Geometry (spacious perspective lanes)
+        let topHalfW = w * 0.17
+        let botHalfW = w * 0.80
         let centerX = w * 0.5
 
         let roadPath = UIBezierPath()
@@ -168,12 +170,12 @@ final class AdasRoadView: UIView {
             return laneX(index: CGFloat(lane) + 0.5, at: t)
         }
 
-        // 4. Glowing Recommended Lane Ribbon (turns crimson on FCW or overspeed)
+        // 4. Glowing Recommended Lane Ribbon
         let ribbonPath = UIBezierPath()
-        ribbonPath.move(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex) + 0.06, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
-        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex + 1) - 0.06, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
-        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex + 1) - 0.06, at: 1.0), y: h))
-        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex) + 0.06, at: 1.0), y: h))
+        ribbonPath.move(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex) + 0.05, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
+        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex + 1) - 0.05, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
+        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex + 1) - 0.05, at: 1.0), y: h))
+        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex) + 0.05, at: 1.0), y: h))
         ribbonPath.close()
 
         ctx.saveGState()
@@ -184,8 +186,8 @@ final class AdasRoadView: UIView {
             : UIColor(red: 16/255, green: 214/255, blue: 185/255, alpha: 1)
         let ribbonColors: [CGColor] = [
             glowBase.withAlphaComponent(0.02).cgColor,
-            glowBase.withAlphaComponent(isDark ? 0.24 : 0.28).cgColor,
-            glowBase.withAlphaComponent(isDark ? 0.36 : 0.40).cgColor
+            glowBase.withAlphaComponent(isDark ? 0.22 : 0.28).cgColor,
+            glowBase.withAlphaComponent(isDark ? 0.34 : 0.38).cgColor
         ]
         if let rGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: ribbonColors as CFArray, locations: [0, 0.5, 1]) {
             ctx.drawLinearGradient(rGrad, start: CGPoint(x: centerX, y: horizonY), end: CGPoint(x: centerX, y: h), options: [])
@@ -222,7 +224,7 @@ final class AdasRoadView: UIView {
                 let x0 = laneX(index: CGFloat(laneIdx), at: t0)
                 let x1 = laneX(index: CGFloat(laneIdx), at: t1)
 
-                let lineW = max(1.2, 1.2 + t1 * 3.4)
+                let lineW = max(1.2, 1.2 + t1 * 3.2)
                 let alpha = min(0.92, 0.22 + t1 * 0.74)
                 ctx.setStrokeColor(UIColor.white.withAlphaComponent(alpha).cgColor)
                 ctx.setLineWidth(lineW)
@@ -248,13 +250,14 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 8. Ego Car Geometry
+        // 8. True-Aspect-Ratio Compact Ego Car (fits completely INSIDE lane with wide margins!)
         let egoT: CGFloat = 0.56
         let egoY = horizonY + (h - horizonY) * egoT
         let egoCenterX = laneCenterX(lane: egoLaneIndex, at: egoT)
         let egoLaneW = singleLaneWidth(at: egoT)
-        let egoW = egoLaneW * 0.66
-        let egoH = egoW * 0.74
+        let egoAspect: CGFloat = egoCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.18
+        let egoW = min(egoLaneW * 0.48, 86)
+        let egoH = egoW * egoAspect
 
         if isDark {
             ctx.saveGState()
@@ -267,39 +270,37 @@ final class AdasRoadView: UIView {
                 ctx.drawRadialGradient(
                     bGrad,
                     startCenter: beamCenter,
-                    startRadius: 6,
+                    startRadius: 5,
                     endCenter: CGPoint(x: egoCenterX, y: egoY - egoH * 1.15),
-                    endRadius: egoLaneW * 1.25,
+                    endRadius: egoLaneW * 1.15,
                     options: []
                 )
             }
             ctx.restoreGState()
         }
 
-        // 9. Real AI-Detected Vehicles (when AI Camera is ON, draw ONLY real detected cars at live depth & lane)
+        // 9. Real AI-Detected Vehicles (True native aspect ratio, compact inside their lane)
         if snap.aiCameraActive {
-            // Draw farther vehicles first (painter's order)
+            let leadAspect: CGFloat = leadCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.18
             let sortedCars = snap.detectedVehicles.sorted { $0.normalizedDepth > $1.normalizedDepth }
             for car in sortedCars {
                 let targetLane = max(0, min(laneCount - 1, egoLaneIndex + car.laneOffset))
-                // Map normalizedDepth (0.82 far .. 0.08 close) to road perspective t (0.10 .. 0.42)
-                let t = max(0.10, min(0.42, 0.46 - car.normalizedDepth * 0.42))
+                let t = max(0.10, min(0.40, 0.44 - car.normalizedDepth * 0.40))
                 let carY = horizonY + (h - horizonY) * t
                 let carX = laneCenterX(lane: targetLane, at: t)
-                let carW = singleLaneWidth(at: t) * 0.62
-                let carH = carW * 0.72
+                let carW = min(singleLaneWidth(at: t) * 0.46, 68)
+                let carH = carW * leadAspect
                 let carRect = CGRect(x: carX - carW * 0.5, y: carY - carH * 0.5, width: carW, height: carH)
 
                 ctx.saveGState()
                 ctx.setFillColor(UIColor.black.withAlphaComponent(0.32).cgColor)
-                ctx.fillEllipse(in: CGRect(x: carRect.minX + carW * 0.12, y: carRect.maxY - carH * 0.18, width: carW * 0.76, height: carH * 0.22))
+                ctx.fillEllipse(in: CGRect(x: carRect.minX + carW * 0.14, y: carRect.maxY - carH * 0.14, width: carW * 0.72, height: carH * 0.16))
                 ctx.restoreGState()
 
                 if let img = leadCarImage {
                     img.draw(in: carRect)
                 }
 
-                // Subtle distance tag above center-lane detected vehicle
                 if car.laneOffset == 0 {
                     let tag = "\(car.estimatedMeters)m"
                     let tagFont = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
@@ -311,11 +312,11 @@ final class AdasRoadView: UIView {
             }
         }
 
-        // 10. Studio 3D Ego Sedan Sprite (Cleanly inside ego lane)
+        // 10. Studio 3D Ego Sedan Sprite (True aspect ratio, compact inside lane)
         let egoRect = CGRect(x: egoCenterX - egoW * 0.5, y: egoY - egoH * 0.5, width: egoW, height: egoH)
         ctx.saveGState()
         ctx.setFillColor(UIColor.black.withAlphaComponent(0.42).cgColor)
-        ctx.fillEllipse(in: CGRect(x: egoRect.minX + egoW * 0.10, y: egoRect.maxY - egoH * 0.20, width: egoW * 0.80, height: egoH * 0.22))
+        ctx.fillEllipse(in: CGRect(x: egoRect.minX + egoW * 0.12, y: egoRect.maxY - egoH * 0.14, width: egoW * 0.76, height: egoH * 0.16))
         ctx.restoreGState()
 
         if let egoImg = egoCarImage {

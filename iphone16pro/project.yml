@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.4.0"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "1.4.2"
+    CURRENT_PROJECT_VERSION: "9"
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
@@ -71,6 +71,7 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: Vision.framework
       - sdk: CoreML.framework
+      - sdk: AudioToolbox.framework
 
   LaneViewLiveWidget:
     type: app-extension

@@ -9,15 +9,24 @@ struct DetectedVehicle: Equatable {
     let laneOffset: Int
     /// 0.0 = very close (bottom), 1.0 = far (horizon)
     let normalizedDepth: CGFloat
-    /// Estimated distance in meters (rough monocular pinhole estimate)
+    /// Estimated distance in meters
     let estimatedMeters: Int
     /// Normalized Vision bounding box (origin bottom-left 0..1)
     let visionBox: CGRect
 }
 
+struct OsmCameraNode: Equatable {
+    let id: Int64
+    let latitude: Double
+    let longitude: Double
+    let isSpeedCamera: Bool
+    let maxspeed: Int?
+}
+
 struct TelemetrySnapshot {
     var speedKmh: Int? = nil
     var speedLimitKmh: Int = 60
+    var speedLimitSource: String = "Tự động"
     var speedLimitFromSign: Bool = false
     var lastSignTime: Date? = nil
     var gpsDetail: String = "Đang khóa GPS…"
@@ -26,7 +35,11 @@ struct TelemetrySnapshot {
     var accuracyM: Double = -1
     var hasValidGpsFix: Bool = false
     var autoLaneCount: Int = 3
+    var osmTurnLanes: [String] = []
     var currentRoadName: String = ""
+    var osmDataReady: Bool = false
+    var osmNodes: [OsmCameraNode] = []
+    var nearbyCameraMeters: Int? = nil
     var aiCameraActive: Bool = false
     var aiStatusText: String = "AI Camera tắt"
     var detectedVehicles: [DetectedVehicle] = []
@@ -72,6 +85,7 @@ final class TelemetryStore {
                 snap.speedLimitKmh = 60
             }
             snap.speedLimitFromSign = false
+            snap.speedLimitSource = "Thủ công"
         }
     }
 
