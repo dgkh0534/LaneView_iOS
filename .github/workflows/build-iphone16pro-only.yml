@@ -1,0 +1,74 @@
+name: Build LaneView iPhone 16 Pro (iOS 18+)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-iphone16pro:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout main (full ref)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build iPhone 16 Pro IPAs
+        working-directory: iphone16pro
+        run: |
+          set -o pipefail
+          xcodegen generate
+          xcodebuild \
+            -project LaneViewPro.xcodeproj \
+            -scheme LaneViewPro \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee ../build.log
+
+          rm -rf Payload && mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
+          zip -qry ../LaneView-iPhone16Pro-v1.1.0-Sideload.ipa Payload
+
+          rm -rf Payload && mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
+          codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
+          zip -qry ../LaneView-iPhone16Pro-v1.1.0-CarPlayCert.ipa Payload
+
+          ls -lh ../LaneView-iPhone16Pro-v1.1.0-*.ipa
+
+      - name: Upload iPhone 16 Pro IPAs
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaneView-iPhone16Pro-v1.1.0-IPAs
+          path: LaneView-iPhone16Pro-v1.1.0-*.ipa
+          retention-days: 30
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.0-iphone16pro
+          name: LaneView iPhone 16 Pro v1.1.0 (iOS 18+)
+          files: |
+            LaneView-iPhone16Pro-v1.1.0-Sideload.ipa
+            LaneView-iPhone16Pro-v1.1.0-CarPlayCert.ipa
+
+      - name: Upload Build Log on Failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
