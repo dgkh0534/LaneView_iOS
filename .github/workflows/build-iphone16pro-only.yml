@@ -64,7 +64,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.4.0-iphone16pro
-          name: LaneView iPhone 16 Pro v1.4.0 (Local AI Vision: Vehicle Detection + VN Speed Sign Reader)
+          name: "LaneView iPhone 16 Pro v1.4.0 - Local AI Vision & Speed Sign Reader"
           files: |
             LaneView-iPhone16Pro-v1.4.0-Sideload.ipa
             LaneView-iPhone16Pro-v1.4.0-CarPlayCert.ipa
