@@ -247,6 +247,79 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
+        // 7B. Ego-Lane-Only Minimum Safe Distance Guide Line (Dynamic by Speed, TT 38/2019)
+        let safeDistM = SafeDistanceCalc.minSafeDistanceM(for: speedKmh > 0 ? speedKmh : snap.speedLimitKmh) ?? 35
+        let safeNormDepth = max(0.08, min(0.84, CGFloat(safeDistM) / 70.0))
+        let safeT = max(0.09, min(0.41, 0.44 - safeNormDepth * 0.40))
+        let safeY = horizonY + (h - horizonY) * safeT
+        let safeLeftX = laneX(index: CGFloat(egoLaneIndex) + 0.09, at: safeT)
+        let safeRightX = laneX(index: CGFloat(egoLaneIndex + 1) - 0.09, at: safeT)
+
+        let centerLeadCar = snap.aiCameraActive ? snap.detectedVehicles.first(where: { $0.laneOffset == 0 }) : nil
+        let isTooClose = (centerLeadCar != nil) && ((centerLeadCar?.estimatedMeters ?? 999) < safeDistM) && (speedKmh >= 15)
+        let isPreviewIdle = (speedKmh == 0)
+
+        let barColor: UIColor = isTooClose
+            ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.95)
+            : (isPreviewIdle
+                ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.72)
+                : UIColor(red: 16/255, green: 214/255, blue: 185/255, alpha: 0.95))
+
+        ctx.saveGState()
+        // Subtle glow under bar strictly inside ego lane
+        ctx.setStrokeColor(barColor.withAlphaComponent(0.28).cgColor)
+        ctx.setLineWidth(7.0)
+        ctx.setLineCap(.round)
+        ctx.move(to: CGPoint(x: safeLeftX, y: safeY))
+        ctx.addLine(to: CGPoint(x: safeRightX, y: safeY))
+        ctx.strokePath()
+
+        // Crisp main safe-distance horizontal bar + small end ticks inside ego lane only
+        ctx.setStrokeColor(barColor.cgColor)
+        ctx.setLineWidth(2.4)
+        ctx.setLineCap(.round)
+        if isPreviewIdle {
+            ctx.setLineDash(phase: 0, lengths: [6, 4])
+        }
+        ctx.move(to: CGPoint(x: safeLeftX, y: safeY))
+        ctx.addLine(to: CGPoint(x: safeRightX, y: safeY))
+        ctx.strokePath()
+
+        ctx.setLineDash(phase: 0, lengths: [])
+        let tickH: CGFloat = 5.0
+        ctx.move(to: CGPoint(x: safeLeftX, y: safeY - tickH))
+        ctx.addLine(to: CGPoint(x: safeLeftX, y: safeY + tickH))
+        ctx.move(to: CGPoint(x: safeRightX, y: safeY - tickH))
+        ctx.addLine(to: CGPoint(x: safeRightX, y: safeY + tickH))
+        ctx.strokePath()
+
+        // Compact distance pill label (shifts gently to right edge of ego lane if a lead car is right on the line)
+        let safeText = "\(safeDistM)m"
+        let safeFont = UIFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
+        let safeAttr: [NSAttributedString.Key: Any] = [.font: safeFont, .foregroundColor: UIColor.white]
+        let safeSz = (safeText as NSString).size(withAttributes: safeAttr)
+        let pillW = safeSz.width + 12
+        let pillH = safeSz.height + 5
+
+        let leadT: CGFloat? = centerLeadCar.map { max(0.10, min(0.40, 0.44 - $0.normalizedDepth * 0.40)) }
+        let nearLead = leadT.map { abs($0 - safeT) < 0.065 } ?? false
+        let pillCenterX = nearLead ? (safeRightX - pillW * 0.5 - 2) : ((safeLeftX + safeRightX) * 0.5)
+        let pillRect = CGRect(x: pillCenterX - pillW * 0.5, y: safeY - pillH - 4, width: pillW, height: pillH)
+
+        let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5)
+        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.86).cgColor)
+        ctx.addPath(pillPath.cgPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(barColor.withAlphaComponent(0.9).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addPath(pillPath.cgPath)
+        ctx.strokePath()
+        (safeText as NSString).draw(
+            in: CGRect(x: pillRect.minX + 6, y: pillRect.minY + 2.5, width: safeSz.width, height: safeSz.height),
+            withAttributes: safeAttr
+        )
+        ctx.restoreGState()
+
         // 8. True-Aspect-Ratio Compact Ego Car (fits completely INSIDE lane with wide margins!)
         let egoT: CGFloat = 0.56
         let egoY = horizonY + (h - horizonY) * egoT

@@ -428,7 +428,9 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let alpha: CGFloat = 0.22
 
         for box in boxes {
-            let estMeters = Double(max(4, min(85, Int((2.2 / max(0.03, Double(box.width))).rounded()))))
+            let rawCamDistM = 2.2 / max(0.03, Double(box.width))
+            let bumperOffsetM = VehicleProfileStore.shared.cameraToBumperMeters
+            let estMeters = max(2.0, min(85.0, rawCamDistM - bumperOffsetM))
             let normDepth = max(0.08, min(0.82, CGFloat(estMeters) / 70.0))
 
             var bestIdx: Int? = nil
@@ -499,7 +501,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     id: tr.id,
                     laneOffset: tr.laneOffset,
                     normalizedDepth: tr.normalizedDepth,
-                    estimatedMeters: max(4, min(85, Int(tr.estimatedMeters.rounded()))),
+                    estimatedMeters: max(2, min(85, Int(tr.estimatedMeters.rounded()))),
                     visionBox: tr.box
                 )
             }

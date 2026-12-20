@@ -34,6 +34,9 @@ struct OsmRoadGeometry: Equatable {
     let lanes: Int
     let isOneWay: Bool
     let isMajor: Bool
+    let layer: Int
+    let isBridge: Bool
+    let highwayType: String
 }
 
 struct TelemetrySnapshot {
@@ -155,5 +158,95 @@ final class TelemetryStore {
         Task {
             await activity.update(content)
         }
+    }
+}
+
+
+enum VehiclePreset: String, CaseIterable {
+    case hondaCityRS = "Honda City RS"
+    case mazdaCX8Deluxe = "Mazda CX-8 Deluxe"
+    case fordRangerXLS = "Ford Ranger XLS"
+    case hondaCivicRS = "Honda Civic RS"
+    case custom = "Tự nhập"
+
+    var defaultCameraToBumperM: Double {
+        switch self {
+        case .hondaCityRS: return 1.80
+        case .mazdaCX8Deluxe: return 2.10
+        case .fordRangerXLS: return 2.20
+        case .hondaCivicRS: return 1.95
+        case .custom: return 1.80
+        }
+    }
+
+    var specLabel: String {
+        switch self {
+        case .hondaCityRS: return "Honda City RS (1.8m)"
+        case .mazdaCX8Deluxe: return "Mazda CX-8 Deluxe (2.1m)"
+        case .fordRangerXLS: return "Ford Ranger XLS (2.2m)"
+        case .hondaCivicRS: return "Honda Civic RS (1.95m)"
+        case .custom: return "Tự nhập khoảng cách (m)…"
+        }
+    }
+}
+
+final class VehicleProfileStore {
+    static let shared = VehicleProfileStore()
+    private let presetKey = "lv154_vehicle_preset"
+    private let offsetKey = "lv154_cam_bumper_m"
+
+    private init() {}
+
+    var selectedPreset: VehiclePreset {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: presetKey),
+                  let preset = VehiclePreset(rawValue: raw) else {
+                return .hondaCityRS
+            }
+            return preset
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: presetKey)
+            if newValue != .custom {
+                UserDefaults.standard.set(newValue.defaultCameraToBumperM, forKey: offsetKey)
+            }
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: TelemetryStore.didChangeNotification, object: nil)
+            }
+        }
+    }
+
+    var cameraToBumperMeters: Double {
+        get {
+            if UserDefaults.standard.object(forKey: offsetKey) == nil {
+                return selectedPreset.defaultCameraToBumperM
+            }
+            let val = UserDefaults.standard.double(forKey: offsetKey)
+            return max(0.5, min(3.5, val))
+        }
+        set {
+            let clamped = max(0.5, min(3.5, newValue))
+            UserDefaults.standard.set(VehiclePreset.custom.rawValue, forKey: presetKey)
+            UserDefaults.standard.set(clamped, forKey: offsetKey)
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: TelemetryStore.didChangeNotification, object: nil)
+            }
+        }
+    }
+
+    var formattedOffset: String {
+        let v = cameraToBumperMeters
+        let hundredths = Int((v * 100).rounded())
+        if hundredths % 10 == 0 {
+            return String(format: "%.1fm", v)
+        }
+        return String(format: "%.2fm", v)
+    }
+
+    var summaryTitle: String {
+        if selectedPreset == .custom {
+            return "Tự nhập • \(formattedOffset)"
+        }
+        return "\(selectedPreset.rawValue) • \(formattedOffset)"
     }
 }

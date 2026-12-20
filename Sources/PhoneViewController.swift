@@ -234,7 +234,10 @@ enum TurnIntent {
 }
 
 enum LaneMarkingStyle {
+    case roadCasing
+    case bridgeEdge
     case solidRoadEdge
+    case rampEdge
     case solidYellowCenter
     case dashedYellowCenter
     case dashedWhiteLane
@@ -328,6 +331,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     private let drawerPoisSwitch = UISwitch()
     private let drawerTrafficSwitch = UISwitch()
     private let drawerLiveSwitch = UISwitch()
+    private let drawerVehicleBtn = UIButton(type: .system)
     private let drawerThemeControl = UISegmentedControl(items: ["Tự động", "Sáng", "Tối"])
 
     override func viewDidLoad() {
@@ -358,6 +362,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         applySavedTheme()
+        OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(around: mapView.centerCoordinate, cameraDistanceM: mapView.camera.centerCoordinateDistance)
     }
 
     deinit {
@@ -1022,7 +1027,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         titleLbl.textColor = AppTheme.textPrimary
 
         let verLbl = UILabel()
-        verLbl.text = "v1.5.3"
+        verLbl.text = "v1.5.5"
         verLbl.font = AppleFont.sf(13, weight: .regular)
         verLbl.textColor = AppTheme.textSecondary
 
@@ -1041,6 +1046,14 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         drawerThemeControl.selectedSegmentIndex = AppTheme.mode.rawValue
         drawerThemeControl.setTitleTextAttributes([.font: AppleFont.sf(13, weight: .medium)], for: .normal)
         drawerThemeControl.addTarget(self, action: #selector(themeChanged), for: .valueChanged)
+
+        let vehicleTitle = UILabel()
+        vehicleTitle.text = "Xe & khoảng cách camera"
+        vehicleTitle.font = AppleFont.sf(14, weight: .semibold)
+        vehicleTitle.textColor = AppTheme.textPrimary
+
+        styleDrawerVehicleButton()
+        drawerVehicleBtn.addTarget(self, action: #selector(openVehiclePicker), for: .touchUpInside)
 
         func makeSwitchRow(title: String, sw: UISwitch, tint: UIColor, isOn: Bool, action: Selector) -> UIStackView {
             let row = UIStackView()
@@ -1086,14 +1099,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         scroll.showsVerticalScrollIndicator = false
         drawerPanel.addSubview(scroll)
 
-        let stack = UIStackView(arrangedSubviews: [titleLbl, verLbl, drawerGpsLabel, drawerLaneInfoLabel, themeTitle, drawerThemeControl, aiRow, lanesRow, poisRow, trafficRow, liveRow, adasMenuBtn])
+        let stack = UIStackView(arrangedSubviews: [titleLbl, verLbl, drawerGpsLabel, drawerLaneInfoLabel, themeTitle, drawerThemeControl, vehicleTitle, drawerVehicleBtn, aiRow, lanesRow, poisRow, trafficRow, liveRow, adasMenuBtn])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
-        stack.spacing = 14
+        stack.spacing = 13
         stack.setCustomSpacing(3, after: titleLbl)
         stack.setCustomSpacing(4, after: drawerGpsLabel)
-        stack.setCustomSpacing(16, after: drawerLaneInfoLabel)
+        stack.setCustomSpacing(14, after: drawerLaneInfoLabel)
         stack.setCustomSpacing(8, after: themeTitle)
+        stack.setCustomSpacing(8, after: vehicleTitle)
         scroll.addSubview(stack)
 
         let leading = drawerPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: -310)
@@ -1120,6 +1134,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
             stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -20),
             stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -20),
             stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
+            drawerVehicleBtn.heightAnchor.constraint(equalToConstant: 42),
             adasMenuBtn.heightAnchor.constraint(equalToConstant: 46)
         ])
     }
@@ -1156,6 +1171,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         }
         drawerLiveSwitch.isOn = snap.liveActivityRunning
         drawerAiSwitch.isOn = snap.aiCameraActive
+        styleDrawerVehicleButton()
 
         if snap.aiCameraActive {
             aiCameraPip.update(with: snap)
@@ -1661,6 +1677,76 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         applySavedTheme()
     }
 
+    private func styleDrawerVehicleButton() {
+        var cfg = UIButton.Configuration.filled()
+        cfg.title = VehicleProfileStore.shared.summaryTitle
+        cfg.titleLineBreakMode = .byTruncatingTail
+        cfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 13.5, weight: .semibold, rounded: false)
+        cfg.image = UIImage(systemName: "car.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        cfg.imagePadding = 8
+        cfg.baseBackgroundColor = AppTheme.subtleBg
+        cfg.baseForegroundColor = AppTheme.textPrimary
+        cfg.cornerStyle = .medium
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
+        drawerVehicleBtn.configuration = cfg
+        drawerVehicleBtn.contentHorizontalAlignment = .leading
+        drawerVehicleBtn.layer.borderWidth = 1
+        drawerVehicleBtn.layer.borderColor = AppTheme.border.cgColor
+        drawerVehicleBtn.layer.cornerRadius = 12
+    }
+
+    @objc private func openVehiclePicker() {
+        let sheet = UIAlertController(
+            title: "Chọn mẫu xe (Cam kính lái → Cản trước)",
+            message: "Khoảng cách đầu xe dùng để trừ bù chính xác khoảng cách tới xe phía trước",
+            preferredStyle: .actionSheet
+        )
+        let current = VehicleProfileStore.shared.selectedPreset
+        for preset in VehiclePreset.allCases {
+            let mark = (preset == current && preset != .custom) ? " ✓" : ""
+            sheet.addAction(UIAlertAction(title: preset.specLabel + mark, style: .default) { [weak self] _ in
+                if preset == .custom {
+                    self?.promptCustomCameraOffset()
+                } else {
+                    VehicleProfileStore.shared.selectedPreset = preset
+                    self?.styleDrawerVehicleButton()
+                    self?.showToast("Đã chọn: \(VehicleProfileStore.shared.summaryTitle)")
+                }
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Hủy", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = drawerVehicleBtn
+            pop.sourceRect = drawerVehicleBtn.bounds
+        }
+        present(sheet, animated: true)
+    }
+
+    private func promptCustomCameraOffset() {
+        let alert = UIAlertController(
+            title: "Nhập khoảng cách Camera → Cản trước",
+            message: "Đo từ vị trí đặt iPhone/cam sau kính lái tới đầu cản trước (0.5 – 3.5 mét)",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.keyboardType = .decimalPad
+            tf.placeholder = "Ví dụ: 1.8"
+            tf.text = String(format: "%.2f", VehicleProfileStore.shared.cameraToBumperMeters)
+        }
+        alert.addAction(UIAlertAction(title: "Hủy", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Lưu", style: .default) { [weak self] _ in
+            let raw = (alert.textFields?.first?.text ?? "").replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let val = Double(raw), val >= 0.5, val <= 3.5 {
+                VehicleProfileStore.shared.cameraToBumperMeters = val
+                self?.styleDrawerVehicleButton()
+                self?.showToast("Đã lưu đầu xe: \(VehicleProfileStore.shared.formattedOffset)")
+            } else {
+                self?.showToast("Vui lòng nhập từ 0.5 đến 3.5 m")
+            }
+        })
+        present(alert, animated: true)
+    }
+
     @objc private func toggleLaneMarkingsOverlay() {
         AppTheme.showLaneMarkings = drawerLaneMarkingsSwitch.isOn
         syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: true)
@@ -1676,6 +1762,17 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         applyMapConfiguration()
     }
 
+    private func laneWidthMeters(for highwayType: String) -> Double {
+        switch highwayType {
+        case "motorway", "trunk": return 3.6
+        case "primary", "secondary": return 3.3
+        case "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link": return 3.1
+        case "tertiary": return 3.0
+        case "residential", "unclassified": return 2.7
+        default: return 2.4
+        }
+    }
+
     private func syncLaneMarkingOverlays(from roads: [OsmRoadGeometry], force: Bool) {
         let roadIds = roads.map { $0.id }
         if !force && roadIds == lastOsmRoadIds { return }
@@ -1688,32 +1785,43 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         guard AppTheme.showLaneMarkings, !roads.isEmpty else { return }
 
         var newOverlays: [LaneMarkingPolyline] = []
+        // Roads arrive pre-sorted by vertical layer (underpass -> ground -> overpass/bridge)
         for road in roads {
             guard road.coordinates.count >= 2 else { continue }
             let coords = road.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+            let laneCount = max(1, min(6, road.lanes))
+            let laneW = laneWidthMeters(for: road.highwayType)
+            let halfWidth = max(2.2, (Double(laneCount) * laneW) * 0.5)
+            let isRamp = road.highwayType.hasSuffix("_link")
+            let edgeStyle: LaneMarkingStyle = road.isBridge ? .bridgeEdge : (isRamp ? .rampEdge : .solidRoadEdge)
 
-            // Crisp road outer edge borders to clearly distinguish overlapping roads & multi-level intersections
-            let halfWidth = max(2.8, Double(max(2, road.lanes)) * 1.65)
-            newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -halfWidth, style: .solidRoadEdge))
-            newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: halfWidth, style: .solidRoadEdge))
+            // 1. Subtle dark road-edge casing underneath to visually slice overlapping roads & intersections cleanly
+            if road.isMajor || road.isBridge || road.highwayType == "tertiary" {
+                newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -halfWidth, style: .roadCasing))
+                newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: halfWidth, style: .roadCasing))
+            }
 
+            // 2. Crisp outer lane/curb edge borders (brighter cyan-white on bridges/overpasses & amber-white on ramps)
+            newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -halfWidth, style: edgeStyle))
+            newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: halfWidth, style: edgeStyle))
+
+            // 3. Detailed interior lane dividers & centerlines matching exact lane count
             if !road.isOneWay {
-                let centerPoly = makeLanePolyline(coords: coords, offsetMeters: 0.0, style: (road.isMajor || road.lanes >= 3) ? .solidYellowCenter : .dashedYellowCenter)
-                newOverlays.append(centerPoly)
-                if road.lanes >= 4 {
-                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -3.3, style: .dashedWhiteLane))
-                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 3.3, style: .dashedWhiteLane))
+                let centerStyle: LaneMarkingStyle = (road.isMajor || laneCount >= 4) ? .solidYellowCenter : .dashedYellowCenter
+                newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 0.0, style: centerStyle))
+                if laneCount >= 4 {
+                    let perSide = laneCount / 2
+                    for k in 1..<perSide {
+                        let off = Double(k) * laneW
+                        newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -off, style: .dashedWhiteLane))
+                        newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: off, style: .dashedWhiteLane))
+                    }
                 }
-            } else {
-                if road.lanes == 2 {
-                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 0.0, style: .dashedWhiteLane))
-                } else if road.lanes == 3 {
-                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -1.8, style: .dashedWhiteLane))
-                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 1.8, style: .dashedWhiteLane))
-                } else if road.lanes >= 4 {
-                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -3.3, style: .dashedWhiteLane))
-                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 0.0, style: .dashedWhiteLane))
-                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 3.3, style: .dashedWhiteLane))
+            } else if laneCount >= 2 {
+                // Draw every exact lane boundary inside one-way multi-lane roads & split ramps
+                for idx in 1..<laneCount {
+                    let off = (Double(idx) - Double(laneCount) * 0.5) * laneW
+                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: off, style: .dashedWhiteLane))
                 }
             }
         }
@@ -1722,36 +1830,71 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         if !laneMarkingOverlays.isEmpty {
             mapView.addOverlays(laneMarkingOverlays, level: .aboveRoads)
         }
-        // Keep active navigation route rendered above lane markings
+        // Keep active navigation route rendered on top of all lane markings
         if let routePoly = activeRoutePolyline {
             mapView.removeOverlay(routePoly)
             mapView.addOverlay(routePoly, level: .aboveRoads)
         }
     }
 
+    /// Angle-bisector miter-clamped polyline offset so sharp curves, turn ramps & intersections never pinch or spike.
     private func makeLanePolyline(coords: [CLLocationCoordinate2D], offsetMeters: Double, style: LaneMarkingStyle) -> LaneMarkingPolyline {
         var shifted: [CLLocationCoordinate2D]
-        if abs(offsetMeters) < 0.05 {
+        if abs(offsetMeters) < 0.05 || coords.count < 2 {
             shifted = coords
         } else {
             shifted = []
             shifted.reserveCapacity(coords.count)
             for i in 0..<coords.count {
-                let prev = coords[max(0, i - 1)]
-                let next = coords[min(coords.count - 1, i + 1)]
-                let cosLat = max(0.2, cos(coords[i].latitude * .pi / 180.0))
-                let dx = (next.longitude - prev.longitude) * 111320.0 * cosLat
-                let dy = (next.latitude - prev.latitude) * 111320.0
-                let len = hypot(dx, dy)
-                if len < 0.01 {
-                    shifted.append(coords[i])
+                let c = coords[i]
+                let cosLat = max(0.2, cos(c.latitude * .pi / 180.0))
+
+                var nx: Double = 0
+                var ny: Double = 0
+
+                if i == 0 {
+                    let dx = (coords[1].longitude - c.longitude) * 111320.0 * cosLat
+                    let dy = (coords[1].latitude - c.latitude) * 111320.0
+                    let len = hypot(dx, dy)
+                    if len > 0.01 { nx = dy / len; ny = -dx / len }
+                } else if i == coords.count - 1 {
+                    let dx = (c.longitude - coords[i - 1].longitude) * 111320.0 * cosLat
+                    let dy = (c.latitude - coords[i - 1].latitude) * 111320.0
+                    let len = hypot(dx, dy)
+                    if len > 0.01 { nx = dy / len; ny = -dx / len }
                 } else {
-                    let nx = dy / len
-                    let ny = -dx / len
-                    let lat = coords[i].latitude + (ny * offsetMeters) / 111320.0
-                    let lon = coords[i].longitude + (nx * offsetMeters) / (111320.0 * cosLat)
-                    shifted.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                    let dx1 = (c.longitude - coords[i - 1].longitude) * 111320.0 * cosLat
+                    let dy1 = (c.latitude - coords[i - 1].latitude) * 111320.0
+                    let dx2 = (coords[i + 1].longitude - c.longitude) * 111320.0 * cosLat
+                    let dy2 = (coords[i + 1].latitude - c.latitude) * 111320.0
+                    let l1 = hypot(dx1, dy1)
+                    let l2 = hypot(dx2, dy2)
+                    if l1 > 0.01 && l2 > 0.01 {
+                        let n1x = dy1 / l1, n1y = -dx1 / l1
+                        let n2x = dy2 / l2, n2y = -dx2 / l2
+                        let bx = n1x + n2x
+                        let by = n1y + n2y
+                        let blen = hypot(bx, by)
+                        if blen > 0.01 {
+                            let mx = bx / blen
+                            let my = by / blen
+                            let dot = max(0.54, mx * n1x + my * n1y) // clamp miter scale <= ~1.85x
+                            let scale = min(1.85, 1.0 / dot)
+                            nx = mx * scale
+                            ny = my * scale
+                        } else {
+                            nx = n1x; ny = n1y
+                        }
+                    } else if l1 > 0.01 {
+                        nx = dy1 / l1; ny = -dx1 / l1
+                    } else if l2 > 0.01 {
+                        nx = dy2 / l2; ny = -dx2 / l2
+                    }
                 }
+
+                let lat = c.latitude + (ny * offsetMeters) / 111320.0
+                let lon = c.longitude + (nx * offsetMeters) / (111320.0 * cosLat)
+                shifted.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
             }
         }
         let poly = LaneMarkingPolyline(coordinates: &shifted, count: shifted.count)
@@ -1788,6 +1931,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     }
 
     // MARK: - MKMapViewDelegate
+    func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+        if AppTheme.showLaneMarkings && !isAdasMode {
+            OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(
+                around: mapView.centerCoordinate,
+                cameraDistanceM: mapView.camera.centerCoordinateDistance
+            )
+        }
+    }
+
     func mapView(_ mapView: MKMapView, didChange mode: MKUserTrackingMode, animated: Bool) {
         let active = (mode == .follow || mode == .followWithHeading)
         recenterBtn.backgroundColor = active
@@ -1798,13 +1950,31 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         if let lanePoly = overlay as? LaneMarkingPolyline {
             let renderer = MKPolylineRenderer(polyline: lanePoly)
             renderer.lineJoin = .round
+            let isDark = traitCollection.userInterfaceStyle == .dark
             switch lanePoly.style {
-            case .solidRoadEdge:
-                let isDark = traitCollection.userInterfaceStyle == .dark
+            case .roadCasing:
                 renderer.strokeColor = isDark
-                    ? UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.62)
-                    : UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 0.52)
-                renderer.lineWidth = 1.6
+                    ? UIColor(red: 6/255, green: 10/255, blue: 18/255, alpha: 0.88)
+                    : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.82)
+                renderer.lineWidth = 4.2
+                renderer.lineCap = .round
+            case .bridgeEdge:
+                renderer.strokeColor = isDark
+                    ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.96)
+                    : UIColor(red: 2/255, green: 132/255, blue: 199/255, alpha: 0.92)
+                renderer.lineWidth = 2.2
+                renderer.lineCap = .round
+            case .rampEdge:
+                renderer.strokeColor = isDark
+                    ? UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 0.90)
+                    : UIColor(red: 217/255, green: 119/255, blue: 6/255, alpha: 0.86)
+                renderer.lineWidth = 1.9
+                renderer.lineCap = .round
+            case .solidRoadEdge:
+                renderer.strokeColor = isDark
+                    ? UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.86)
+                    : UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 0.78)
+                renderer.lineWidth = 1.7
                 renderer.lineCap = .round
             case .solidYellowCenter:
                 renderer.strokeColor = UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 0.88)
