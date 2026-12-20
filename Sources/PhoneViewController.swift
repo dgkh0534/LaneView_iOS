@@ -482,6 +482,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let altRoutesStack = UIStackView()
     private var routeBannerHeightConstraint: NSLayoutConstraint?
     private let routeModeDivider = UIView()
+    private let chipRow = UIStackView()
     private let homeChip = UIButton(type: .system)
     private let workChip = UIButton(type: .system)
     private let addChip = UIButton(type: .system)
@@ -1065,7 +1066,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         } else {
             turnDistLabel.text = "\(distM) m"
         }
-        turnRoadLabel.text = instructions
+        turnRoadLabel.text = localizeNavigationTextToVietnamese(instructions)
 
         // Rebuild Intersection Lane Arrows Row
         laneArrowsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -1308,6 +1309,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         routeBanner.layer.cornerRadius = 18
         routeBanner.layer.borderWidth = 1
         routeBanner.layer.borderColor = AppTheme.border.withAlphaComponent(0.65).cgColor
+        routeBanner.clipsToBounds = true
         routeBanner.isHidden = true
 
         routeTextContainer.translatesAutoresizingMaskIntoConstraints = false
@@ -1418,7 +1420,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         configureChip(addChip, title: "Mới", symbol: "plus", iconColor: AppTheme.accentCyan)
         addChip.addTarget(self, action: #selector(openSearch), for: .touchUpInside)
 
-        let chipRow = UIStackView(arrangedSubviews: [homeChip, workChip, addChip])
+        chipRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        [homeChip, workChip, addChip].forEach { chipRow.addArrangedSubview($0) }
         chipRow.translatesAutoresizingMaskIntoConstraints = false
         chipRow.axis = .horizontal
         chipRow.spacing = 8
@@ -1428,6 +1431,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         sheetStack.translatesAutoresizingMaskIntoConstraints = false
         sheetStack.axis = .vertical
         sheetStack.spacing = 12
+        sheetStack.setContentCompressionResistancePriority(.required, for: .vertical)
+        sheetStack.setContentHuggingPriority(.required, for: .vertical)
         sheetClipContainer.addSubview(sheetStack)
 
         // Waze-style "Gần đây" recent destinations section below shortcuts
@@ -1466,7 +1471,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         alertBtnBottomConstraint = abBottom
 
         let rbHeight = routeBanner.heightAnchor.constraint(equalToConstant: 104)
-        rbHeight.priority = UILayoutPriority(999)
+        rbHeight.priority = .required
         routeBannerHeightConstraint = rbHeight
 
         NSLayoutConstraint.activate([
@@ -1556,7 +1561,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             recentSectionContainer.topAnchor.constraint(equalTo: sheetStack.bottomAnchor, constant: 14),
             recentSectionContainer.leadingAnchor.constraint(equalTo: sheetClipContainer.leadingAnchor),
             recentSectionContainer.trailingAnchor.constraint(equalTo: sheetClipContainer.trailingAnchor),
-            recentSectionContainer.bottomAnchor.constraint(equalTo: sheetClipContainer.bottomAnchor),
 
             recentHeaderLabel.topAnchor.constraint(equalTo: recentSectionContainer.topAnchor),
             recentHeaderLabel.leadingAnchor.constraint(equalTo: recentSectionContainer.leadingAnchor, constant: 18),
@@ -1567,6 +1571,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             recentTableView.trailingAnchor.constraint(equalTo: recentSectionContainer.trailingAnchor),
             recentTableView.bottomAnchor.constraint(equalTo: recentSectionContainer.bottomAnchor)
         ])
+        // Lower priority so collapsing the sheet clips below searchTriggerBtn instead of crushing sheetStack
+        let recBottom = recentSectionContainer.bottomAnchor.constraint(equalTo: sheetClipContainer.bottomAnchor)
+        recBottom.priority = UILayoutPriority(250)
+        recBottom.isActive = true
     }
 
     private func configureChip(_ btn: UIButton, title: String, symbol: String, iconColor: UIColor) {
@@ -1774,7 +1782,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }
             if speed >= limit + 4 && now.timeIntervalSince(lastOverspeedVoiceTime) >= 16.0 {
                 lastOverspeedVoiceTime = now
-                speakVietnamese("Bạn đang vượt quá tốc độ cho phép \(limit) ki lô mét giờ")
+                speakVietnamese("Quá tốc độ. Giới hạn \(limit) ki lô mét trên giờ")
             }
         }
 
@@ -1865,7 +1873,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                 showToast("Camera phạt nguội phía trước ~\(camDist)m")
                 if !isAudioMuted {
                     AudioServicesPlaySystemSound(1054)
-                    speakVietnamese("Phía trước \(camDist) mét có camera phạt nguội, tốc độ tối đa \(limit) ki lô mét giờ")
+                    speakVietnamese("Phía trước \(camDist) mét có camera tốc độ, tối đa \(limit) ki lô mét trên giờ")
                 }
             }
         }
@@ -2072,7 +2080,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let totalH = max(view.bounds.height, 667)
 
         // Mức 1 (Collapsed): Grabber (22) + gap (2) + Search Bar (46) + balanced bottom bezel fit
-        let bottomFit = max(14, safeBottom - 10)
+        let bottomFit = max(16, safeBottom - 6)
         let collapsedH = 22 + 2 + 46 + bottomFit
 
         // Mức 2 (Medium): Search + (RouteBanner if visible) + Shortcuts + peek of "Gần đây" like Waze
@@ -2119,9 +2127,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         sheetBackdropView.alpha = expandProgress
         sheetBackdropView.isUserInteractionEnabled = expandProgress > 0.15
 
-        // Fade recents cleanly when tucking down to search-bar-only collapsed state
+        // Fade routeBanner, chipRow & recents cleanly when tucking down to search-bar-only collapsed state
         let revealProgress = max(0, min(1, (height - collapsedH) / max(1, mediumH - collapsedH)))
         recentSectionContainer.alpha = revealProgress
+        chipRow.alpha = revealProgress
+        routeBanner.alpha = routeBanner.isHidden ? 0 : revealProgress
 
         // Keep map center balanced above the sheet
         mapView.layoutMargins = UIEdgeInsets(top: 12, left: 0, bottom: clampedHudH, right: 0)
@@ -2134,6 +2144,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let targetH = sheetDetentHeight(for: detent)
         bottomSheetHeightConstraint?.constant = targetH
         recentTableView.isScrollEnabled = (detent == .expanded)
+        chipRow.isUserInteractionEnabled = (detent != .collapsed)
+        routeBanner.isUserInteractionEnabled = (detent != .collapsed)
         if detent != .expanded && recentTableView.contentOffset.y > 0 {
             recentTableView.setContentOffset(.zero, animated: animated)
         }
@@ -2617,8 +2629,101 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         return minDist
     }
 
+    private func bestVietnameseVoice() -> AVSpeechSynthesisVoice? {
+        let viVoices = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.lowercased().hasPrefix("vi")
+        }
+        // Prefer Premium > Enhanced > Default so Vietnamese tones sound natural and clear
+        if let best = viVoices.sorted(by: { $0.quality.rawValue > $1.quality.rawValue }).first {
+            return best
+        }
+        return AVSpeechSynthesisVoice(language: "vi-VN")
+    }
+
+    private func localizeNavigationTextToVietnamese(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+
+        // Common Apple MKDirections English phrases -> natural Vietnamese
+        let phraseRules: [(String, String)] = [
+            ("Make a U-turn", "Quay đầu"),
+            ("make a U-turn", "quay đầu"),
+            ("Make a sharp left", "Rẽ gắt sang trái"),
+            ("Make a sharp right", "Rẽ gắt sang phải"),
+            ("Take a sharp left", "Rẽ gắt sang trái"),
+            ("Take a sharp right", "Rẽ gắt sang phải"),
+            ("Turn sharp left", "Rẽ gắt sang trái"),
+            ("Turn sharp right", "Rẽ gắt sang phải"),
+            ("Turn slight left", "Chếch sang trái"),
+            ("Turn slight right", "Chếch sang phải"),
+            ("Slight left", "Chếch sang trái"),
+            ("Slight right", "Chếch sang phải"),
+            ("Sharp left", "Rẽ gắt sang trái"),
+            ("Sharp right", "Rẽ gắt sang phải"),
+            ("Turn left", "Rẽ trái"),
+            ("Turn right", "Rẽ phải"),
+            ("Keep left", "Đi về bên trái"),
+            ("Keep right", "Đi về bên phải"),
+            ("Merge onto", "Nhập vào"),
+            ("Merge", "Nhập làn"),
+            ("Continue straight on", "Đi thẳng theo"),
+            ("Continue straight", "Đi thẳng"),
+            ("Continue on", "Tiếp tục theo"),
+            ("Continue", "Tiếp tục"),
+            ("Head north on", "Đi về phía bắc theo"),
+            ("Head south on", "Đi về phía nam theo"),
+            ("Head east on", "Đi về phía đông theo"),
+            ("Head west on", "Đi về phía tây theo"),
+            ("Head toward", "Đi về hướng"),
+            ("Head", "Đi theo hướng"),
+            ("Enter the roundabout", "Đi vào vòng xuyến"),
+            ("At the roundabout", "Tại vòng xuyến"),
+            ("Take the 1st exit", "rẽ ra lối thứ nhất"),
+            ("Take the 2nd exit", "rẽ ra lối thứ hai"),
+            ("Take the 3rd exit", "rẽ ra lối thứ ba"),
+            ("Take the 4th exit", "rẽ ra lối thứ tư"),
+            ("Take the exit", "đi vào lối ra"),
+            ("take the 1st exit", "rẽ ra lối thứ nhất"),
+            ("take the 2nd exit", "rẽ ra lối thứ hai"),
+            ("take the 3rd exit", "rẽ ra lối thứ ba"),
+            ("take the 4th exit", "rẽ ra lối thứ tư"),
+            ("take the exit", "đi vào lối ra"),
+            ("Your destination is on the left", "Điểm đến nằm bên trái"),
+            ("Your destination is on the right", "Điểm đến nằm bên phải"),
+            ("The destination is on the left", "Điểm đến nằm bên trái"),
+            ("The destination is on the right", "Điểm đến nằm bên phải"),
+            ("You have arrived", "Bạn đã đến nơi"),
+            ("Arrive at", "Đến"),
+            (" onto ", " vào "),
+            (" toward ", " về hướng "),
+            (" on the left", " bên trái"),
+            (" on the right", " bên phải"),
+            (" Street", ""),
+            (" St.", ""),
+            (" Road", ""),
+            (" Rd.", ""),
+            (" Alley", " Hẻm"),
+            (" Boulevard", ""),
+            (" QL.", " Quốc lộ "),
+            (" ĐT.", " Đường tỉnh "),
+            (" TP.", " Thành phố "),
+            (" P.", " Phường "),
+            (" Q.", " Quận "),
+            (" Đ.", " Đường ")
+        ]
+        for (en, vi) in phraseRules {
+            s = s.replacingOccurrences(of: en, with: vi)
+        }
+        s = s.replacingOccurrences(of: "km/h", with: "ki lô mét trên giờ")
+        s = s.replacingOccurrences(of: "  ", with: " ")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func speakVietnamese(_ text: String) {
         guard !isAudioMuted else { return }
+        let cleanText = localizeNavigationTextToVietnamese(text)
+        guard !cleanText.isEmpty else { return }
+
         let audioSession = AVAudioSession.sharedInstance()
         try? audioSession.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])
         try? audioSession.setActive(true, options: [])
@@ -2626,9 +2731,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         if speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
         }
-        let utt = AVSpeechUtterance(string: text)
-        utt.voice = AVSpeechSynthesisVoice(language: "vi-VN")
-        utt.rate = 0.50
+        let utt = AVSpeechUtterance(string: cleanText)
+        utt.voice = bestVietnameseVoice()
+        utt.rate = 0.46
+        utt.pitchMultiplier = 1.0
+        utt.volume = 1.0
+        utt.preUtteranceDelay = 0.04
+        utt.postUtteranceDelay = 0.08
         speechSynthesizer.speak(utt)
     }
 
