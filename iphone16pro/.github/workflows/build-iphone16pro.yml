@@ -1,4 +1,4 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ IPA)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v1.3.0)
 
 on:
   workflow_dispatch:
@@ -13,23 +13,20 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Show Xcode & SDK version
+      - name: Clone repo (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
+          rm -rf ./* ./.[!.]* 2>/dev/null || true
+          git clone --branch main --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode Project
-        run: xcodegen generate
-
       - name: Build Release App for iPhone 16 Pro (iOS 18.0+)
         run: |
           set -o pipefail
+          xcodegen generate
           xcodebuild \
             -project LaneViewPro.xcodeproj \
             -scheme LaneViewPro \
@@ -41,38 +38,34 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             build 2>&1 | tee build.log
 
-      - name: Package Sideload IPA (AltStore / SideStore / Sideloadly) & CarPlay-Cert IPA
+      - name: Package Sideload & CarPlay-Cert IPAs
         run: |
-          # 1. Clean Sideload IPA (compatible with Free Apple ID via AltStore / SideStore / Sideloadly)
-          rm -rf Payload
-          mkdir -p Payload
+          rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry LaneView-iPhone16Pro-v1.1.0-Sideload.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v1.3.0-Sideload.ipa Payload
 
-          # 2. CarPlay-Entitlement IPA (for paid CarPlay-enabled signing certificate)
-          rm -rf Payload
-          mkdir -p Payload
+          rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry LaneView-iPhone16Pro-v1.1.0-CarPlayCert.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v1.3.0-CarPlayCert.ipa Payload
 
-          ls -lh LaneView-iPhone16Pro-v1.1.0-*.ipa
+          ls -lh LaneView-iPhone16Pro-v1.3.0-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v1.1.0-IPAs
-          path: LaneView-iPhone16Pro-v1.1.0-*.ipa
+          name: LaneView-iPhone16Pro-v1.3.0-IPAs
+          path: LaneView-iPhone16Pro-v1.3.0-*.ipa
           retention-days: 30
 
-      - name: Publish IPAs to GitHub Release (1-Click Download)
+      - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0-iphone16pro
-          name: LaneView iPhone 16 Pro v1.1.0 (iOS 18+ CarPlay + Dynamic Island)
+          tag_name: v1.3.0-iphone16pro
+          name: LaneView iPhone 16 Pro v1.3.0 (Waze 3D Map + Alerts + Search + CarPlay + Dynamic Island)
           files: |
-            LaneView-iPhone16Pro-v1.1.0-Sideload.ipa
-            LaneView-iPhone16Pro-v1.1.0-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v1.3.0-Sideload.ipa
+            LaneView-iPhone16Pro-v1.3.0-CarPlayCert.ipa
           draft: false
           prerelease: false
 

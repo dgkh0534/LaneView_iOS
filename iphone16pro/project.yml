@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.3.0"
+    CURRENT_PROJECT_VERSION: "4"
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
@@ -30,9 +30,12 @@ targets:
         CFBundleName: LaneView
         UILaunchScreen: {}
         NSSupportsLiveActivities: true
+        LSApplicationQueriesSchemes:
+          - waze
+          - comgooglemaps
         UIBackgroundModes:
           - location
-        NSLocationWhenInUseUsageDescription: Sử dụng GPS để hiển thị tốc độ hiện tại và khoảng cách an toàn tối thiểu.
+        NSLocationWhenInUseUsageDescription: Sử dụng GPS để định vị, tìm điểm đến và hiển thị tốc độ + khoảng cách tối thiểu.
         NSLocationAlwaysAndWhenInUseUsageDescription: Sử dụng GPS nền để duy trì tốc độ và khoảng cách tối thiểu trên CarPlay và Dynamic Island.
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -62,6 +65,7 @@ targets:
         embed: true
       - sdk: CarPlay.framework
       - sdk: CoreLocation.framework
+      - sdk: MapKit.framework
       - sdk: ActivityKit.framework
 
   LaneViewLiveWidget:
