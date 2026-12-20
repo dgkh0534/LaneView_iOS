@@ -1,10 +1,9 @@
 import Foundation
 import CoreLocation
 
-/// Live OpenStreetMap (Overpass API) Road Metadata Engine for Vietnam.
-/// Fetches real road `lanes`, `maxspeed`, `turn:lanes`, `highway=speed_camera`,
-/// and `highway=traffic_signals` around the user's live GPS position with smart
-/// spatial/time throttling and automatic failover.
+/// Live OpenStreetMap (Overpass API) Road Metadata & Lane-Geometry Engine for Vietnam.
+/// Fetches real road `lanes`, `maxspeed`, `turn:lanes`, road centerline geometries (for solid/dashed
+/// lane-marking overlays), `highway=speed_camera`, and `highway=traffic_signals` around live GPS.
 final class OsmRoadDataEngine {
 
     static let shared = OsmRoadDataEngine()
@@ -21,14 +20,13 @@ final class OsmRoadDataEngine {
 
     private init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 8
-        cfg.timeoutIntervalForResource = 10
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.4.2 (iOS)"]
+        cfg.timeoutIntervalForRequest = 9
+        cfg.timeoutIntervalForResource = 12
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.0 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
     func updateIfNeeded(for location: CLLocation) {
-        // Also compute proximity to cached speed cameras immediately on every GPS update
         updateNearbyCameraDistance(from: location)
 
         let now = Date()
@@ -36,7 +34,7 @@ final class OsmRoadDataEngine {
         if let prev = lastQueryLocation {
             let moved = location.distance(from: prev)
             let elapsed = now.timeIntervalSince(lastQueryTime)
-            if moved < 110 && elapsed < 18 {
+            if moved < 120 && elapsed < 20 {
                 return
             }
         }
@@ -70,16 +68,17 @@ final class OsmRoadDataEngine {
         let lat = String(format: "%.6f", coord.latitude)
         let lon = String(format: "%.6f", coord.longitude)
 
-        // Compact Overpass QL query: road ways within 40m + speed cameras & traffic lights within 600m
+        // Overpass QL: current road ways (45m) + major roads for lane markings (240m) + cameras & lights
         let ql = """
-        [out:json][timeout:7];
+        [out:json][timeout:8];
         (
-          way(around:40,\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian"];
+          way(around:45,\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|service"];
+          way(around:240,\(lat),\(lon))["highway"~"^(motorway|trunk|primary|secondary|tertiary)$"];
           node(around:600,\(lat),\(lon))["highway"="speed_camera"];
           node(around:600,\(lat),\(lon))["enforcement"="maxspeed"];
           node(around:450,\(lat),\(lon))["highway"="traffic_signals"];
         );
-        out tags center;
+        out tags geom;
         """
 
         let urlStr = endpoints[endpointIndex % endpoints.count]
@@ -115,12 +114,13 @@ final class OsmRoadDataEngine {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let elements = root["elements"] as? [[String: Any]] else { return }
 
-        var bestWayPriority = -1
+        var bestWayScore = -Double.infinity
         var roadName: String? = nil
         var parsedLanes: Int? = nil
         var parsedMaxSpeed: Int? = nil
         var parsedTurnLanes: [String] = []
 
+        var roadGeoms: [(OsmRoadGeometry, Double)] = []
         var cameras: [OsmCameraNode] = []
         var signals: [(OsmCameraNode, Double)] = []
         let userLoc = CLLocation(latitude: userCoord.latitude, longitude: userCoord.longitude)
@@ -129,36 +129,75 @@ final class OsmRoadDataEngine {
             guard let type = el["type"] as? String,
                   let tags = el["tags"] as? [String: Any] else { continue }
 
-            if type == "way" {
+            if type == "way", let wayId = el["id"] as? Int64 {
                 let hw = (tags["highway"] as? String ?? "").lowercased()
-                let prio = highwayPriority(hw)
-                if prio > bestWayPriority {
-                    bestWayPriority = prio
-                    if let name = tags["name"] as? String, !name.isEmpty {
-                        roadName = name
-                    }
-                    // Parse real lane count
-                    let isOneWay = (tags["oneway"] as? String)?.lowercased() == "yes"
-                    if let lf = tags["lanes:forward"] as? String, let n = Int(lf), n > 0 {
-                        parsedLanes = n
-                    } else if let lStr = tags["lanes"] as? String, let n = Int(lStr), n > 0 {
-                        parsedLanes = (!isOneWay && n >= 4) ? max(2, n / 2) : n
-                    } else {
-                        parsedLanes = defaultLanesForHighway(hw)
-                    }
+                let isOneWay = (tags["oneway"] as? String)?.lowercased() == "yes"
+                let isMajor = (hw == "motorway" || hw == "trunk" || hw == "primary" || hw == "secondary")
 
-                    // Parse real maxspeed tag
-                    if let msStr = tags["maxspeed"] as? String {
-                        let digits = msStr.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
-                        if let spd = Int(digits), spd >= 20 && spd <= 130 {
-                            parsedMaxSpeed = spd
+                // Parse lane count
+                let wayLanes: Int
+                if let lf = tags["lanes:forward"] as? String, let n = Int(lf), n > 0 {
+                    wayLanes = max(2, min(4, n))
+                } else if let lStr = tags["lanes"] as? String, let n = Int(lStr), n > 0 {
+                    wayLanes = max(2, min(4, (!isOneWay && n >= 4) ? n / 2 : n))
+                } else {
+                    wayLanes = defaultLanesForHighway(hw)
+                }
+
+                // Extract geometry and compute minimum distance to user
+                var coords: [OsmCoord] = []
+                var minDist = Double.greatestFiniteMagnitude
+                if let geomArr = el["geometry"] as? [[String: Any]] {
+                    for pt in geomArr {
+                        if let pLat = pt["lat"] as? Double, let pLon = pt["lon"] as? Double {
+                            coords.append(OsmCoord(latitude: pLat, longitude: pLon))
+                            let d = userLoc.distance(from: CLLocation(latitude: pLat, longitude: pLon))
+                            if d < minDist { minDist = d }
                         }
                     }
+                }
 
-                    // Parse real turn:lanes tag
-                    let tlRaw = (tags["turn:lanes:forward"] as? String) ?? (tags["turn:lanes"] as? String)
-                    if let tl = tlRaw, !tl.isEmpty {
-                        parsedTurnLanes = tl.split(separator: "|", omittingEmptySubsequences: false).map { String($0) }
+                // Add road geometry for lane-marking overlay (major roads or current road within 50m)
+                if coords.count >= 2 && (isMajor || hw == "tertiary" || minDist <= 50.0) {
+                    let simplified = simplifyCoords(coords, maxPoints: 36)
+                    let totalLanesForOverlay: Int
+                    if let lStr = tags["lanes"] as? String, let n = Int(lStr), n > 0 {
+                        totalLanesForOverlay = max(2, min(6, n))
+                    } else {
+                        totalLanesForOverlay = isOneWay ? wayLanes : max(2, wayLanes * 2)
+                    }
+                    let geom = OsmRoadGeometry(
+                        id: wayId,
+                        coordinates: simplified,
+                        lanes: totalLanesForOverlay,
+                        isOneWay: isOneWay,
+                        isMajor: isMajor
+                    )
+                    roadGeoms.append((geom, minDist))
+                }
+
+                // Only use ways within 48m of the user for current-road metadata
+                if minDist <= 48.0 {
+                    let prio = Double(highwayPriority(hw))
+                    let score = prio * 10.0 - minDist * 0.5
+                    if score > bestWayScore {
+                        bestWayScore = score
+                        if let name = tags["name"] as? String, !name.isEmpty {
+                            roadName = name
+                        }
+                        parsedLanes = wayLanes
+
+                        if let msStr = tags["maxspeed"] as? String {
+                            let digits = msStr.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+                            if let spd = Int(digits), spd >= 20 && spd <= 130 {
+                                parsedMaxSpeed = spd
+                            }
+                        }
+
+                        let tlRaw = (tags["turn:lanes:forward"] as? String) ?? (tags["turn:lanes"] as? String)
+                        if let tl = tlRaw, !tl.isEmpty {
+                            parsedTurnLanes = tl.split(separator: "|", omittingEmptySubsequences: false).map { String($0) }
+                        }
                     }
                 }
             } else if type == "node",
@@ -180,13 +219,15 @@ final class OsmRoadDataEngine {
             }
         }
 
-        // Keep all speed cameras + nearest 8 traffic signals so map stays crisp and uncluttered
+        // Keep nearest 22 road geometries + all speed cameras + nearest 8 traffic signals
+        let topGeoms = roadGeoms.sorted { $0.1 < $1.1 }.prefix(22).map { $0.0 }
         let nearestSignals = signals.sorted { $0.1 < $1.1 }.prefix(8).map { $0.0 }
         let combinedNodes = cameras + nearestSignals
 
         TelemetryStore.shared.update { snap in
             snap.osmDataReady = true
             snap.osmNodes = combinedNodes
+            snap.osmRoadGeometries = Array(topGeoms)
             if let rn = roadName {
                 snap.currentRoadName = rn
             }
@@ -202,6 +243,18 @@ final class OsmRoadDataEngine {
                 snap.speedLimitSource = "OSM"
             }
         }
+    }
+
+    private func simplifyCoords(_ coords: [OsmCoord], maxPoints: Int) -> [OsmCoord] {
+        guard coords.count > maxPoints, maxPoints >= 2 else { return coords }
+        let step = Double(coords.count - 1) / Double(maxPoints - 1)
+        var result: [OsmCoord] = []
+        result.reserveCapacity(maxPoints)
+        for i in 0..<maxPoints {
+            let idx = min(coords.count - 1, Int((Double(i) * step).rounded()))
+            result.append(coords[idx])
+        }
+        return result
     }
 
     private func highwayPriority(_ hw: String) -> Int {

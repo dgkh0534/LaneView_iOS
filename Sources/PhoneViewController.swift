@@ -47,7 +47,9 @@ enum AppThemeMode: Int {
 
 enum AppTheme {
     private static let modeKey = "lv132_theme_mode"
-    private static let trafficKey = "lv132_show_traffic"
+    private static let trafficKey = "lv150_show_traffic"
+    private static let laneMarkingsKey = "lv150_show_lane_markings"
+    private static let drivingPoisKey = "lv150_show_driving_pois"
 
     static var mode: AppThemeMode {
         get { AppThemeMode(rawValue: UserDefaults.standard.integer(forKey: modeKey)) ?? .auto }
@@ -57,6 +59,22 @@ enum AppTheme {
     static var showTraffic: Bool {
         get { UserDefaults.standard.bool(forKey: trafficKey) }
         set { UserDefaults.standard.set(newValue, forKey: trafficKey) }
+    }
+
+    static var showLaneMarkings: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: laneMarkingsKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: laneMarkingsKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: laneMarkingsKey) }
+    }
+
+    static var showDrivingPOIs: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: drivingPoisKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: drivingPoisKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: drivingPoisKey) }
     }
 
     static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
@@ -214,7 +232,17 @@ enum TurnIntent {
     case uTurn
 }
 
-// MARK: - Main Phone ViewController (v1.3.2 — Apple SF Pro, Auto Lanes, Intersection Lane Guidance, Smooth Nav)
+enum LaneMarkingStyle {
+    case solidYellowCenter
+    case dashedYellowCenter
+    case dashedWhiteLane
+}
+
+final class LaneMarkingPolyline: MKPolyline {
+    var style: LaneMarkingStyle = .dashedWhiteLane
+}
+
+// MARK: - Main Phone ViewController (v1.5.0 — OSM Lane Markings, Driving POIs, Hybrid VN Search)
 final class PhoneViewController: UIViewController, MKMapViewDelegate {
 
     private let mapView = MKMapView()
@@ -225,13 +253,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     private var hasCenteredOnRealGPS = false
     private var lastOverspeedBeepTime: Date = .distantPast
     private var lastOsmNodeIds: [Int64] = []
+    private var lastOsmRoadIds: [Int64] = []
     private var osmAnnotations: [RoadAlertAnnotation] = []
+    private var laneMarkingOverlays: [LaneMarkingPolyline] = []
     private var lastCameraAlertTime: Date = .distantPast
 
     private var is3DMode = true
     private var isAudioMuted = false
     private var activeDestination: SavedPlaceItem?
     private var activeRoute: MKRoute?
+    private var activeRoutePolyline: MKPolyline?
     private var currentDestAnnotation: DestinationAnnotation?
 
     // Floating Top Controls
@@ -284,6 +315,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     private let drawerGpsLabel = UILabel()
     private let drawerLaneInfoLabel = UILabel()
     private let drawerAiSwitch = UISwitch()
+    private let drawerLaneMarkingsSwitch = UISwitch()
+    private let drawerPoisSwitch = UISwitch()
     private let drawerTrafficSwitch = UISwitch()
     private let drawerLiveSwitch = UISwitch()
     private let drawerThemeControl = UISegmentedControl(items: ["Tự động", "Sáng", "Tối"])
@@ -378,7 +411,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     private func applyMapConfiguration() {
         let config = MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: .default)
         config.showsTraffic = AppTheme.showTraffic
-        config.pointOfInterestFilter = .excludingAll
+        if AppTheme.showDrivingPOIs {
+            config.pointOfInterestFilter = MKPointOfInterestFilter(including: [
+                .gasStation, .parking, .hospital, .pharmacy, .bank, .atm,
+                .restaurant, .cafe, .hotel, .school, .university, .store,
+                .publicTransport, .foodMarket
+            ])
+        } else {
+            config.pointOfInterestFilter = .excludingAll
+        }
         mapView.preferredConfiguration = config
     }
 
@@ -955,7 +996,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         titleLbl.textColor = AppTheme.textPrimary
 
         let verLbl = UILabel()
-        verLbl.text = "v1.4.2 • OpenStreetMap & AI Vision"
+        verLbl.text = "v1.5.0 • Hybrid VN Search & OSM Lanes"
         verLbl.font = AppleFont.sf(13, weight: .regular)
         verLbl.textColor = AppTheme.textSecondary
 
@@ -975,42 +1016,31 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         drawerThemeControl.setTitleTextAttributes([.font: AppleFont.sf(13, weight: .medium)], for: .normal)
         drawerThemeControl.addTarget(self, action: #selector(themeChanged), for: .valueChanged)
 
-        let aiRow = UIStackView()
-        aiRow.axis = .horizontal
-        aiRow.alignment = .center
-        let aiLbl = UILabel()
-        aiLbl.text = "AI Camera (Xe & Biển báo)"
-        aiLbl.font = AppleFont.sf(14, weight: .medium)
-        aiLbl.textColor = AppTheme.textPrimary
-        drawerAiSwitch.onTintColor = AppTheme.accentGreen
-        drawerAiSwitch.addTarget(self, action: #selector(toggleAiCamera), for: .valueChanged)
-        aiRow.addArrangedSubview(aiLbl)
-        aiRow.addArrangedSubview(drawerAiSwitch)
+        func makeSwitchRow(title: String, sw: UISwitch, tint: UIColor, isOn: Bool, action: Selector) -> UIStackView {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.alignment = .center
+            row.spacing = 8
+            let lbl = UILabel()
+            lbl.text = title
+            lbl.font = AppleFont.sf(14, weight: .medium)
+            lbl.textColor = AppTheme.textPrimary
+            lbl.numberOfLines = 1
+            lbl.adjustsFontSizeToFitWidth = true
+            lbl.minimumScaleFactor = 0.85
+            sw.onTintColor = tint
+            sw.isOn = isOn
+            sw.addTarget(self, action: action, for: .valueChanged)
+            row.addArrangedSubview(lbl)
+            row.addArrangedSubview(sw)
+            return row
+        }
 
-        let trafficRow = UIStackView()
-        trafficRow.axis = .horizontal
-        trafficRow.alignment = .center
-        let trafficLbl = UILabel()
-        trafficLbl.text = "Hiển thị mật độ giao thông"
-        trafficLbl.font = AppleFont.sf(14, weight: .medium)
-        trafficLbl.textColor = AppTheme.textPrimary
-        drawerTrafficSwitch.onTintColor = AppTheme.accentCyan
-        drawerTrafficSwitch.isOn = AppTheme.showTraffic
-        drawerTrafficSwitch.addTarget(self, action: #selector(toggleTrafficOverlay), for: .valueChanged)
-        trafficRow.addArrangedSubview(trafficLbl)
-        trafficRow.addArrangedSubview(drawerTrafficSwitch)
-
-        let liveRow = UIStackView()
-        liveRow.axis = .horizontal
-        liveRow.alignment = .center
-        let liveLbl = UILabel()
-        liveLbl.text = "Dynamic Island"
-        liveLbl.font = AppleFont.sf(14, weight: .medium)
-        liveLbl.textColor = AppTheme.textPrimary
-        drawerLiveSwitch.onTintColor = AppTheme.accentCyan
-        drawerLiveSwitch.addTarget(self, action: #selector(toggleLiveActivity), for: .valueChanged)
-        liveRow.addArrangedSubview(liveLbl)
-        liveRow.addArrangedSubview(drawerLiveSwitch)
+        let aiRow = makeSwitchRow(title: "AI Camera (Xe & Biển báo)", sw: drawerAiSwitch, tint: AppTheme.accentGreen, isOn: false, action: #selector(toggleAiCamera))
+        let lanesRow = makeSwitchRow(title: "Vạch kẻ làn đường (OSM)", sw: drawerLaneMarkingsSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showLaneMarkings, action: #selector(toggleLaneMarkingsOverlay))
+        let poisRow = makeSwitchRow(title: "Địa điểm bản đồ (POI)", sw: drawerPoisSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showDrivingPOIs, action: #selector(toggleDrivingPois))
+        let trafficRow = makeSwitchRow(title: "Mật độ giao thông Apple", sw: drawerTrafficSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showTraffic, action: #selector(toggleTrafficOverlay))
+        let liveRow = makeSwitchRow(title: "Dynamic Island", sw: drawerLiveSwitch, tint: AppTheme.accentCyan, isOn: false, action: #selector(toggleLiveActivity))
 
         let adasMenuBtn = UIButton(type: .system)
         var adasCfg = UIButton.Configuration.filled()
@@ -1025,15 +1055,20 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         adasMenuBtn.configuration = adasCfg
         adasMenuBtn.addTarget(self, action: #selector(openAdasFromMenu), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [titleLbl, verLbl, drawerGpsLabel, drawerLaneInfoLabel, themeTitle, drawerThemeControl, aiRow, trafficRow, liveRow, adasMenuBtn])
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.showsVerticalScrollIndicator = false
+        drawerPanel.addSubview(scroll)
+
+        let stack = UIStackView(arrangedSubviews: [titleLbl, verLbl, drawerGpsLabel, drawerLaneInfoLabel, themeTitle, drawerThemeControl, aiRow, lanesRow, poisRow, trafficRow, liveRow, adasMenuBtn])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(3, after: titleLbl)
         stack.setCustomSpacing(4, after: drawerGpsLabel)
-        stack.setCustomSpacing(18, after: drawerLaneInfoLabel)
+        stack.setCustomSpacing(16, after: drawerLaneInfoLabel)
         stack.setCustomSpacing(8, after: themeTitle)
-        drawerPanel.addSubview(stack)
+        scroll.addSubview(stack)
 
         let leading = drawerPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: -310)
         drawerLeadingConstraint = leading
@@ -1049,9 +1084,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
             drawerPanel.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             drawerPanel.widthAnchor.constraint(equalToConstant: 296),
 
-            stack.topAnchor.constraint(equalTo: drawerPanel.safeAreaLayoutGuide.topAnchor, constant: 20),
-            stack.leadingAnchor.constraint(equalTo: drawerPanel.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: drawerPanel.trailingAnchor, constant: -20),
+            scroll.topAnchor.constraint(equalTo: drawerPanel.safeAreaLayoutGuide.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: drawerPanel.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: drawerPanel.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: drawerPanel.safeAreaLayoutGuide.bottomAnchor),
+
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 18),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -20),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -20),
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
             adasMenuBtn.heightAnchor.constraint(equalToConstant: 46)
         ])
     }
@@ -1123,6 +1165,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
                 mapView.addAnnotations(osmAnnotations)
             }
         }
+
+        // Sync OSM road lane markings (solid yellow centerlines + dashed white lane dividers)
+        syncLaneMarkingOverlays(from: snap.osmRoadGeometries, force: false)
 
         // Proximity warning for real OSM speed camera within 250m (throttled every 20s)
         if let camDist = snap.nearbyCameraMeters, camDist <= 250 {
@@ -1324,7 +1369,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         mapView.addAnnotation(destPin)
 
         let originCoord = TelemetryStore.shared.snapshot.currentLocation?.coordinate ?? mapView.userLocation.location?.coordinate
-        mapView.removeOverlays(mapView.overlays)
+        if let oldRoute = activeRoutePolyline {
+            mapView.removeOverlay(oldRoute)
+            activeRoutePolyline = nil
+        }
 
         routeBanner.isHidden = false
         routeTitleLabel.text = item.name
@@ -1346,6 +1394,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
             guard let self = self else { return }
             if let route = resp?.routes.first {
                 self.activeRoute = route
+                self.activeRoutePolyline = route.polyline
                 self.mapView.addOverlay(route.polyline, level: .aboveRoads)
                 let km = route.distance / 1000.0
                 let mins = max(1, Int((route.expectedTravelTime / 60.0).rounded()))
@@ -1367,7 +1416,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         activeDestination = nil
         activeRoute = nil
         laneGuidanceCard.isHidden = true
-        mapView.removeOverlays(mapView.overlays)
+        if let oldRoute = activeRoutePolyline {
+            mapView.removeOverlay(oldRoute)
+            activeRoutePolyline = nil
+        }
         if let pin = currentDestAnnotation {
             mapView.removeAnnotation(pin)
             currentDestAnnotation = nil
@@ -1408,9 +1460,97 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
         applySavedTheme()
     }
 
+    @objc private func toggleLaneMarkingsOverlay() {
+        AppTheme.showLaneMarkings = drawerLaneMarkingsSwitch.isOn
+        syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: true)
+    }
+
+    @objc private func toggleDrivingPois() {
+        AppTheme.showDrivingPOIs = drawerPoisSwitch.isOn
+        applyMapConfiguration()
+    }
+
     @objc private func toggleTrafficOverlay() {
         AppTheme.showTraffic = drawerTrafficSwitch.isOn
         applyMapConfiguration()
+    }
+
+    private func syncLaneMarkingOverlays(from roads: [OsmRoadGeometry], force: Bool) {
+        let roadIds = roads.map { $0.id }
+        if !force && roadIds == lastOsmRoadIds { return }
+        lastOsmRoadIds = roadIds
+
+        if !laneMarkingOverlays.isEmpty {
+            mapView.removeOverlays(laneMarkingOverlays)
+            laneMarkingOverlays.removeAll()
+        }
+        guard AppTheme.showLaneMarkings, !roads.isEmpty else { return }
+
+        var newOverlays: [LaneMarkingPolyline] = []
+        for road in roads {
+            guard road.coordinates.count >= 2 else { continue }
+            let coords = road.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+
+            if !road.isOneWay {
+                let centerPoly = makeLanePolyline(coords: coords, offsetMeters: 0.0, style: (road.isMajor || road.lanes >= 3) ? .solidYellowCenter : .dashedYellowCenter)
+                newOverlays.append(centerPoly)
+                if road.lanes >= 4 {
+                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -3.3, style: .dashedWhiteLane))
+                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 3.3, style: .dashedWhiteLane))
+                }
+            } else {
+                if road.lanes == 2 {
+                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 0.0, style: .dashedWhiteLane))
+                } else if road.lanes == 3 {
+                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -1.8, style: .dashedWhiteLane))
+                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 1.8, style: .dashedWhiteLane))
+                } else if road.lanes >= 4 {
+                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: -3.3, style: .dashedWhiteLane))
+                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 0.0, style: .dashedWhiteLane))
+                    newOverlays.append(makeLanePolyline(coords: coords, offsetMeters: 3.3, style: .dashedWhiteLane))
+                }
+            }
+        }
+
+        laneMarkingOverlays = newOverlays
+        if !laneMarkingOverlays.isEmpty {
+            mapView.addOverlays(laneMarkingOverlays, level: .aboveRoads)
+        }
+        // Keep active navigation route rendered above lane markings
+        if let routePoly = activeRoutePolyline {
+            mapView.removeOverlay(routePoly)
+            mapView.addOverlay(routePoly, level: .aboveRoads)
+        }
+    }
+
+    private func makeLanePolyline(coords: [CLLocationCoordinate2D], offsetMeters: Double, style: LaneMarkingStyle) -> LaneMarkingPolyline {
+        var shifted: [CLLocationCoordinate2D]
+        if abs(offsetMeters) < 0.05 {
+            shifted = coords
+        } else {
+            shifted = []
+            shifted.reserveCapacity(coords.count)
+            for i in 0..<coords.count {
+                let prev = coords[max(0, i - 1)]
+                let next = coords[min(coords.count - 1, i + 1)]
+                let cosLat = max(0.2, cos(coords[i].latitude * .pi / 180.0))
+                let dx = (next.longitude - prev.longitude) * 111320.0 * cosLat
+                let dy = (next.latitude - prev.latitude) * 111320.0
+                let len = hypot(dx, dy)
+                if len < 0.01 {
+                    shifted.append(coords[i])
+                } else {
+                    let nx = dy / len
+                    let ny = -dx / len
+                    let lat = coords[i].latitude + (ny * offsetMeters) / 111320.0
+                    let lon = coords[i].longitude + (nx * offsetMeters) / (111320.0 * cosLat)
+                    shifted.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+                }
+            }
+        }
+        let poly = LaneMarkingPolyline(coordinates: &shifted, count: shifted.count)
+        poly.style = style
+        return poly
     }
 
     @objc private func toggleLiveActivity() {
@@ -1448,10 +1588,31 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
             : UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.90)
     }
     func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+        if let lanePoly = overlay as? LaneMarkingPolyline {
+            let renderer = MKPolylineRenderer(polyline: lanePoly)
+            renderer.lineJoin = .round
+            switch lanePoly.style {
+            case .solidYellowCenter:
+                renderer.strokeColor = UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 0.88)
+                renderer.lineWidth = 2.1
+                renderer.lineCap = .round
+            case .dashedYellowCenter:
+                renderer.strokeColor = UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 0.82)
+                renderer.lineWidth = 1.8
+                renderer.lineDashPattern = [10, 10]
+                renderer.lineCap = .butt
+            case .dashedWhiteLane:
+                renderer.strokeColor = UIColor.white.withAlphaComponent(0.76)
+                renderer.lineWidth = 1.4
+                renderer.lineDashPattern = [8, 11]
+                renderer.lineCap = .butt
+            }
+            return renderer
+        }
         if let poly = overlay as? MKPolyline {
             let renderer = MKPolylineRenderer(polyline: poly)
-            renderer.strokeColor = UIColor(red: 14/255, green: 165/255, blue: 233/255, alpha: 0.95)
-            renderer.lineWidth = 7.0
+            renderer.strokeColor = UIColor(red: 14/255, green: 165/255, blue: 233/255, alpha: 0.96)
+            renderer.lineWidth = 7.5
             renderer.lineCap = .round
             renderer.lineJoin = .round
             return renderer
@@ -1506,7 +1667,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate {
     }
 }
 
-// MARK: - Waze-Style Full-Screen Search Controller (100% Apple SF Pro)
+// MARK: - Hybrid Vietnam Full-Screen Search Controller (Photon OSM + Apple MapKit, 100% Apple SF Pro)
 enum SearchAssignMode {
     case home
     case work
@@ -1523,10 +1684,13 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
     private let searchField = UITextField()
     private let tableView = UITableView(frame: .zero, style: .plain)
     private let completer = MKLocalSearchCompleter()
+    private let hybridSearch = HybridSearchEngine()
 
-    private var completions: [MKLocalSearchCompletion] = []
+    private var appleCompletions: [MKLocalSearchCompletion] = []
+    private var photonResults: [HybridSearchResult] = []
+    private var mergedResults: [HybridSearchResult] = []
     private var displayedPlaces: [SavedPlaceItem] = []
-    private var showingCompletions = false
+    private var showingSearchResults = false
 
     init(assignMode: SearchAssignMode?, userCoord: CLLocationCoordinate2D?) {
         self.assignMode = assignMode
@@ -1541,7 +1705,7 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
         view.backgroundColor = AppTheme.sheetBg
         completer.delegate = self
         if let coord = userCoord {
-            completer.region = MKCoordinateRegion(center: coord, latitudinalMeters: 25000, longitudinalMeters: 25000)
+            completer.region = MKCoordinateRegion(center: coord, latitudinalMeters: 30000, longitudinalMeters: 30000)
         }
         setupUI()
         displayedPlaces = PlacesStore.shared.recent
@@ -1553,11 +1717,18 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
         searchField.becomeFirstResponder()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        hybridSearch.cancel()
+    }
+
     private func setupUI() {
         let bar = UIView()
         bar.translatesAutoresizingMaskIntoConstraints = false
         bar.backgroundColor = AppTheme.subtleBg
         bar.layer.cornerRadius = 24
+        bar.layer.borderWidth = 1
+        bar.layer.borderColor = AppTheme.border.cgColor
         view.addSubview(bar)
 
         backBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -1572,7 +1743,7 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
         switch assignMode {
         case .home: placeholderText = "Nhập địa chỉ Nhà của bạn…"
         case .work: placeholderText = "Nhập địa chỉ Cơ quan…"
-        case .none: placeholderText = "Bạn muốn đi đâu?"
+        case .none: placeholderText = "Tìm địa điểm, số nhà, hẻm…"
         }
         searchField.attributedPlaceholder = NSAttributedString(
             string: placeholderText,
@@ -1658,19 +1829,67 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
     @objc private func queryChanged() {
         let q = (searchField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty {
-            showingCompletions = false
+            hybridSearch.cancel()
+            showingSearchResults = false
+            appleCompletions = []
+            photonResults = []
+            mergedResults = []
             displayedPlaces = PlacesStore.shared.recent
             tableView.reloadData()
         } else {
-            showingCompletions = true
+            showingSearchResults = true
             completer.queryFragment = q
+            hybridSearch.searchPhoton(query: q, near: userCoord) { [weak self] osmItems in
+                guard let self = self else { return }
+                let currentText = (self.searchField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !currentText.isEmpty else { return }
+                self.photonResults = osmItems
+                self.rebuildMergedResults()
+            }
         }
+    }
+
+    private func rebuildMergedResults() {
+        var combined: [HybridSearchResult] = []
+        var seenTitles = Set<String>()
+
+        // Interleave Photon (OSM Vietnam) and Apple MapKit results, deduplicating by title
+        let maxCount = max(photonResults.count, appleCompletions.count)
+        for i in 0..<maxCount {
+            if i < photonResults.count {
+                let p = photonResults[i]
+                let key = p.title.lowercased()
+                if !seenTitles.contains(key) {
+                    seenTitles.insert(key)
+                    combined.append(p)
+                }
+            }
+            if i < appleCompletions.count {
+                let a = appleCompletions[i]
+                let key = a.title.lowercased()
+                if !seenTitles.contains(key) {
+                    seenTitles.insert(key)
+                    combined.append(HybridSearchResult(
+                        title: a.title,
+                        subtitle: a.subtitle.isEmpty ? "Apple Maps" : a.subtitle,
+                        distanceText: nil,
+                        coordinate: nil,
+                        appleCompletion: a,
+                        isOsmSource: false
+                    ))
+                }
+            }
+        }
+
+        mergedResults = combined
+        tableView.reloadData()
     }
 
     @objc private func categoryTapped(_ sender: UIButton) {
         switch sender.tag {
         case 0:
-            showingCompletions = false
+            hybridSearch.cancel()
+            showingSearchResults = false
             displayedPlaces = PlacesStore.shared.saved
             tableView.reloadData()
         case 1:
@@ -1684,27 +1903,40 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
 
     private func searchPOI(_ query: String) {
         searchField.text = query
-        showingCompletions = true
-        completer.queryFragment = query
+        queryChanged()
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
         let q = (textField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return true }
+        if let firstOsm = mergedResults.first, let coord = firstOsm.coordinate {
+            let place = SavedPlaceItem(
+                id: UUID().uuidString,
+                name: firstOsm.title,
+                address: firstOsm.subtitle,
+                latitude: coord.latitude,
+                longitude: coord.longitude,
+                category: "search"
+            )
+            dismiss(animated: true) {
+                self.onSelectPlace?(place)
+            }
+            return true
+        }
         resolveSearch(query: q)
         return true
     }
 
     func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
-        completions = completer.results
-        tableView.reloadData()
+        appleCompletions = completer.results
+        rebuildMergedResults()
     }
 
     private func resolveSearch(query: String) {
         let req = MKLocalSearch.Request()
         req.naturalLanguageQuery = query
         if let coord = userCoord {
-            req.region = MKCoordinateRegion(center: coord, latitudinalMeters: 25000, longitudinalMeters: 25000)
+            req.region = MKCoordinateRegion(center: coord, latitudinalMeters: 30000, longitudinalMeters: 30000)
         }
         MKLocalSearch(request: req).start { [weak self] resp, _ in
             guard let self = self, let item = resp?.mapItems.first else { return }
@@ -1724,7 +1956,7 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        return showingCompletions ? completions.count : displayedPlaces.count
+        return showingSearchResults ? mergedResults.count : displayedPlaces.count
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -1735,40 +1967,59 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
         cell.textLabel?.font = AppleFont.sf(15, weight: .semibold)
         cell.detailTextLabel?.textColor = AppTheme.textSecondary
         cell.detailTextLabel?.font = AppleFont.sf(13, weight: .regular)
-        cell.imageView?.tintColor = AppTheme.accentCyan
 
-        if showingCompletions {
-            let item = completions[indexPath.row]
+        if showingSearchResults {
+            let item = mergedResults[indexPath.row]
             cell.textLabel?.text = item.title
-            cell.detailTextLabel?.text = item.subtitle
-            cell.imageView?.image = UIImage(systemName: "mappin.and.ellipse")
+            if let dist = item.distanceText {
+                cell.detailTextLabel?.text = "\(dist) • \(item.subtitle)"
+            } else {
+                cell.detailTextLabel?.text = item.subtitle
+            }
+            cell.imageView?.image = UIImage(systemName: item.isOsmSource ? "mappin.circle.fill" : "mappin.and.ellipse")
+            cell.imageView?.tintColor = item.isOsmSource ? AppTheme.accentGreen : AppTheme.accentCyan
         } else {
             let item = displayedPlaces[indexPath.row]
             cell.textLabel?.text = item.name
             cell.detailTextLabel?.text = item.address
             cell.imageView?.image = UIImage(systemName: "clock.arrow.circlepath")
+            cell.imageView?.tintColor = AppTheme.accentCyan
         }
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        if showingCompletions {
-            let comp = completions[indexPath.row]
-            let req = MKLocalSearch.Request(completion: comp)
-            MKLocalSearch(request: req).start { [weak self] resp, _ in
-                guard let self = self, let item = resp?.mapItems.first else { return }
-                let coord = item.placemark.coordinate
+        if showingSearchResults {
+            let item = mergedResults[indexPath.row]
+            if let coord = item.coordinate {
                 let place = SavedPlaceItem(
                     id: UUID().uuidString,
-                    name: item.name ?? comp.title,
-                    address: item.placemark.title ?? comp.subtitle,
+                    name: item.title,
+                    address: item.subtitle,
                     latitude: coord.latitude,
                     longitude: coord.longitude,
                     category: "search"
                 )
-                self.dismiss(animated: true) {
+                dismiss(animated: true) {
                     self.onSelectPlace?(place)
+                }
+            } else if let comp = item.appleCompletion {
+                let req = MKLocalSearch.Request(completion: comp)
+                MKLocalSearch(request: req).start { [weak self] resp, _ in
+                    guard let self = self, let mapItem = resp?.mapItems.first else { return }
+                    let coord = mapItem.placemark.coordinate
+                    let place = SavedPlaceItem(
+                        id: UUID().uuidString,
+                        name: mapItem.name ?? comp.title,
+                        address: mapItem.placemark.title ?? comp.subtitle,
+                        latitude: coord.latitude,
+                        longitude: coord.longitude,
+                        category: "search"
+                    )
+                    self.dismiss(animated: true) {
+                        self.onSelectPlace?(place)
+                    }
                 }
             }
         } else {

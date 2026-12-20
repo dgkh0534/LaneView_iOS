@@ -23,6 +23,19 @@ struct OsmCameraNode: Equatable {
     let maxspeed: Int?
 }
 
+struct OsmCoord: Equatable {
+    let latitude: Double
+    let longitude: Double
+}
+
+struct OsmRoadGeometry: Equatable {
+    let id: Int64
+    let coordinates: [OsmCoord]
+    let lanes: Int
+    let isOneWay: Bool
+    let isMajor: Bool
+}
+
 struct TelemetrySnapshot {
     var speedKmh: Int? = nil
     var speedLimitKmh: Int = 60
@@ -39,6 +52,7 @@ struct TelemetrySnapshot {
     var currentRoadName: String = ""
     var osmDataReady: Bool = false
     var osmNodes: [OsmCameraNode] = []
+    var osmRoadGeometries: [OsmRoadGeometry] = []
     var nearbyCameraMeters: Int? = nil
     var aiCameraActive: Bool = false
     var aiStatusText: String = "AI Camera tắt"

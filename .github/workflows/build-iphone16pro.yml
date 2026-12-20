@@ -1,15 +1,15 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ v1.4.2)
+﻿name: Build LaneView iPhone 16 Pro (iOS 18+ v1.5.0)
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
 
 permissions:
   contents: write
 
 jobs:
-  build-iphone16pro:
+  build:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -23,8 +23,7 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Build Release IPA for iPhone 16 Pro (iOS 18.0+)
-        working-directory: iphone16pro
+      - name: Build Release App for iPhone 16 Pro (iOS 18.0+)
         run: |
           set -o pipefail
           xcodegen generate
@@ -40,33 +39,40 @@ jobs:
             build 2>&1 | tee build.log
 
       - name: Package Sideload & CarPlay-Cert IPAs
-        working-directory: iphone16pro
         run: |
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry ../LaneView-iPhone16Pro-v1.4.2-Sideload.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v1.5.0-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry ../LaneView-iPhone16Pro-v1.4.2-CarPlayCert.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v1.5.0-CarPlayCert.ipa Payload
 
-          ls -lh ../LaneView-iPhone16Pro-v1.4.2-*.ipa
+          ls -lh LaneView-iPhone16Pro-v1.5.0-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v1.4.2-IPAs
-          path: LaneView-iPhone16Pro-v1.4.2-*.ipa
+          name: LaneView-iPhone16Pro-v1.5.0-IPAs
+          path: LaneView-iPhone16Pro-v1.5.0-*.ipa
           retention-days: 30
 
       - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.2-iphone16pro
-          name: "LaneView iPhone 16 Pro v1.4.2 - OpenStreetMap Live Lanes, Speed Limits & Speed Cameras"
+          tag_name: v1.5.0-iphone16pro
+          name: "LaneView iPhone 16 Pro v1.5.0 - OSM Lane Markings, Driving POIs & Hybrid VN Search"
           files: |
-            LaneView-iPhone16Pro-v1.4.2-Sideload.ipa
-            LaneView-iPhone16Pro-v1.4.2-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v1.5.0-Sideload.ipa
+            LaneView-iPhone16Pro-v1.5.0-CarPlayCert.ipa
           draft: false
           prerelease: false
+
+      - name: Upload Build Log on Failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore

@@ -1,65 +1,95 @@
-name: LaneView
+name: LaneViewPro
 options:
   deploymentTarget:
-    iOS: '26.0'
+    iOS: "18.0"
+  bundleIdPrefix: vn.laneview
 settings:
   base:
-    SWIFT_VERSION: '5.0'
-    MARKETING_VERSION: '5.2.1'
-    CURRENT_PROJECT_VERSION: '59'
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.5.0"
+    CURRENT_PROJECT_VERSION: "10"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: ""
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+    ENABLE_BITCODE: "NO"
 targets:
-  LaneView:
+  LaneViewPro:
     type: application
     platform: iOS
     sources:
       - path: Shared
-      - path: LaneView
-        excludes: [Resources, Bridge.h]
-      - path: LaneView/Resources
-        buildPhase: resources
-    dependencies:
-      - target: LaneViewWidget
-        embed: true
+      - path: Sources
+      - path: Assets.xcassets
     info:
       path: Info.plist
       properties:
-        NSSupportsLiveActivities: true
-        UIBackgroundModes: [location]
-        LSApplicationQueriesSchemes: [waze]
-        CFBundleURLTypes:
-          - CFBundleURLName: vn.laneview.ios
-            CFBundleURLSchemes: [laneview]
         CFBundleDisplayName: LaneView
+        CFBundleName: LaneView
         UILaunchScreen: {}
-        NSCameraUsageDescription: LaneView phân tích hình ảnh camera sau khi bạn bật camera.
-        NSLocationWhenInUseUsageDescription: LaneView đo tốc độ GPS cho HUD. Khi bạn bật HUD, vị trí được sử dụng cả lúc mở Waze. Tắt HUD để ngừng.
-        NSLocalNetworkUsageDescription: LaneView kết nối camera Wi-Fi JASSO trong mạng cục bộ.
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
-        UIRequiresFullScreen: true
+        NSSupportsLiveActivities: true
+        LSApplicationQueriesSchemes:
+          - waze
+          - comgooglemaps
+        UIBackgroundModes:
+          - location
+        NSCameraUsageDescription: Sử dụng camera sau chạy AI Vision local để nhận diện xe phía trước và đọc biển báo tốc độ Việt Nam.
+        NSLocationWhenInUseUsageDescription: Sử dụng GPS để định vị, tìm điểm đến và hiển thị tốc độ trực tiếp.
+        NSLocationAlwaysAndWhenInUseUsageDescription: Sử dụng GPS nền để duy trì tốc độ trực tiếp trên CarPlay và Dynamic Island.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).PhoneSceneDelegate
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneConfigurationName: CarPlay Configuration
+                UISceneClassName: CPTemplateApplicationScene
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlaySceneDelegate
+            CPTemplateApplicationDashboardSceneSessionRoleApplication:
+              - UISceneConfigurationName: CarPlay Dashboard
+                UISceneClassName: CPTemplateApplicationDashboardScene
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlayDashboardSceneDelegate
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: vn.laneview.ios
-        TARGETED_DEVICE_FAMILY: '1'
-        SWIFT_OBJC_BRIDGING_HEADER: LaneView/Bridge.h
-        CODE_SIGN_STYLE: Automatic
+        PRODUCT_BUNDLE_IDENTIFIER: vn.laneview.pro
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        IPHONEOS_DEPLOYMENT_TARGET: '26.0'
-  LaneViewWidget:
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    dependencies:
+      - target: LaneViewLiveWidget
+        embed: true
+      - sdk: CarPlay.framework
+      - sdk: CoreLocation.framework
+      - sdk: MapKit.framework
+      - sdk: ActivityKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: Vision.framework
+      - sdk: CoreML.framework
+      - sdk: AudioToolbox.framework
+
+  LaneViewLiveWidget:
     type: app-extension
     platform: iOS
     sources:
-      - path: LaneViewWidget
       - path: Shared
+      - path: WidgetExtension
     info:
-      path: LaneViewWidget/Info.plist
+      path: WidgetExtension/Info.plist
       properties:
-        CFBundleDisplayName: LaneView Companion
+        CFBundleDisplayName: LaneView Widget
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: vn.laneview.ios.widget
-        APPLICATION_EXTENSION_API_ONLY: YES
-        SKIP_INSTALL: YES
-        CODE_SIGN_STYLE: Automatic
-        TARGETED_DEVICE_FAMILY: '1'
+        PRODUCT_BUNDLE_IDENTIFIER: vn.laneview.pro.widget
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ActivityKit.framework
