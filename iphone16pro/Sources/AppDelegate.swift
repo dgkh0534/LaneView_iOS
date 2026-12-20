@@ -17,7 +17,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         if connectingSceneSession.role == .carTemplateApplication {
             return UISceneConfiguration(name: "CarPlay Configuration", sessionRole: connectingSceneSession.role)
         }
-        if connectingSceneSession.role == .carTemplateApplicationDashboard {
+        if connectingSceneSession.role.rawValue == "CPTemplateApplicationDashboardSceneSessionRoleApplication" {
             return UISceneConfiguration(name: "CarPlay Dashboard", sessionRole: connectingSceneSession.role)
         }
         return UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)

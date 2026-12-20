@@ -58,7 +58,7 @@ final class SpeedWidgetView: UIView {
         ctx.setFillColor(UIColor(red: 16/255, green: 21/255, blue: 31/255, alpha: 1).cgColor)
         ctx.addPath(cardPath.cgPath)
         ctx.fillPath()
-        ctx.restore()
+        ctx.restoreGState()
 
         let isWide = cardRect.width >= cardRect.height * 1.35
         let speedStr = activeSpeedKmh.map { "\($0)" } ?? "—"
