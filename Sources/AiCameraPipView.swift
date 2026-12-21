@@ -211,7 +211,7 @@ final class AiCameraPipView: UIView {
                 bl.path = UIBezierPath(roundedRect: rect, cornerRadius: 4).cgPath
                 bl.isHidden = false
 
-                let labelText = "\(car.vehicleType.shortLabel) \(car.estimatedMeters)m"
+                let labelText = car.vehicleType.shortLabel
                 badge.string = labelText
                 let bw: CGFloat = min(bounds.width - 6, max(44, CGFloat(labelText.count) * 5.2 + 8))
                 let bh: CGFloat = 13

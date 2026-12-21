@@ -4,16 +4,245 @@ import Vision
 import CoreML
 import UIKit
 
+/// Lightweight 8-state Constant-Velocity 2D Kalman Filter for ByteTrack vehicle tracking.
+/// State: (cx, cy, w, h) + velocity (vcx, vcy, vw, vh) in Vision normalized [0..1] coordinates.
+private struct KalmanBox2D {
+    var cx: Double
+    var cy: Double
+    var w: Double
+    var h: Double
+    var vcx: Double = 0
+    var vcy: Double = 0
+    var vw: Double = 0
+    var vh: Double = 0
+
+    // Diagonal state covariance (position & velocity uncertainty)
+    var pPos: Double = 0.02
+    var pVel: Double = 0.01
+
+    init(box: CGRect) {
+        self.cx = Double(box.midX)
+        self.cy = Double(box.midY)
+        self.w = Double(box.width)
+        self.h = Double(box.height)
+    }
+
+    var rect: CGRect {
+        let clampedW = max(0.015, min(0.85, w))
+        let clampedH = max(0.015, min(0.80, h))
+        let x = max(0.0, min(1.0 - clampedW, cx - clampedW * 0.5))
+        let y = max(0.0, min(1.0 - clampedH, cy - clampedH * 0.5))
+        return CGRect(x: x, y: y, width: clampedW, height: clampedH)
+    }
+
+    mutating func predict(dt: Double = 1.0, coasting: Bool = false) {
+        let damp = coasting ? 0.72 : 0.90
+        cx += vcx * dt
+        cy += vcy * dt
+        w = max(0.015, w + vw * dt * 0.5)
+        h = max(0.015, h + vh * dt * 0.5)
+        vcx *= damp
+        vcy *= damp
+        vw *= damp
+        vh *= damp
+
+        // Process noise Q
+        pPos += pVel * dt + 0.0018
+        pVel += 0.0008
+    }
+
+    mutating func update(with box: CGRect, isLowConfidence: Bool) {
+        // Measurement noise R: higher R for low-confidence ByteTrack stage-2 matches
+        let rPos = isLowConfidence ? 0.022 : 0.0075
+        let rSize = isLowConfidence ? 0.032 : 0.012
+
+        let kPos = pPos / (pPos + rPos)
+        let kSize = pPos / (pPos + rSize)
+        let kVel = pVel / (pVel + rPos * 2.5)
+
+        let measCx = Double(box.midX)
+        let measCy = Double(box.midY)
+        let measW = Double(box.width)
+        let measH = Double(box.height)
+
+        let innovCx = measCx - cx
+        let innovCy = measCy - cy
+        let innovW = measW - w
+        let innovH = measH - h
+
+        cx += kPos * innovCx
+        cy += kPos * innovCy
+        w += kSize * innovW
+        h += kSize * innovH
+
+        vcx += kVel * innovCx
+        vcy += kVel * innovCy
+        vw += kVel * innovW * 0.5
+        vh += kVel * innovH * 0.5
+
+        pPos = max(0.001, (1.0 - kPos) * pPos)
+        pVel = max(0.0005, (1.0 - kVel) * pVel)
+    }
+}
+
+/// Real-Time Perspective Lane Marking & Curve Detector (CVPixelBuffer sliding-window + quadratic fit).
+/// Detects white & yellow lane markings below the calibrated horizon to estimate:
+/// - `curvature`: -1.0 (sharp left curve) ... 0.0 (straight) ... +1.0 (sharp right curve)
+/// - `egoDrift`:  -1.0 (drifting left across lane line) ... +1.0 (drifting right)
+private final class LaneGeometryDetector {
+
+    private(set) var smoothedCurvature: Double = 0.0
+    private(set) var smoothedDrift: Double = 0.0
+    private var ldwHoldFrames: Int = 0
+    private(set) var ldwDirection: Int = 0 // -1 left, 0 safe, +1 right
+
+    func analyze(pixelBuffer: CVPixelBuffer, horizonY: Double, egoSpeedKmh: Int) {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard width >= 160, height >= 160 else { return }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        // Scan 8 horizontal bands from bottom road (y=0.10) up toward horizon (horizonY - 0.06)
+        let yMinVis = 0.10
+        let yMaxVis = max(0.24, min(0.50, horizonY - 0.05))
+        let bands = 8
+
+        var leftPts: [(x: Double, y: Double)] = []
+        var rightPts: [(x: Double, y: Double)] = []
+
+        for b in 0..<bands {
+            let frac = Double(b) / Double(bands - 1)
+            let yVis = yMinVis + (yMaxVis - yMinVis) * frac
+            let py = max(2, min(height - 3, Int(((1.0 - yVis) * Double(height)).rounded())))
+            let rowPtr = ptr + py * bytesPerRow
+
+            // Search left lane edge [0.08..0.47] and right lane edge [0.53..0.92]
+            if let lx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.08, endFrac: 0.47, preferInner: true) {
+                leftPts.append((lx, frac))
+            }
+            if let rx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.53, endFrac: 0.92, preferInner: false) {
+                rightPts.append((rx, frac))
+            }
+        }
+
+        // Compute lane centerline midpoints where both sides (or dominant side) are visible
+        var centerNearX: [Double] = []
+        var centerFarX: [Double] = []
+
+        for b in 0..<bands {
+            let frac = Double(b) / Double(bands - 1)
+            let lp = leftPts.first { abs($0.y - frac) < 0.05 }
+            let rp = rightPts.first { abs($0.y - frac) < 0.05 }
+            if let l = lp, let r = rp {
+                let laneSpan = r.x - l.x
+                // Valid perspective lane width at this height
+                if laneSpan >= 0.12 && laneSpan <= 0.80 {
+                    let mid = (l.x + r.x) * 0.5
+                    if frac < 0.45 {
+                        centerNearX.append(mid)
+                    } else {
+                        centerFarX.append(mid)
+                    }
+                }
+            }
+        }
+
+        if !centerNearX.isEmpty && !centerFarX.isEmpty {
+            let nearMean = centerNearX.reduce(0, +) / Double(centerNearX.count)
+            let farMean = centerFarX.reduce(0, +) / Double(centerFarX.count)
+
+            // Curve = horizontal shift of far centerline relative to near centerline
+            let rawCurve = max(-1.0, min(1.0, (farMean - nearMean) * 4.2))
+            smoothedCurvature = smoothedCurvature * 0.84 + rawCurve * 0.16
+
+            // Ego lateral drift = offset of near centerline from 0.50
+            // If lane center shifts right (>0.50), car is drifting LEFT (-1)
+            let rawDrift = max(-1.0, min(1.0, (0.50 - nearMean) * 4.5))
+            smoothedDrift = smoothedDrift * 0.80 + rawDrift * 0.20
+        } else {
+            // Gently decay back to straight when markings are absent
+            smoothedCurvature *= 0.92
+            smoothedDrift *= 0.88
+        }
+
+        // Lane Departure Warning (LDW): only active at highway/arterial speed >= 45 km/h
+        if egoSpeedKmh >= 45 && abs(smoothedDrift) >= 0.72 {
+            ldwHoldFrames = min(12, ldwHoldFrames + 1)
+            if ldwHoldFrames >= 4 {
+                ldwDirection = smoothedDrift < 0 ? -1 : 1
+            }
+        } else {
+            ldwHoldFrames = max(0, ldwHoldFrames - 2)
+            if ldwHoldFrames == 0 {
+                ldwDirection = 0
+            }
+        }
+    }
+
+    /// Finds strongest white/yellow lane-marking pixel with sharp local edge contrast against asphalt.
+    private func findLanePeak(
+        rowPtr: UnsafeMutablePointer<UInt8>,
+        width: Int,
+        startFrac: Double,
+        endFrac: Double,
+        preferInner: Bool
+    ) -> Double? {
+        let x0 = max(6, Int(Double(width) * startFrac))
+        let x1 = min(width - 7, Int(Double(width) * endFrac))
+        guard x1 > x0 + 8 else { return nil }
+
+        var bestScore = 0.0
+        var bestX = -1
+
+        var x = x0
+        while x <= x1 {
+            let o = x * 4
+            let b = Int(rowPtr[o])
+            let g = Int(rowPtr[o + 1])
+            let r = Int(rowPtr[o + 2])
+            let lum = (r * 3 + g * 6 + b) / 10
+
+            let isWhitePaint = (lum >= 168 && abs(r - b) <= 38)
+            let isYellowPaint = (r >= 150 && g >= 125 && b <= 95 && (r - b) >= 48)
+
+            if isWhitePaint || isYellowPaint {
+                // Verify contrast against neighboring asphalt 5px away (suppresses uniform bright sky/glare)
+                let ol = (x - 5) * 4
+                let orr = (x + 5) * 4
+                let lumL = (Int(rowPtr[ol + 2]) * 3 + Int(rowPtr[ol + 1]) * 6 + Int(rowPtr[ol])) / 10
+                let lumR = (Int(rowPtr[orr + 2]) * 3 + Int(rowPtr[orr + 1]) * 6 + Int(rowPtr[orr])) / 10
+                let edgeContrast = Double(lum - min(lumL, lumR))
+
+                if edgeContrast >= 26.0 {
+                    let frac = Double(x) / Double(width)
+                    // Slight preference for lane line closest to ego lane centerline
+                    let innerBias = preferInner ? (1.0 - abs(0.42 - frac)) : (1.0 - abs(frac - 0.58))
+                    let score = edgeContrast * (0.65 + 0.35 * max(0.0, innerBias))
+                    if score > bestScore {
+                        bestScore = score
+                        bestX = x
+                    }
+                }
+            }
+            x += 2
+        }
+
+        return bestX >= 0 ? (Double(bestX) / Double(width)) : nil
+    }
+}
+
 /// Universal Self-Calibrating Camera Optics & Geometry Engine.
-/// Automatically learns vanishing-point horizon (`horizonY`), effective camera mount height
-/// (`mountHeightM`), and optical FOV (`longFovDeg`) from observed road traffic for ANY camera
-/// (iPhone built-in wide/ultra-wide OR external dashcam / UVC / Wi-Fi camera stream).
 final class AutoCameraCalibrator {
 
     private struct CalibSample {
-        let scale: Double       // box.width / realWidthMeters (angular inverse-depth proxy)
-        let bottomY: Double     // box.minY (tire ground-contact line in Vision bottom-left coords)
-        let aspectRatio: Double // frameW / frameH at capture time
+        let scale: Double
+        let bottomY: Double
+        let aspectRatio: Double
     }
 
     private struct PersistedProfile: Codable {
@@ -54,7 +283,7 @@ final class AutoCameraCalibrator {
         } else {
             self.horizonY = 0.52
             self.mountHeightM = defaultMountHeightM
-            self.longFovDeg = hardwareFovDeg ?? 95.0 // sensible dashcam prior if unknown
+            self.longFovDeg = hardwareFovDeg ?? 95.0
             self.hasHardwareFov = (hardwareFovDeg != nil)
             self.isCalibrated = false
         }
@@ -75,9 +304,6 @@ final class AutoCameraCalibrator {
         UserDefaults.standard.removeObject(forKey: storageKey(for: sourceId))
     }
 
-    /// Feed a confirmed, steady road vehicle box to refine vanishing-point horizon & mount height.
-    /// Uses projective flat-road identity:
-    ///   bottomY = horizonY - (mountHeightM * (frameW / frameH)) * (box.width / realWidthM)
     func observeConfirmedVehicle(
         box: CGRect,
         realWidthM: Double,
@@ -85,7 +311,6 @@ final class AutoCameraCalibrator {
         frameH: Double
     ) {
         guard frameW > 10, frameH > 10, realWidthM > 0.4 else { return }
-        // Use clean mid-frame vehicles (avoid cropped edges at left/right/bottom)
         guard box.minX >= 0.04 && box.maxX <= 0.96 && box.minY >= 0.04 else { return }
         guard box.width >= 0.035 && box.width <= 0.55 else { return }
 
@@ -93,13 +318,11 @@ final class AutoCameraCalibrator {
         let s = Double(box.width) / realWidthM
         let yBot = Double(box.minY)
 
-        // Detect sudden camera tilt / mount shift (e.g. user moved phone or connected new dashcam angle)
         if isCalibrated {
             let predictedY = horizonY - (mountHeightM * aspect) * s
             if abs(yBot - predictedY) > 0.085 {
                 consecutiveOutliers += 1
                 if consecutiveOutliers >= 10 {
-                    // Camera angle genuinely changed -> auto-recalibrate smoothly
                     samples.removeAll()
                     isCalibrated = false
                     consecutiveOutliers = 0
@@ -121,8 +344,6 @@ final class AutoCameraCalibrator {
         }
     }
 
-    /// Cross-calibrates unknown FOV for external dashcams using GPS displacement vs optical expansion
-    /// when approaching or separating from a lead vehicle.
     func refineExternalFovFromMotion(
         prevWidth: Double,
         currWidth: Double,
@@ -136,10 +357,8 @@ final class AutoCameraCalibrator {
         guard dtSec >= 0.15 && dtSec <= 0.60, egoSpeedMps >= 4.0 else { return }
         guard prevWidth >= 0.04 && currWidth >= 0.04 else { return }
         let dw = currWidth - prevWidth
-        // Only refine when approaching strongly (e.g. slowing behind stopped car at red light)
         guard dw > 0.008 else { return }
 
-        // If target is near-stationary: deltaZ ≈ egoSpeedMps * dtSec = W * fNormX * (1/w1 - 1/w2)
         let invDiff = (1.0 / prevWidth) - (1.0 / currWidth)
         guard invDiff > 0.05 else { return }
         let estFNormX = (egoSpeedMps * dtSec) / (realWidthM * invDiff)
@@ -150,7 +369,6 @@ final class AutoCameraCalibrator {
         let estLongFovDeg = (2.0 * atan(tanHalfLong)) * 180.0 / .pi
         guard estLongFovDeg >= 55.0 && estLongFovDeg <= 145.0 else { return }
 
-        // Gentle EMA blend so moving lead cars never pull FOV wildly
         longFovDeg = longFovDeg * 0.94 + estLongFovDeg * 0.06
         saveProfile()
     }
@@ -171,36 +389,26 @@ final class AutoCameraCalibrator {
         }
     }
 
-    /// Huber-weighted linear regression solving `bottomY = horizonY - mountHeightM * (aspect * scale)`
     private func solveRobustGeometry() {
         let xs = samples.map { $0.scale * $0.aspectRatio }
         let ys = samples.map { $0.bottomY }
-
-        guard let minX = xs.min(), let maxX = xs.max(), (maxX - minX) >= 0.022 else {
-            return
-        }
+        guard let minX = xs.min(), let maxX = xs.max(), (maxX - minX) >= 0.022 else { return }
 
         var weights = Array(repeating: 1.0, count: samples.count)
         var estH = horizonY
         var estCamH = mountHeightM
 
-        // 3 iterations of IRLS with Huber weights to reject bumps/hills/outliers
         for _ in 0..<3 {
-            var sumW = 0.0
-            var sumX = 0.0
-            var sumY = 0.0
+            var sumW = 0.0, sumX = 0.0, sumY = 0.0
             for i in 0..<xs.count {
                 let w = weights[i]
-                sumW += w
-                sumX += w * xs[i]
-                sumY += w * ys[i]
+                sumW += w; sumX += w * xs[i]; sumY += w * ys[i]
             }
             guard sumW > 1e-6 else { return }
             let meanX = sumX / sumW
             let meanY = sumY / sumW
 
-            var covXY = 0.0
-            var varX = 0.0
+            var covXY = 0.0, varX = 0.0
             for i in 0..<xs.count {
                 let w = weights[i]
                 let dx = xs[i] - meanX
@@ -210,14 +418,11 @@ final class AutoCameraCalibrator {
             }
             guard varX > 1e-6 else { return }
 
-            let slope = covXY / varX // expected negative: -mountHeightM
+            let slope = covXY / varX
             let intercept = meanY - slope * meanX
 
-            let candidateH = max(0.30, min(0.72, intercept))
-            let candidateCamH = max(0.85, min(2.40, -slope))
-
-            estH = candidateH
-            estCamH = candidateCamH
+            estH = max(0.30, min(0.72, intercept))
+            estCamH = max(0.85, min(2.40, -slope))
 
             let delta = 0.025
             for i in 0..<xs.count {
@@ -227,7 +432,6 @@ final class AutoCameraCalibrator {
             }
         }
 
-        // Smoothly converge calibrated parameters (zero sudden jumps!)
         let blend = isCalibrated ? 0.15 : 0.45
         horizonY = horizonY * (1.0 - blend) + estH * blend
         mountHeightM = mountHeightM * (1.0 - blend) + estCamH * blend
@@ -235,9 +439,7 @@ final class AutoCameraCalibrator {
         saveProfile()
     }
 
-    private func storageKey(for id: String) -> String {
-        return "lv181_cam_calib_\(id)"
-    }
+    private func storageKey(for id: String) -> String { "lv181_cam_calib_\(id)" }
 
     private func saveProfile() {
         let profile = PersistedProfile(
@@ -257,22 +459,13 @@ final class AutoCameraCalibrator {
     }
 }
 
-/// On-device Apple Neural Engine AI Vision Engine for LaneView Pro (v1.8.1 — Universal Self-Calibrating ADAS).
-/// - Stage 1 (Precision Vehicle Detection):
-///     1A) Real CoreML YOLOv8n / YOLO11n object detector (auto-bundled in release IPA) detecting
-///         COCO vehicle classes (`car`, `motorcycle`, `bus`, `truck`, `bicycle`) with strict confidence
-///         >= 0.45 and NMS deduplication.
-///     1B) Strict Native Vision Fallback (when CoreML is not bundled): Objectness Saliency +
-///         Neural Engine `VNClassifyImageRequest` with strict vehicle-only taxonomy (>= 0.42).
-///     1C) Universal Auto-Calibrating Camera Optics & Geometry (`AutoCameraCalibrator`):
-///         Automatically learns vanishing-point `horizonY`, `mountHeightM`, and `longFovDeg` for
-///         ANY camera (iPhone built-in OR future external dashcam stream), fusing calibrated pinhole
-///         width + ground-plane contact and subtracting selected vehicle's `cameraToBumperMeters`.
-///     1D) Zero-Jitter Multi-Frame Tracker: Adaptive 1-Euro-style box smoother (`alpha 0.10..0.34`),
-///         velocity coasting (`missed <= 6`), 0.75m distance display deadband, and lane hysteresis.
-/// - Stage 2 (VN QCVN 41:2019 P.127 Speed Sign Reader):
-///     Accurate OCR on full-width roadside + overhead gantry ROI (using full-image Vision bbox),
-///     dual-ring illumination-resilient red-border + white-interior verification, and 2-frame debounce.
+/// On-device Apple Neural Engine ADAS Vision Suite for LaneView Pro (v2.1.0 — iPhone 16 Pro / A18 Pro).
+/// - YOLO11s CoreML FP16+NMS: Multi-class Vehicles (`car`, `motorbike`, `truck`, `bus`, `bicycle`),
+///   Traffic Lights (`Đỏ`, `Vàng`, `Xanh`), and `STOP` signs.
+/// - Two-Stage ByteTrack + 8-state 2D Kalman Filter: High-confidence + low-confidence occlusion recovery.
+/// - Real-Time Perspective Lane & Curve Detector + LDW + curve-compensated lane assignment.
+/// - Vietnam QCVN 41:2019 Sign Reader: Speed limits (P.127) + Urban Zone (R.420/R.421) + Stop/Traffic Light.
+/// - Universal Auto-Calibrating Camera Optics (`AutoCameraCalibrator`) for iPhone & future dashcams.
 final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     static let shared = AdasVisionEngine()
@@ -287,29 +480,27 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var isProcessingFrame = false
     private var lastFrameTimestamp: CFTimeInterval = 0
     private var lastSignTimestamp: CFTimeInterval = 0
+    private var lastLaneTimestamp: CFTimeInterval = 0
 
-    // Universal self-calibrating optical & geometric camera calibrator
     private let calibrator = AutoCameraCalibrator()
+    private let laneDetector = LaneGeometryDetector()
     private weak var activeCaptureDevice: AVCaptureDevice?
     private var baseDeviceFovDeg: Double = 69.4
 
-    // CoreML YOLO object detector (YOLOv8n.mlmodelc auto-compiled & bundled in CI)
     private var coreMLModel: VNCoreMLModel?
 
     private struct RawVehicleDetection {
         let box: CGRect
         let kind: DetectedVehicleType
         let confidence: Float
+        let isHighConfidence: Bool
     }
 
-    // Multi-frame temporal vehicle tracker state with class-vote hysteresis & velocity coasting
-    private struct TrackedVehicle {
+    private struct ByteTrackedVehicle {
         let id: Int
-        var box: CGRect
+        var kalman: KalmanBox2D
         var kind: DetectedVehicleType
         var classScores: [DetectedVehicleType: Float]
-        var vx: CGFloat
-        var vy: CGFloat
         var prevWidthForFov: Double
         var prevTimestampForFov: CFTimeInterval
         var normalizedDepth: CGFloat
@@ -319,38 +510,38 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var hits: Int
         var missed: Int
     }
-    private var trackedVehicles: [TrackedVehicle] = []
+    private var trackedVehicles: [ByteTrackedVehicle] = []
     private var nextTrackId: Int = 1
 
-    // FCW & Speed Sign temporal state
+    // FCW, Traffic Light & VN Speed/Urban Sign temporal state
     private var smoothedCenterWidth: CGFloat = 0
     private var prevCenterWidth: CGFloat = 0
     private var candidateSignValue: Int?
     private var candidateSignCount: Int = 0
     private var lastSignCandidateTime: Date = .distantPast
 
+    private var candidateTrafficLight: String?
+    private var trafficLightCount: Int = 0
+    private var lastTrafficLightTime: Date = .distantPast
+    private var activeTrafficLight: String?
+
+    private var activeSignAlert: String?
+    private var activeSignAlertExpiry: Date = .distantPast
+
     private let validVnLimits: Set<Int> = [30, 40, 50, 60, 70, 80, 90, 100, 120]
 
-    // Strict Apple Vision VNClassifyImageRequest taxonomy identifiers for real vehicles ONLY
     private let carClassTokens: Set<String> = [
         "car", "automobile", "sedan", "suv", "van", "minivan", "taxi", "cab", "pickup",
         "coupe", "hatchback", "limousine", "jeep", "ambulance", "police_van",
         "sports_car", "convertible", "station_wagon", "recreational_vehicle", "motor_vehicle"
     ]
-    private let motorbikeClassTokens: Set<String> = [
-        "motorcycle", "motorbike", "scooter", "moped"
-    ]
-    private let bicycleClassTokens: Set<String> = [
-        "bicycle", "bike"
-    ]
+    private let motorbikeClassTokens: Set<String> = ["motorcycle", "motorbike", "scooter", "moped"]
+    private let bicycleClassTokens: Set<String> = ["bicycle", "bike"]
     private let truckClassTokens: Set<String> = [
         "truck", "fire_engine", "tractor", "trailer", "moving_van", "tow_truck", "pickup_truck"
     ]
-    private let busClassTokens: Set<String> = [
-        "bus", "school_bus", "trolleybus", "coach", "minibus"
-    ]
+    private let busClassTokens: Set<String> = ["bus", "school_bus", "trolleybus", "coach", "minibus"]
 
-    // Strong non-vehicle tokens to reject buildings, roads, dashboards, signs, and indoor objects
     private let nonVehicleRejectTokens: Set<String> = [
         "keyboard", "computer_keyboard", "laptop", "notebook_computer", "computer",
         "monitor", "screen", "television", "desk", "furniture", "indoor", "room",
@@ -367,7 +558,10 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     private func loadOptionalCoreMLModel() {
-        let candidateNames = ["YOLOv8n", "yolov8n", "YOLO11n", "yolo11n", "VehicleDetector"]
+        let candidateNames = [
+            "YOLO11s", "yolo11s", "YOLOv8s", "yolov8s",
+            "YOLO11n", "yolo11n", "YOLOv8n", "yolov8n", "VehicleDetector"
+        ]
         for name in candidateNames {
             if let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") {
                 let cfg = MLModelConfiguration()
@@ -381,7 +575,6 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    /// Manually reset auto-calibration (e.g. after moving phone mount or switching dashcam angle).
     func resetCameraCalibration() {
         inferenceQueue.async { [weak self] in
             guard let self = self else { return }
@@ -396,7 +589,6 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     /// Universal entry point for future external dashcam / Wi-Fi RTSP / USB-C UVC video feeds.
-    /// Automatically switches calibration profile to `sourceId` and self-calibrates geometry + FOV.
     func processExternalFrame(
         _ pixelBuffer: CVPixelBuffer,
         sourceId: String,
@@ -453,12 +645,18 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 self.trackedVehicles.removeAll()
                 self.smoothedCenterWidth = 0
                 self.prevCenterWidth = 0
+                self.activeTrafficLight = nil
+                self.activeSignAlert = nil
             }
             TelemetryStore.shared.update {
                 $0.aiCameraActive = false
                 $0.aiStatusText = "AI Camera tắt"
                 $0.detectedVehicles = []
                 $0.fcwWarning = false
+                $0.roadCurvature = 0
+                $0.ldwDirection = 0
+                $0.aiTrafficLightState = nil
+                $0.aiSignAlertText = nil
             }
         }
     }
@@ -482,7 +680,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 $0.aiHorizonY = CGFloat(self.calibrator.horizonY)
                 $0.aiCameraCalibrated = self.calibrator.isCalibrated
                 $0.aiCalibrationProgress = self.calibrator.progress
-                $0.aiStatusText = self.coreMLModel != nil ? "AI YOLO + Tự căn góc" : "AI Vision + Tự căn góc"
+                $0.aiStatusText = self.coreMLModel != nil ? "AI YOLO11s • ByteTrack" : "AI Vision • ByteTrack"
             }
             DispatchQueue.main.async { completion?(true) }
         }
@@ -547,7 +745,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return effRad * 180.0 / .pi
     }
 
-    // MARK: - Frame Processing (~12 fps YOLO / ~10 fps Vision, ~3.5 fps Accurate Sign OCR)
+    // MARK: - Frame Processing (~12 fps YOLO11s + ByteTrack, ~6 fps Lane Curve, ~3.5 fps VN Signs)
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard isRunning, !isProcessingFrame else { return }
         let now = CACurrentMediaTime()
@@ -568,6 +766,13 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
         let pxW = Double(CVPixelBufferGetWidth(pixelBuffer))
         let pxH = Double(CVPixelBufferGetHeight(pixelBuffer))
+        let egoSpeedKmh = TelemetryStore.shared.snapshot.speedKmh ?? 0
+
+        // Run real-time lane marking & curve detection (~6 fps)
+        if (now - lastLaneTimestamp) >= 0.16 {
+            lastLaneTimestamp = now
+            laneDetector.analyze(pixelBuffer: pixelBuffer, horizonY: calibrator.horizonY, egoSpeedKmh: egoSpeedKmh)
+        }
 
         let runSignOcr = (now - lastSignTimestamp) >= 0.28
         if runSignOcr { lastSignTimestamp = now }
@@ -575,15 +780,20 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         var stage1Requests: [VNRequest] = []
 
-        var rawVerifiedDetections: [RawVehicleDetection] = []
+        var rawDetections: [RawVehicleDetection] = []
         var saliencyCandidates: [CGRect] = []
         var recognizedLimit: Int? = nil
+        var detectedTrafficLightBox: CGRect? = nil
+        var detectedStopSign = false
 
-        // 1A. Vehicle Detection (CoreML YOLOv8n preferred; strict Vision fallback if absent)
+        // 1A. CoreML YOLO11s (Vehicles + Traffic Lights + Stop Signs)
         if let mlModel = coreMLModel {
             let mlReq = VNCoreMLRequest(model: mlModel) { req, _ in
                 if let objs = req.results as? [VNRecognizedObjectObservation] {
-                    rawVerifiedDetections = self.extractCoreMLVehicles(objs)
+                    let parsed = self.extractCoreMLObjects(objs)
+                    rawDetections = parsed.vehicles
+                    detectedTrafficLightBox = parsed.trafficLightBox
+                    detectedStopSign = parsed.hasStopSign
                 }
             }
             mlReq.imageCropAndScaleOption = .scaleFill
@@ -599,7 +809,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             stage1Requests.append(salReq)
         }
 
-        // 2. Vietnam Speed Limit Sign Recognition (Right roadside + overhead gantry ROI)
+        // 2. Vietnam QCVN 41:2019 Speed Sign OCR
         if runSignOcr {
             let ocrReq = VNRecognizeTextRequest { req, _ in
                 if let obs = req.results as? [VNRecognizedTextObservation] {
@@ -619,7 +829,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             return
         }
 
-        // 1B. Strict Neural Engine Vehicle Verification (Fallback path only when CoreML absent)
+        // 1B. Native Vision Fallback (when CoreML absent)
         if coreMLModel == nil && !saliencyCandidates.isEmpty {
             let topCandidates = Array(saliencyCandidates.prefix(4))
             var classifyReqs: [VNRequest] = []
@@ -637,32 +847,27 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
 
             if !classifyReqs.isEmpty {
-                do {
-                    try handler.perform(classifyReqs)
-                } catch {
-                    // Leave verifiedKinds nil on error
-                }
+                do { try handler.perform(classifyReqs) } catch {}
                 for (idx, kindOpt) in verifiedKinds.enumerated() {
                     if let kind = kindOpt {
-                        rawVerifiedDetections.append(
-                            RawVehicleDetection(box: topCandidates[idx], kind: kind, confidence: 0.55)
+                        rawDetections.append(
+                            RawVehicleDetection(box: topCandidates[idx], kind: kind, confidence: 0.55, isHighConfidence: true)
                         )
                     }
                 }
             }
         }
 
-        // 1C. Universal Auto-Calibrating Distance & Zero-Jitter Temporal Tracking
-        let egoSpeedKmh = TelemetryStore.shared.snapshot.speedKmh ?? 0
-        let stableVehicles = updateVehicleTracks(
-            with: rawVerifiedDetections,
+        // 1C. Two-Stage ByteTrack + 2D Kalman Filter + Curve-Compensated Lane Assignment
+        let stableVehicles = updateByteTracks(
+            with: rawDetections,
             frameW: pxW,
             frameH: pxH,
             now: now,
             egoSpeedKmh: egoSpeedKmh
         )
 
-        // 3. Evaluate Forward Collision Warning (FCW) on confirmed center-lane lead vehicle
+        // 3. Forward Collision Warning (FCW) on center-lane lead vehicle
         var fcw = false
         if let lead = stableVehicles.first(where: { $0.laneOffset == 0 }) {
             let curW = lead.visionBox.width
@@ -682,10 +887,38 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             prevCenterWidth = 0
         }
 
-        // 4. Debounce Recognized Speed Sign (2 confirmations within 2.8s)
+        // 4. Traffic Light Color Classification + VN Urban Zone Sign (R.420 / R.421) + STOP Sign
+        let nowDate = Date()
+        if let tlBox = detectedTrafficLightBox,
+           let tlState = classifyTrafficLightColor(in: tlBox, pixelBuffer: pixelBuffer) {
+            if tlState == candidateTrafficLight && nowDate.timeIntervalSince(lastTrafficLightTime) <= 1.6 {
+                trafficLightCount += 1
+            } else {
+                candidateTrafficLight = tlState
+                trafficLightCount = 1
+            }
+            lastTrafficLightTime = nowDate
+            if trafficLightCount >= 2 {
+                activeTrafficLight = tlState
+            }
+        } else if nowDate.timeIntervalSince(lastTrafficLightTime) > 1.8 {
+            activeTrafficLight = nil
+            trafficLightCount = 0
+        }
+
+        if detectedStopSign {
+            activeSignAlert = "Biển STOP"
+            activeSignAlertExpiry = nowDate.addingTimeInterval(3.0)
+        } else if runSignOcr, let urbanSign = detectVietnamUrbanZoneSign(in: pixelBuffer) {
+            activeSignAlert = urbanSign
+            activeSignAlertExpiry = nowDate.addingTimeInterval(4.0)
+        } else if nowDate > activeSignAlertExpiry {
+            activeSignAlert = nil
+        }
+
+        // 5. Debounce Recognized Speed Limit Sign (P.127: 2 confirmations within 2.8s)
         var confirmedLimit: Int? = nil
         if let val = recognizedLimit {
-            let nowDate = Date()
             if val == candidateSignValue && nowDate.timeIntervalSince(lastSignCandidateTime) <= 2.8 {
                 candidateSignCount += 1
             } else {
@@ -702,6 +935,10 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let currentHorizon = CGFloat(calibrator.horizonY)
         let calibrated = calibrator.isCalibrated
         let calibProgress = calibrator.progress
+        let curveVal = CGFloat(laneDetector.smoothedCurvature)
+        let ldwVal = laneDetector.ldwDirection
+        let tlBadge = activeTrafficLight
+        let signAlert = activeSignAlert
 
         TelemetryStore.shared.update { snap in
             snap.detectedVehicles = stableVehicles
@@ -709,72 +946,127 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             snap.aiHorizonY = currentHorizon
             snap.aiCameraCalibrated = calibrated
             snap.aiCalibrationProgress = calibProgress
+            snap.roadCurvature = curveVal
+            snap.ldwDirection = ldwVal
+            snap.aiTrafficLightState = tlBadge
+            snap.aiSignAlertText = signAlert
 
             if let limit = confirmedLimit {
                 snap.speedLimitKmh = limit
                 snap.speedLimitFromSign = true
                 snap.speedLimitSource = "Biển báo AI"
-                snap.lastSignTime = Date()
+                snap.lastSignTime = nowDate
                 snap.aiStatusText = "Biển báo: \(limit) km/h"
+            } else if let tl = tlBadge, tl == "Đỏ" {
+                snap.aiStatusText = "Đèn đỏ phía trước"
+            } else if let alert = signAlert {
+                snap.aiStatusText = alert
+            } else if ldwVal != 0 {
+                snap.aiStatusText = ldwVal < 0 ? "Lệch làn trái!" : "Lệch làn phải!"
             } else if !stableVehicles.isEmpty {
-                let nearestCar = stableVehicles.min { $0.estimatedMeters < $1.estimatedMeters }
-                let tag = calibrated ? "" : " (căn góc…)"
-                if stableVehicles.count == 1, let v = nearestCar {
-                    snap.aiStatusText = "\(v.vehicleType.shortLabel) • \(v.estimatedMeters)m\(tag)"
-                } else if let v = nearestCar {
-                    snap.aiStatusText = "\(stableVehicles.count) xe • \(v.vehicleType.shortLabel) \(v.estimatedMeters)m"
+                let tag = calibrated ? "" : " • căn góc"
+                if stableVehicles.count == 1, let v = stableVehicles.first {
+                    snap.aiStatusText = "\(v.vehicleType.shortLabel)\(tag)"
                 } else {
-                    snap.aiStatusText = "\(stableVehicles.count) xe\(tag)"
+                    snap.aiStatusText = "\(stableVehicles.count) phương tiện\(tag)"
                 }
             } else if !calibrated {
                 let pct = Int((calibProgress * 100).rounded())
                 snap.aiStatusText = pct > 0 ? "Tự căn góc \(pct)%" : "AI đang tự căn góc"
             } else {
-                snap.aiStatusText = self.coreMLModel != nil ? "AI YOLO • Đã căn góc" : "AI Vision • Đã căn góc"
+                snap.aiStatusText = self.coreMLModel != nil ? "AI YOLO11s • ByteTrack" : "AI Vision • Đã căn góc"
             }
         }
     }
 
-    // MARK: - Stage 1A/1B: CoreML YOLO + Strict Native Vision Classification
-    private func extractCoreMLVehicles(_ observations: [VNRecognizedObjectObservation]) -> [RawVehicleDetection] {
+    // MARK: - Stage 1A: CoreML YOLO11s Extraction (High + Low Confidence for ByteTrack, Traffic Light, Stop Sign)
+    private func extractCoreMLObjects(_ observations: [VNRecognizedObjectObservation]) -> (
+        vehicles: [RawVehicleDetection],
+        trafficLightBox: CGRect?,
+        hasStopSign: Bool
+    ) {
+        var personBoxes: [CGRect] = []
+        var bestTrafficLight: (box: CGRect, conf: Float)? = nil
+        var hasStopSign = false
+
+        for obs in observations where obs.confidence >= 0.35 {
+            guard let lbl = obs.labels.first?.identifier.lowercased() else { continue }
+            if lbl == "person" {
+                personBoxes.append(obs.boundingBox)
+            } else if lbl == "traffic light" && obs.confidence >= 0.42 && obs.boundingBox.midY >= 0.45 {
+                if bestTrafficLight == nil || obs.confidence > bestTrafficLight!.conf {
+                    bestTrafficLight = (obs.boundingBox, obs.confidence)
+                }
+            } else if lbl == "stop sign" && obs.confidence >= 0.50 && obs.boundingBox.midY >= 0.35 {
+                hasStopSign = true
+            }
+        }
+
         var candidates: [RawVehicleDetection] = []
-        for obs in observations where obs.confidence >= 0.45 {
+        let maxMidY = min(0.84, CGFloat(calibrator.horizonY) + 0.26)
+
+        for obs in observations {
             guard let top = obs.labels.first else { continue }
             let label = top.identifier.lowercased()
-            let kind: DetectedVehicleType
-            if label == "car" || label == "van" || label == "suv" {
-                kind = .car
-            } else if label == "motorcycle" || label == "motorbike" {
+            let conf = obs.confidence
+            guard conf >= 0.16 else { continue }
+
+            let b = obs.boundingBox
+            guard b.width >= 0.028 && b.width <= 0.78 else { continue }
+            guard b.height >= 0.026 && b.height <= 0.68 else { continue }
+            guard b.minY >= 0.12 && b.midY <= maxMidY else { continue }
+
+            var kind: DetectedVehicleType
+            let highThresh: Float
+            if label == "motorcycle" || label == "motorbike" {
                 kind = .motorbike
+                highThresh = 0.34
             } else if label == "bicycle" {
                 kind = .bicycle
+                highThresh = 0.36
             } else if label == "truck" {
                 kind = .truck
+                highThresh = 0.36
             } else if label == "bus" {
                 kind = .bus
+                highThresh = 0.36
+            } else if label == "car" || label == "van" || label == "suv" {
+                highThresh = 0.44
+                let aspect = b.width / max(0.001, b.height)
+                let hasRider = personBoxes.contains { p in
+                    let inter = p.intersection(b)
+                    return !inter.isNull && (inter.width * inter.height) > (b.width * b.height * 0.18)
+                }
+                kind = (aspect < 0.72 && hasRider) ? .motorbike : .car
             } else {
                 continue
             }
 
-            let b = obs.boundingBox
-            guard b.width >= 0.032 && b.width <= 0.78 else { continue }
-            guard b.height >= 0.028 && b.height <= 0.65 else { continue }
-            // Adapt road-corridor ceiling dynamically to calibrated horizon
-            let maxMidY = min(0.84, CGFloat(calibrator.horizonY) + 0.28)
-            guard b.midY >= 0.14 && b.midY <= maxMidY else { continue }
-            candidates.append(RawVehicleDetection(box: b, kind: kind, confidence: obs.confidence))
+            candidates.append(RawVehicleDetection(
+                box: b,
+                kind: kind,
+                confidence: conf,
+                isHighConfidence: conf >= highThresh
+            ))
         }
 
-        // Greedy NMS (IoU >= 0.45)
+        // Priority-aware NMS
         let sorted = candidates.sorted { $0.confidence > $1.confidence }
         var kept: [RawVehicleDetection] = []
         for det in sorted {
-            let overlaps = kept.contains { boxIoU($0.box, det.box) >= 0.45 }
-            if !overlaps {
+            if let existingIdx = kept.firstIndex(where: { boxIoU($0.box, det.box) >= 0.48 }) {
+                let existing = kept[existingIdx]
+                let aspect = det.box.width / max(0.001, det.box.height)
+                if existing.kind == .car && (det.kind == .truck || det.kind == .bus) && (aspect <= 1.25 || det.box.width >= 0.15) {
+                    kept[existingIdx] = det
+                } else if existing.kind == .car && det.kind == .motorbike && aspect < 0.80 {
+                    kept[existingIdx] = det
+                }
+            } else {
                 kept.append(det)
             }
         }
-        return kept
+        return (kept, bestTrafficLight?.box, hasStopSign)
     }
 
     private func extractSaliencyCandidateBoxes(_ boxes: [VNRectangleObservation]) -> [CGRect] {
@@ -816,41 +1108,22 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             if obs.confidence < 0.10 { break }
             let id = obs.identifier.lowercased()
             if carClassTokens.contains(id) {
-                if obs.confidence > bestVehicleConf {
-                    bestVehicleConf = obs.confidence
-                    bestKind = .car
-                }
+                if obs.confidence > bestVehicleConf { bestVehicleConf = obs.confidence; bestKind = .car }
             } else if motorbikeClassTokens.contains(id) {
-                if obs.confidence > bestVehicleConf {
-                    bestVehicleConf = obs.confidence
-                    bestKind = .motorbike
-                }
+                if obs.confidence > bestVehicleConf { bestVehicleConf = obs.confidence; bestKind = .motorbike }
             } else if bicycleClassTokens.contains(id) {
-                if obs.confidence > bestVehicleConf {
-                    bestVehicleConf = obs.confidence
-                    bestKind = .bicycle
-                }
+                if obs.confidence > bestVehicleConf { bestVehicleConf = obs.confidence; bestKind = .bicycle }
             } else if truckClassTokens.contains(id) {
-                if obs.confidence > bestVehicleConf {
-                    bestVehicleConf = obs.confidence
-                    bestKind = .truck
-                }
+                if obs.confidence > bestVehicleConf { bestVehicleConf = obs.confidence; bestKind = .truck }
             } else if busClassTokens.contains(id) {
-                if obs.confidence > bestVehicleConf {
-                    bestVehicleConf = obs.confidence
-                    bestKind = .bus
-                }
+                if obs.confidence > bestVehicleConf { bestVehicleConf = obs.confidence; bestKind = .bus }
             } else if nonVehicleRejectTokens.contains(id) {
-                if obs.confidence > bestRejectConf {
-                    bestRejectConf = obs.confidence
-                }
+                if obs.confidence > bestRejectConf { bestRejectConf = obs.confidence }
             }
         }
 
         guard bestVehicleConf >= 0.42 else { return nil }
-        if bestRejectConf > 0.35 && bestRejectConf > bestVehicleConf * 0.90 {
-            return nil
-        }
+        if bestRejectConf > 0.35 && bestRejectConf > bestVehicleConf * 0.90 { return nil }
         return bestKind
     }
 
@@ -862,178 +1135,143 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         frameH: Double
     ) -> Double {
         let (fNormX, fNormY) = calibrator.focalLengths(frameW: frameW, frameH: frameH)
-
-        // 1. Optical pinhole distance from per-class real-world width
         let widthDistM = (kind.realWidthMeters * fNormX) / max(0.025, Double(box.width))
 
-        // 2. Ground-plane tire-contact distance using auto-calibrated horizonY & mountHeightM
         var rawCamDistM = widthDistM
         let belowHorizon = calibrator.horizonY - Double(box.minY)
         if belowHorizon >= 0.016 && belowHorizon <= 0.48 {
             let groundDistM = (calibrator.mountHeightM * fNormY) / belowHorizon
             if groundDistM >= widthDistM * 0.48 && groundDistM <= widthDistM * 2.05 {
-                let groundWeight: Double
-                if calibrator.isCalibrated {
-                    // Motorbikes have narrower width boxes -> lean more on calibrated ground contact
-                    groundWeight = (kind == .motorbike || kind == .bicycle) ? 0.42 : 0.30
-                } else {
-                    groundWeight = 0.18
-                }
+                let groundWeight: Double = calibrator.isCalibrated
+                    ? ((kind == .motorbike || kind == .bicycle) ? 0.42 : 0.30)
+                    : 0.18
                 rawCamDistM = widthDistM * (1.0 - groundWeight) + groundDistM * groundWeight
             }
         }
 
-        // Subtract front bumper offset for selected vehicle profile (e.g. Honda City RS = 1.8m)
         let bumperOffsetM = VehicleProfileStore.shared.cameraToBumperMeters
         return max(2.0, min(90.0, rawCamDistM - bumperOffsetM))
     }
 
-    // MARK: - Stage 1D: Zero-Jitter Adaptive Temporal Tracker + Coasting + Online Calibration Feed
-    private func updateVehicleTracks(
+    // MARK: - Stage 1D: Two-Stage ByteTrack + 2D Kalman Filter
+    private func updateByteTracks(
         with detections: [RawVehicleDetection],
         frameW: Double,
         frameH: Double,
         now: CFTimeInterval,
         egoSpeedKmh: Int
     ) -> [DetectedVehicle] {
-        var matchedTrackIndices: Set<Int> = []
         let requiredHits = (coreMLModel != nil) ? 3 : 4
+        let highDets = detections.filter { $0.isHighConfidence }
+        let lowDets = detections.filter { !$0.isHighConfidence }
 
-        for det in detections {
-            let box = det.box
-            let estMeters = estimateCalibratedDistanceMeters(
-                box: box,
-                kind: det.kind,
-                frameW: frameW,
-                frameH: frameH
-            )
-            let normDepth = max(0.06, min(0.86, CGFloat(estMeters) / 72.0))
+        // Step 1: Kalman predict for all existing tracks
+        for idx in trackedVehicles.indices {
+            trackedVehicles[idx].kalman.predict(dt: 1.0, coasting: trackedVehicles[idx].missed > 0)
+        }
 
-            var bestIdx: Int? = nil
+        var matchedTrackIndices = Set<Int>()
+        var matchedHighDetIndices = Set<Int>()
+
+        // Step 2 (ByteTrack Stage 1): Associate high-confidence detections to predicted tracks
+        for (dIdx, det) in highDets.enumerated() {
+            var bestTIdx: Int? = nil
             var bestScore: CGFloat = 0
-
-            for idx in trackedVehicles.indices where !matchedTrackIndices.contains(idx) {
-                let tr = trackedVehicles[idx]
-                let iou = boxIoU(tr.box, box)
-                let dist = hypot(tr.box.midX - box.midX, tr.box.midY - box.midY)
+            for tIdx in trackedVehicles.indices where !matchedTrackIndices.contains(tIdx) {
+                let predBox = trackedVehicles[tIdx].kalman.rect
+                let iou = boxIoU(predBox, det.box)
+                let dist = hypot(predBox.midX - det.box.midX, predBox.midY - det.box.midY)
                 if iou >= 0.18 || dist <= 0.14 {
                     let score = iou + max(0, 0.18 - dist)
                     if score > bestScore {
                         bestScore = score
-                        bestIdx = idx
+                        bestTIdx = tIdx
                     }
                 }
             }
-
-            if let idx = bestIdx {
-                matchedTrackIndices.insert(idx)
-                var tr = trackedVehicles[idx]
-
-                let moveDelta = hypot(box.midX - tr.box.midX, box.midY - tr.box.midY)
-                let alpha: CGFloat
-                if moveDelta < 0.012 {
-                    alpha = 0.10
-                } else if moveDelta < 0.035 {
-                    alpha = 0.20
-                } else {
-                    alpha = 0.34
-                }
-
-                let newX = tr.box.origin.x * (1 - alpha) + box.origin.x * alpha
-                let newY = tr.box.origin.y * (1 - alpha) + box.origin.y * alpha
-                let newW = tr.box.width * (1 - alpha) + box.width * alpha
-                let newH = tr.box.height * (1 - alpha) + box.height * alpha
-
-                tr.vx = tr.vx * 0.70 + (newX - tr.box.origin.x) * 0.30
-                tr.vy = tr.vy * 0.70 + (newY - tr.box.origin.y) * 0.30
-                tr.box = CGRect(x: newX, y: newY, width: newW, height: newH)
-                // Exponentially decayed class-vote hysteresis prevents label flickering
-                for (k, v) in tr.classScores {
-                    tr.classScores[k] = v * 0.78
-                }
-                tr.classScores[det.kind, default: 0] += det.confidence
-                if let winner = tr.classScores.max(by: { $0.value < $1.value })?.key {
-                    tr.kind = winner
-                }
-
-                let distAlpha = Double(alpha)
-                tr.estimatedMeters = tr.estimatedMeters * (1 - distAlpha) + estMeters * distAlpha
-                if abs(tr.estimatedMeters - Double(tr.displayedMeters)) >= 0.75 {
-                    tr.displayedMeters = max(2, min(90, Int(tr.estimatedMeters.rounded())))
-                }
-                tr.normalizedDepth = tr.normalizedDepth * (1 - alpha) + normDepth * alpha
-                tr.laneOffset = laneOffsetWithHysteresis(midX: tr.box.midX, estimatedBumperMeters: tr.estimatedMeters, frameW: frameW, frameH: frameH, previousLane: tr.laneOffset)
-                tr.hits = min(40, tr.hits + 1)
-                tr.missed = 0
-
-                // Feed confirmed steady tracks into universal AutoCameraCalibrator
-                if tr.hits >= requiredHits {
-                    calibrator.observeConfirmedVehicle(
-                        box: tr.box,
-                        realWidthM: tr.kind.realWidthMeters,
-                        frameW: frameW,
-                        frameH: frameH
-                    )
-                    if (now - tr.prevTimestampForFov) >= 0.25 {
-                        calibrator.refineExternalFovFromMotion(
-                            prevWidth: tr.prevWidthForFov,
-                            currWidth: Double(tr.box.width),
-                            dtSec: now - tr.prevTimestampForFov,
-                            egoSpeedMps: Double(egoSpeedKmh) / 3.6,
-                            realWidthM: tr.kind.realWidthMeters,
-                            frameW: frameW,
-                            frameH: frameH
-                        )
-                        tr.prevWidthForFov = Double(tr.box.width)
-                        tr.prevTimestampForFov = now
-                    }
-                }
-
-                trackedVehicles[idx] = tr
-            } else if trackedVehicles.count < 12 {
-                let lane = laneOffsetWithHysteresis(midX: box.midX, estimatedBumperMeters: estMeters, frameW: frameW, frameH: frameH, previousLane: nil)
-                let roundedM = max(2, min(90, Int(estMeters.rounded())))
-                let newTrack = TrackedVehicle(
-                    id: nextTrackId,
-                    box: box,
-                    kind: det.kind,
-                    classScores: [det.kind: det.confidence],
-                    vx: 0,
-                    vy: 0,
-                    prevWidthForFov: Double(box.width),
-                    prevTimestampForFov: now,
-                    normalizedDepth: normDepth,
-                    estimatedMeters: estMeters,
-                    displayedMeters: roundedM,
-                    laneOffset: lane,
-                    hits: 1,
-                    missed: 0
+            if let tIdx = bestTIdx {
+                matchedTrackIndices.insert(tIdx)
+                matchedHighDetIndices.insert(dIdx)
+                applyDetectionUpdate(
+                    trackIndex: tIdx,
+                    det: det,
+                    isLowConf: false,
+                    frameW: frameW,
+                    frameH: frameH,
+                    now: now,
+                    egoSpeedKmh: egoSpeedKmh,
+                    requiredHits: requiredHits
                 )
-                nextTrackId += 1
-                trackedVehicles.append(newTrack)
-                matchedTrackIndices.insert(trackedVehicles.count - 1)
             }
         }
 
-        // Smooth velocity coasting for briefly missed tracks
+        // Step 3 (ByteTrack Stage 2): Recover remaining confirmed tracks using low-confidence detections
+        var matchedLowDetIndices = Set<Int>()
+        for tIdx in trackedVehicles.indices where !matchedTrackIndices.contains(tIdx) && trackedVehicles[tIdx].hits >= requiredHits {
+            let predBox = trackedVehicles[tIdx].kalman.rect
+            var bestDIdx: Int? = nil
+            var bestIoU: CGFloat = 0.28
+            for (dIdx, det) in lowDets.enumerated() where !matchedLowDetIndices.contains(dIdx) {
+                let iou = boxIoU(predBox, det.box)
+                if iou > bestIoU {
+                    bestIoU = iou
+                    bestDIdx = dIdx
+                }
+            }
+            if let dIdx = bestDIdx {
+                matchedTrackIndices.insert(tIdx)
+                matchedLowDetIndices.insert(dIdx)
+                applyDetectionUpdate(
+                    trackIndex: tIdx,
+                    det: lowDets[dIdx],
+                    isLowConf: true,
+                    frameW: frameW,
+                    frameH: frameH,
+                    now: now,
+                    egoSpeedKmh: egoSpeedKmh,
+                    requiredHits: requiredHits
+                )
+            }
+        }
+
+        // Step 4: Spawn new tentative tracks ONLY from unmatched high-confidence detections
+        for (dIdx, det) in highDets.enumerated() where !matchedHighDetIndices.contains(dIdx) {
+            guard trackedVehicles.count < 14 else { break }
+            let estMeters = estimateCalibratedDistanceMeters(box: det.box, kind: det.kind, frameW: frameW, frameH: frameH)
+            let normDepth = max(0.06, min(0.86, CGFloat(estMeters) / 72.0))
+            let lane = laneOffsetWithHysteresis(
+                midX: det.box.midX,
+                estimatedBumperMeters: estMeters,
+                frameW: frameW,
+                frameH: frameH,
+                previousLane: nil
+            )
+            let newTrack = ByteTrackedVehicle(
+                id: nextTrackId,
+                kalman: KalmanBox2D(box: det.box),
+                kind: det.kind,
+                classScores: [det.kind: det.confidence],
+                prevWidthForFov: Double(det.box.width),
+                prevTimestampForFov: now,
+                normalizedDepth: normDepth,
+                estimatedMeters: estMeters,
+                displayedMeters: max(2, min(90, Int(estMeters.rounded()))),
+                laneOffset: lane,
+                hits: 1,
+                missed: 0
+            )
+            nextTrackId += 1
+            trackedVehicles.append(newTrack)
+            matchedTrackIndices.insert(trackedVehicles.count - 1)
+        }
+
+        // Step 5: Age unmatched tracks (Kalman already predicted their coasted position!)
         for idx in trackedVehicles.indices where !matchedTrackIndices.contains(idx) {
-            var tr = trackedVehicles[idx]
-            tr.missed += 1
-            if tr.hits >= requiredHits && tr.missed <= 6 {
-                let damp: CGFloat = 0.65
-                tr.vx *= damp
-                tr.vy *= damp
-                tr.box.origin.x = max(0, min(1.0 - tr.box.width, tr.box.origin.x + tr.vx))
-                tr.box.origin.y = max(0, min(1.0 - tr.box.height, tr.box.origin.y + tr.vy))
-            }
-            trackedVehicles[idx] = tr
+            trackedVehicles[idx].missed += 1
         }
-
         trackedVehicles.removeAll { tr in
-            if tr.hits < requiredHits {
-                return tr.missed >= 2
-            }
-            return tr.missed > 6
+            if tr.hits < requiredHits { return tr.missed >= 2 }
+            return tr.missed > 10
         }
 
         let confirmed = trackedVehicles
@@ -1044,7 +1282,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     laneOffset: tr.laneOffset,
                     normalizedDepth: tr.normalizedDepth,
                     estimatedMeters: tr.displayedMeters,
-                    visionBox: tr.box,
+                    visionBox: tr.kalman.rect,
                     vehicleType: tr.kind
                 )
             }
@@ -1052,8 +1290,74 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return deduplicateByLane(confirmed)
     }
 
-    /// Perspective-accurate lane classifier using real-world lateral offset in meters:
-    /// lateralM = ((box.midX - 0.5) * camDistM) / fNormX (standard VN lane width ≈ 3.5m).
+    private func applyDetectionUpdate(
+        trackIndex: Int,
+        det: RawVehicleDetection,
+        isLowConf: Bool,
+        frameW: Double,
+        frameH: Double,
+        now: CFTimeInterval,
+        egoSpeedKmh: Int,
+        requiredHits: Int
+    ) {
+        var tr = trackedVehicles[trackIndex]
+        tr.kalman.update(with: det.box, isLowConfidence: isLowConf)
+
+        // Class-vote hysteresis (weight high-conf stronger than low-conf recovery)
+        for (k, v) in tr.classScores {
+            tr.classScores[k] = v * 0.78
+        }
+        tr.classScores[det.kind, default: 0] += isLowConf ? (det.confidence * 0.45) : det.confidence
+        if let winner = tr.classScores.max(by: { $0.value < $1.value })?.key {
+            tr.kind = winner
+        }
+
+        let smoothedBox = tr.kalman.rect
+        let estMeters = estimateCalibratedDistanceMeters(box: smoothedBox, kind: tr.kind, frameW: frameW, frameH: frameH)
+        let normDepth = max(0.06, min(0.86, CGFloat(estMeters) / 72.0))
+        let distAlpha = isLowConf ? 0.08 : 0.18
+
+        tr.estimatedMeters = tr.estimatedMeters * (1.0 - distAlpha) + estMeters * distAlpha
+        if abs(tr.estimatedMeters - Double(tr.displayedMeters)) >= 0.75 {
+            tr.displayedMeters = max(2, min(90, Int(tr.estimatedMeters.rounded())))
+        }
+        tr.normalizedDepth = tr.normalizedDepth * CGFloat(1.0 - distAlpha) + normDepth * CGFloat(distAlpha)
+        tr.laneOffset = laneOffsetWithHysteresis(
+            midX: smoothedBox.midX,
+            estimatedBumperMeters: tr.estimatedMeters,
+            frameW: frameW,
+            frameH: frameH,
+            previousLane: tr.laneOffset
+        )
+        tr.hits = min(60, tr.hits + 1)
+        tr.missed = 0
+
+        if !isLowConf && tr.hits >= requiredHits {
+            calibrator.observeConfirmedVehicle(
+                box: smoothedBox,
+                realWidthM: tr.kind.realWidthMeters,
+                frameW: frameW,
+                frameH: frameH
+            )
+            if (now - tr.prevTimestampForFov) >= 0.25 {
+                calibrator.refineExternalFovFromMotion(
+                    prevWidth: tr.prevWidthForFov,
+                    currWidth: Double(smoothedBox.width),
+                    dtSec: now - tr.prevTimestampForFov,
+                    egoSpeedMps: Double(egoSpeedKmh) / 3.6,
+                    realWidthM: tr.kind.realWidthMeters,
+                    frameW: frameW,
+                    frameH: frameH
+                )
+                tr.prevWidthForFov = Double(smoothedBox.width)
+                tr.prevTimestampForFov = now
+            }
+        }
+
+        trackedVehicles[trackIndex] = tr
+    }
+
+    /// Curve-compensated perspective metric lane classifier (3.5m VN lane width).
     private func laneOffsetWithHysteresis(
         midX: CGFloat,
         estimatedBumperMeters: Double,
@@ -1063,25 +1367,24 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     ) -> Int {
         let (fNormX, _) = calibrator.focalLengths(frameW: frameW, frameH: frameH)
         let camDistM = estimatedBumperMeters + VehicleProfileStore.shared.cameraToBumperMeters
-        let lateralM = ((Double(midX) - 0.5) * camDistM) / max(0.35, fNormX)
-        let halfLane = 1.75   // 3.5m standard lane width
-        let hyst = 0.38       // hysteresis prevents flickering near dashed line
+
+        // Compensate for road curvature at distance camDistM
+        let depthNorm = max(0.0, min(1.0, camDistM / 65.0))
+        let curveShiftX = laneDetector.smoothedCurvature * (depthNorm * depthNorm) * 0.16
+        let correctedMidX = Double(midX) - curveShiftX
+
+        let lateralM = ((correctedMidX - 0.5) * camDistM) / max(0.35, fNormX)
+        let halfLane = 1.75
+        let hyst = 0.38
 
         let rawLane: Int
-        if lateralM < -(halfLane + 3.5) {
-            rawLane = -2
-        } else if lateralM < -halfLane {
-            rawLane = -1
-        } else if lateralM > (halfLane + 3.5) {
-            rawLane = 2
-        } else if lateralM > halfLane {
-            rawLane = 1
-        } else {
-            rawLane = 0
-        }
+        if lateralM < -(halfLane + 3.5) { rawLane = -2 }
+        else if lateralM < -halfLane { rawLane = -1 }
+        else if lateralM > (halfLane + 3.5) { rawLane = 2 }
+        else if lateralM > halfLane { rawLane = 1 }
+        else { rawLane = 0 }
 
         guard let prev = previousLane, prev != rawLane else { return rawLane }
-        // Require crossing the lane boundary by at least `hyst` meters before switching lanes
         let boundaryM = (Double(prev) + (rawLane > prev ? 0.5 : -0.5)) * 3.5
         if rawLane > prev {
             return (lateralM > boundaryM + hyst) ? rawLane : prev
@@ -1100,7 +1403,6 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     private func deduplicateByLane(_ items: [DetectedVehicle]) -> [DetectedVehicle] {
-        // Keep up to 2 distinct vehicles per lane (separated by >= 7m) so multi-car highways show multiple vehicles
         var grouped: [Int: [DetectedVehicle]] = [:]
         for v in items.sorted(by: { $0.estimatedMeters < $1.estimatedMeters }) {
             var list = grouped[v.laneOffset] ?? []
@@ -1115,7 +1417,101 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             .map { $0 }
     }
 
-    // MARK: - Vietnam Speed Sign Parser (QCVN 41:2019 P.127: Accurate OCR + Dual-Ring Red/White Check)
+    // MARK: - Traffic Light Color & Vietnam QCVN 41:2019 Sign Detectors
+    private func classifyTrafficLightColor(in normBox: CGRect, pixelBuffer: CVPixelBuffer) -> String? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        let x0 = max(0, Int(normBox.minX * CGFloat(width)))
+        let x1 = min(width - 1, Int(normBox.maxX * CGFloat(width)))
+        let yTop = max(0, Int((1.0 - normBox.maxY) * CGFloat(height)))
+        let yBot = min(height - 1, Int((1.0 - normBox.minY) * CGFloat(height)))
+        guard x1 > x0 + 3, yBot > yTop + 5 else { return nil }
+
+        var redScore = 0
+        var yellowScore = 0
+        var greenScore = 0
+
+        for y in stride(from: yTop, through: yBot, by: 2) {
+            for x in stride(from: x0, through: x1, by: 2) {
+                let o = y * bytesPerRow + x * 4
+                let b = Int(ptr[o])
+                let g = Int(ptr[o + 1])
+                let r = Int(ptr[o + 2])
+                if r >= 175 && r > g + 55 && r > b + 55 {
+                    redScore += 1
+                } else if r >= 175 && g >= 150 && b <= 95 {
+                    yellowScore += 1
+                } else if g >= 165 && g > r + 35 && b >= 60 {
+                    greenScore += 1
+                }
+            }
+        }
+
+        let maxScore = max(redScore, max(yellowScore, greenScore))
+        guard maxScore >= 4 else { return nil }
+        if redScore == maxScore { return "Đỏ" }
+        if yellowScore == maxScore { return "Vàng" }
+        return "Xanh"
+    }
+
+    /// Detects Vietnamese R.420 ("Khu đông dân cư" — vivid blue rectangular sign) and R.421 ("Hết KĐDC" — red diagonal slash)
+    /// along the upper-right roadside sign corridor.
+    private func detectVietnamUrbanZoneSign(in pixelBuffer: CVPixelBuffer) -> String? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        // Scan compact 32x24 grid across right-roadside sign zone (x: 62%..95%, y: 15%..48% from top)
+        let xStart = Int(Double(width) * 0.62)
+        let xEnd = Int(Double(width) * 0.95)
+        let yStart = Int(Double(height) * 0.15)
+        let yEnd = Int(Double(height) * 0.48)
+        guard xEnd > xStart + 20, yEnd > yStart + 20 else { return nil }
+
+        var blueHits = 0
+        var whiteInside = 0
+        var redSlash = 0
+        var totalSamples = 0
+
+        let stepX = max(4, (xEnd - xStart) / 20)
+        let stepY = max(4, (yEnd - yStart) / 16)
+
+        for y in stride(from: yStart, to: yEnd, by: stepY) {
+            for x in stride(from: xStart, to: xEnd, by: stepX) {
+                totalSamples += 1
+                let o = y * bytesPerRow + x * 4
+                let b = Int(ptr[o])
+                let g = Int(ptr[o + 1])
+                let r = Int(ptr[o + 2])
+                if b >= 125 && Double(b) > Double(r) * 1.65 && Double(b) > Double(g) * 1.18 {
+                    blueHits += 1
+                } else if r >= 180 && g >= 180 && b >= 180 {
+                    whiteInside += 1
+                } else if r >= 145 && r > g + 55 && r > b + 55 {
+                    redSlash += 1
+                }
+            }
+        }
+
+        // Require substantial distinct traffic-sign blue cluster + white interior silhouette
+        guard totalSamples > 0, blueHits >= 28, whiteInside >= 8, blueHits < (totalSamples / 2) else {
+            return nil
+        }
+        return (redSlash >= 4) ? "Hết khu đông dân cư" : "Khu đông dân cư"
+    }
+
     private func parseVietnamSpeedSign(_ observations: [VNRecognizedTextObservation], pixelBuffer: CVPixelBuffer) -> Int? {
         for obs in observations {
             guard let cand = obs.topCandidates(1).first, cand.confidence >= 0.50 else { continue }

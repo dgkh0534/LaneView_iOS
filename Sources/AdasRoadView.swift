@@ -14,6 +14,20 @@ final class AdasRoadView: UIView {
     private let egoCarImage: UIImage? = UIImage(named: "universal_ego_3d")
     private let leadCarImage: UIImage? = UIImage(named: "lead_sedan_3d")
 
+    /// Smooth 60fps interpolated 3D vehicle state (glides lanes/depth + silky fade-in/out)
+    private struct RenderVehicle {
+        let id: Int
+        var vehicleType: DetectedVehicleType
+        var displayLaneOffset: CGFloat
+        var targetLaneOffset: CGFloat
+        var displayDepth: CGFloat
+        var targetDepth: CGFloat
+        var alpha: CGFloat
+        var isActive: Bool
+    }
+    private var renderVehicles: [Int: RenderVehicle] = [:]
+    private var displayCurvature: CGFloat = 0.0
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         commonInit()
@@ -68,10 +82,90 @@ final class AdasRoadView: UIView {
         let dt = min(0.05, max(0, link.timestamp - lastTimestamp))
         lastTimestamp = link.timestamp
 
-        let speedKmh = CGFloat(TelemetryStore.shared.snapshot.speedKmh ?? 0)
+        let snap = TelemetryStore.shared.snapshot
+        var needsRedraw = false
+
+        let speedKmh = CGFloat(snap.speedKmh ?? 0)
         if speedKmh > 0.5 {
             let speedFactor = max(0.35, speedKmh / 24.0)
             scrollPhase = (scrollPhase + CGFloat(dt) * speedFactor).truncatingRemainder(dividingBy: 1.0)
+            needsRedraw = true
+        }
+
+        // Sync & smoothly interpolate AI vehicles at 60fps (fade-in, glide, fade-out)
+        if snap.aiCameraActive {
+            let activeIds = Set(snap.detectedVehicles.map { $0.id })
+            for car in snap.detectedVehicles {
+                if var rv = renderVehicles[car.id] {
+                    rv.vehicleType = car.vehicleType
+                    rv.targetLaneOffset = CGFloat(car.laneOffset)
+                    rv.targetDepth = car.normalizedDepth
+                    rv.isActive = true
+                    renderVehicles[car.id] = rv
+                } else {
+                    renderVehicles[car.id] = RenderVehicle(
+                        id: car.id,
+                        vehicleType: car.vehicleType,
+                        displayLaneOffset: CGFloat(car.laneOffset),
+                        targetLaneOffset: CGFloat(car.laneOffset),
+                        displayDepth: car.normalizedDepth,
+                        targetDepth: car.normalizedDepth,
+                        alpha: 0.0,
+                        isActive: true
+                    )
+                }
+            }
+            for key in Array(renderVehicles.keys) {
+                if !activeIds.contains(key) {
+                    renderVehicles[key]?.isActive = false
+                }
+            }
+        } else {
+            for key in Array(renderVehicles.keys) {
+                renderVehicles[key]?.isActive = false
+            }
+        }
+
+        let posLerp = CGFloat(1.0 - exp(-dt * 8.5))
+        let targetCurve = snap.aiCameraActive ? snap.roadCurvature : 0.0
+        if abs(targetCurve - displayCurvature) > 0.0008 {
+            displayCurvature += (targetCurve - displayCurvature) * CGFloat(1.0 - exp(-dt * 5.0))
+            needsRedraw = true
+        }
+        let fadeInStep = CGFloat(dt * 4.2)   // ~0.24s smooth fade-in
+        let fadeOutStep = CGFloat(dt * 2.8)  // ~0.36s smooth fade-out
+        var toRemove: [Int] = []
+
+        for (id, var rv) in renderVehicles {
+            let prevLane = rv.displayLaneOffset
+            let prevDepth = rv.displayDepth
+            let prevAlpha = rv.alpha
+
+            rv.displayLaneOffset += (rv.targetLaneOffset - rv.displayLaneOffset) * posLerp
+            rv.displayDepth += (rv.targetDepth - rv.displayDepth) * posLerp
+
+            if rv.isActive {
+                rv.alpha = min(1.0, rv.alpha + fadeInStep)
+            } else {
+                rv.alpha = max(0.0, rv.alpha - fadeOutStep)
+                if rv.alpha <= 0.01 {
+                    toRemove.append(id)
+                }
+            }
+
+            if abs(rv.displayLaneOffset - prevLane) > 0.0005 ||
+               abs(rv.displayDepth - prevDepth) > 0.0005 ||
+               abs(rv.alpha - prevAlpha) > 0.002 {
+                needsRedraw = true
+            }
+            renderVehicles[id] = rv
+        }
+        for id in toRemove {
+            renderVehicles.removeValue(forKey: id)
+            needsRedraw = true
+        }
+
+        if needsRedraw {
             setNeedsDisplay()
         }
     }
@@ -134,17 +228,24 @@ final class AdasRoadView: UIView {
             return topLaneW + (botLaneW - topLaneW) * t
         }
         func laneX(index: CGFloat, at t: CGFloat) -> CGFloat {
-            return centerX + (index - egoCenterSlot) * singleLaneWidth(at: t)
+            let curveShift = displayCurvature * pow(1.0 - t, 2.0) * (w * 0.22)
+            return centerX + curveShift + (index - egoCenterSlot) * singleLaneWidth(at: t)
         }
         func laneCenterX(lane: Int, at t: CGFloat) -> CGFloat {
             return laneX(index: CGFloat(lane) + 0.5, at: t)
         }
 
+        let curveSteps = 14
         let roadPath = UIBezierPath()
         roadPath.move(to: CGPoint(x: laneX(index: 0, at: 0), y: horizonY))
-        roadPath.addLine(to: CGPoint(x: laneX(index: CGFloat(laneCount), at: 0), y: horizonY))
-        roadPath.addLine(to: CGPoint(x: laneX(index: CGFloat(laneCount), at: 1), y: h))
-        roadPath.addLine(to: CGPoint(x: laneX(index: 0, at: 1), y: h))
+        for s in 0...curveSteps {
+            let t = CGFloat(s) / CGFloat(curveSteps)
+            roadPath.addLine(to: CGPoint(x: laneX(index: CGFloat(laneCount), at: t), y: horizonY + (h - horizonY) * t))
+        }
+        for s in stride(from: curveSteps, through: 0, by: -1) {
+            let t = CGFloat(s) / CGFloat(curveSteps)
+            roadPath.addLine(to: CGPoint(x: laneX(index: 0, at: t), y: horizonY + (h - horizonY) * t))
+        }
         roadPath.close()
 
         ctx.saveGState()
@@ -168,12 +269,17 @@ final class AdasRoadView: UIView {
 
 
 
-        // 4. Glowing Recommended Lane Ribbon
+        // 4. Glowing Recommended Lane Ribbon (curved to match live road geometry)
         let ribbonPath = UIBezierPath()
         ribbonPath.move(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex) + 0.05, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
-        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex + 1) - 0.05, at: 0.02), y: horizonY + (h - horizonY) * 0.02))
-        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex + 1) - 0.05, at: 1.0), y: h))
-        ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex) + 0.05, at: 1.0), y: h))
+        for s in 0...curveSteps {
+            let t = 0.02 + 0.98 * (CGFloat(s) / CGFloat(curveSteps))
+            ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex + 1) - 0.05, at: t), y: horizonY + (h - horizonY) * t))
+        }
+        for s in stride(from: curveSteps, through: 0, by: -1) {
+            let t = 0.02 + 0.98 * (CGFloat(s) / CGFloat(curveSteps))
+            ribbonPath.addLine(to: CGPoint(x: laneX(index: CGFloat(egoLaneIndex) + 0.05, at: t), y: horizonY + (h - horizonY) * t))
+        }
         ribbonPath.close()
 
         ctx.saveGState()
@@ -194,18 +300,35 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 5. Outer Solid Road Edge Lines
+        // 5. Outer Solid Road Edge Lines (curved) + LDW Departure Glow
         ctx.saveGState()
         let edgeColor = isDark
             ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.65)
             : UIColor.white.withAlphaComponent(0.92)
         ctx.setStrokeColor(edgeColor.cgColor)
         ctx.setLineWidth(2.8)
-        ctx.move(to: CGPoint(x: laneX(index: 0, at: 0), y: horizonY))
-        ctx.addLine(to: CGPoint(x: laneX(index: 0, at: 1), y: h))
-        ctx.move(to: CGPoint(x: laneX(index: CGFloat(laneCount), at: 0), y: horizonY))
-        ctx.addLine(to: CGPoint(x: laneX(index: CGFloat(laneCount), at: 1), y: h))
+        for edgeSlot in [CGFloat(0), CGFloat(laneCount)] {
+            ctx.move(to: CGPoint(x: laneX(index: edgeSlot, at: 0), y: horizonY))
+            for s in 1...curveSteps {
+                let t = CGFloat(s) / CGFloat(curveSteps)
+                ctx.addLine(to: CGPoint(x: laneX(index: edgeSlot, at: t), y: horizonY + (h - horizonY) * t))
+            }
+        }
         ctx.strokePath()
+
+        // Lane Departure Warning (LDW) glowing edge highlight on ego lane boundary
+        if snap.aiCameraActive && snap.ldwDirection != 0 {
+            let ldwSlot: CGFloat = (snap.ldwDirection < 0) ? CGFloat(egoLaneIndex) : CGFloat(egoLaneIndex + 1)
+            ctx.setStrokeColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.90).cgColor)
+            ctx.setLineWidth(5.5)
+            ctx.setLineCap(.round)
+            ctx.move(to: CGPoint(x: laneX(index: ldwSlot, at: 0.08), y: horizonY + (h - horizonY) * 0.08))
+            for s in 1...curveSteps {
+                let t = 0.08 + 0.92 * (CGFloat(s) / CGFloat(curveSteps))
+                ctx.addLine(to: CGPoint(x: laneX(index: ldwSlot, at: t), y: horizonY + (h - horizonY) * t))
+            }
+            ctx.strokePath()
+        }
         ctx.restoreGState()
 
         // 6. Animated Perspective Dashed Lane Dividers
@@ -430,31 +553,22 @@ final class AdasRoadView: UIView {
             ctx.restoreGState()
         }
 
-        // 9. Real AI-Detected Vehicles (Distinct 3D sprites per vehicle type: Xe con, Xe máy, Xe tải, Xe khách)
-        if snap.aiCameraActive {
+        // 9. Real AI-Detected Vehicles (Silky 60fps fade/glide, upright inside lane, zero text clutter)
+        if !renderVehicles.isEmpty {
             let leadAspect: CGFloat = leadCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.18
-            let sortedCars = snap.detectedVehicles.sorted { $0.normalizedDepth > $1.normalizedDepth }
+            let sortedCars = renderVehicles.values.sorted { $0.displayDepth > $1.displayDepth }
             for car in sortedCars {
-                let rawLane = egoLaneIndex + car.laneOffset
-                // Skip vehicles outside the currently displayed road lane count
-                guard rawLane >= 0 && rawLane < laneCount else { continue }
-                let targetLane = rawLane
+                let continuousLane = CGFloat(egoLaneIndex) + car.displayLaneOffset
+                guard continuousLane >= -0.35 && continuousLane <= CGFloat(laneCount) - 0.65 else { continue }
+                guard car.alpha > 0.02 else { continue }
 
-                let t = max(0.09, min(0.41, 0.44 - car.normalizedDepth * 0.40))
+                let t = max(0.09, min(0.41, 0.44 - car.displayDepth * 0.40))
                 let carY = horizonY + (h - horizonY) * t
-                let carX = laneCenterX(lane: targetLane, at: t)
+                let carX = laneX(index: continuousLane + 0.5, at: t)
                 let laneW = singleLaneWidth(at: t)
 
-                // Exact 3D perspective ray angle of `targetLane` centerline so every vehicle
-                // sits strictly parallel to and centered INSIDE its own lane (left, center, or right!)
-                let laneTopX = laneCenterX(lane: targetLane, at: 0.0)
-                let laneBotX = laneCenterX(lane: targetLane, at: 1.0)
-                let laneRayDx = laneTopX - laneBotX
-                let laneRayDy = horizonY - h // negative (upward)
-                let laneTiltAngle = atan2(laneRayDx, -laneRayDy)
-
-                // Keep compact margin inside lane borders even after perspective tilt
-                let baseCarW = min(laneW * 0.44, 64)
+                // Upright 3D icons centered cleanly INSIDE their lane (no awkward 2D sideways tilt!)
+                let baseCarW = min(laneW * 0.45, 66)
                 let localW: CGFloat
                 let localH: CGFloat
                 switch car.vehicleType {
@@ -462,58 +576,36 @@ final class AdasRoadView: UIView {
                     localW = baseCarW
                     localH = localW * leadAspect
                 case .motorbike, .bicycle:
-                    localW = max(13, baseCarW * 0.44)
+                    localW = max(14, baseCarW * 0.44)
                     localH = localW * 1.42
                 case .truck:
-                    localW = min(laneW * 0.52, 76)
+                    localW = min(laneW * 0.54, 78)
                     localH = localW * 1.32
                 case .bus:
-                    localW = min(laneW * 0.54, 78)
+                    localW = min(laneW * 0.56, 80)
                     localH = localW * 1.38
                 }
-                let localRect = CGRect(x: -localW * 0.5, y: -localH * 0.5, width: localW, height: localH)
+                let carRect = CGRect(x: carX - localW * 0.5, y: carY - localH * 0.5, width: localW, height: localH)
 
                 ctx.saveGState()
-                ctx.translateBy(x: carX, y: carY)
-                ctx.rotate(by: laneTiltAngle)
+                ctx.setAlpha(car.alpha)
                 switch car.vehicleType {
                 case .car:
-                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.32)
+                    drawVehicleShadow(ctx: ctx, rect: carRect, alpha: 0.32)
                     if let img = leadCarImage {
-                        img.draw(in: localRect)
+                        img.draw(in: carRect)
                     }
                 case .motorbike, .bicycle:
-                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.30)
-                    draw3DMotorbike(ctx: ctx, rect: localRect, isBicycle: car.vehicleType == .bicycle)
+                    drawVehicleShadow(ctx: ctx, rect: carRect, alpha: 0.30)
+                    draw3DMotorbike(ctx: ctx, rect: carRect, isBicycle: car.vehicleType == .bicycle)
                 case .truck:
-                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
-                    draw3DTruck(ctx: ctx, rect: localRect)
+                    drawVehicleShadow(ctx: ctx, rect: carRect, alpha: 0.38)
+                    draw3DTruck(ctx: ctx, rect: carRect)
                 case .bus:
-                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
-                    draw3DBus(ctx: ctx, rect: localRect)
+                    drawVehicleShadow(ctx: ctx, rect: carRect, alpha: 0.38)
+                    draw3DBus(ctx: ctx, rect: carRect)
                 }
                 ctx.restoreGState()
-
-                // Upright, readable color-coded type + distance label right above the tilted vehicle
-                let isDanger = (car.laneOffset == 0 && snap.fcwWarning)
-                let tagColor = vehicleTagColor(for: car.vehicleType, isDanger: isDanger)
-                let tag = "\(car.vehicleType.shortLabel) • \(car.estimatedMeters)m"
-                let tagFont = UIFont.monospacedDigitSystemFont(ofSize: car.laneOffset == 0 ? 10.5 : 9.5, weight: .bold)
-                let sh = NSShadow()
-                sh.shadowColor = UIColor.black.withAlphaComponent(0.70)
-                sh.shadowBlurRadius = 2.5
-                sh.shadowOffset = CGSize(width: 0, height: 1)
-                let attr: [NSAttributedString.Key: Any] = [
-                    .font: tagFont,
-                    .foregroundColor: tagColor,
-                    .shadow: sh
-                ]
-                let sz = (tag as NSString).size(withAttributes: attr)
-                let topAnchorY = carY - (localH * 0.5) * cos(laneTiltAngle)
-                (tag as NSString).draw(
-                    in: CGRect(x: carX - sz.width * 0.5, y: topAnchorY - sz.height - 3, width: sz.width, height: sz.height),
-                    withAttributes: attr
-                )
             }
         }
 
@@ -526,6 +618,40 @@ final class AdasRoadView: UIView {
 
         if let egoImg = egoCarImage {
             egoImg.draw(in: egoRect)
+        }
+
+        // 11. Compact AI Traffic Light / Vietnam Sign Alert Pill (appears only when active)
+        if snap.aiCameraActive {
+            var alertLabel: String? = nil
+            var alertTint = UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
+            if let tl = snap.aiTrafficLightState {
+                alertLabel = "Đèn \(tl)"
+                if tl == "Đỏ" { alertTint = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1) }
+                else if tl == "Vàng" { alertTint = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1) }
+                else { alertTint = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1) }
+            } else if let signTxt = snap.aiSignAlertText {
+                alertLabel = signTxt
+                alertTint = signTxt.contains("STOP")
+                    ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+                    : UIColor(red: 37/255, green: 99/255, blue: 235/255, alpha: 1)
+            }
+            if let text = alertLabel {
+                let font = UIFont.systemFont(ofSize: 12, weight: .bold)
+                let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.white]
+                let sz = (text as NSString).size(withAttributes: attrs)
+                let pillW = sz.width + 26
+                let pillH: CGFloat = 26
+                let pillRect = CGRect(x: centerX - pillW * 0.5, y: max(96, horizonY - 40), width: pillW, height: pillH)
+                ctx.saveGState()
+                ctx.setFillColor(alertTint.withAlphaComponent(0.92).cgColor)
+                ctx.addPath(UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5).cgPath)
+                ctx.fillPath()
+                (text as NSString).draw(
+                    in: CGRect(x: pillRect.midX - sz.width * 0.5, y: pillRect.midY - sz.height * 0.5, width: sz.width, height: sz.height),
+                    withAttributes: attrs
+                )
+                ctx.restoreGState()
+            }
         }
     }
 

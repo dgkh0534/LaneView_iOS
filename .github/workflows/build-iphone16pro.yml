@@ -1,4 +1,4 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ v1.9.2)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v2.1.0)
 
 on:
   workflow_dispatch:
@@ -28,7 +28,7 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Prepare & Compile CoreML Vehicle Detector (YOLOv8n -> Apple YOLOv3Tiny fallback)
+      - name: Prepare & Compile High-Accuracy CoreML Detector (YOLO11s -> YOLOv8s -> Apple YOLOv3Tiny)
         run: |
           mkdir -p compiled_models
           set +e
@@ -38,20 +38,36 @@ jobs:
           pip install --quiet "numpy==1.26.4" "torch==2.5.1" "torchvision==0.20.1" "coremltools==8.1" "ultralytics==8.3.50"
           python3 - << 'PY'
           from ultralytics import YOLO
-          model = YOLO("yolov8n.pt")
-          model.export(format="coreml", nms=True, half=True, imgsz=640)
+          for name in ["yolo11s.pt", "yolov8s.pt", "yolov8n.pt"]:
+              try:
+                  print(f"Exporting {name} to CoreML FP16+NMS...")
+                  model = YOLO(name)
+                  model.export(format="coreml", nms=True, half=True, imgsz=640)
+                  break
+              except Exception as e:
+                  print(f"Failed {name}: {e}")
           PY
-          if [ -d "yolov8n.mlpackage" ]; then
-            xcrun coremlcompiler compile yolov8n.mlpackage compiled_models/
-            if [ -d "compiled_models/yolov8n.mlmodelc" ]; then
-              mv compiled_models/yolov8n.mlmodelc compiled_models/YOLOv8n.mlmodelc
-              echo "SUCCESS: Compiled YOLOv8n.mlmodelc (FP16 + NMS)"
+          for pkg in yolo11s.mlpackage yolov8s.mlpackage yolov8n.mlpackage; do
+            if [ -d "$pkg" ]; then
+              xcrun coremlcompiler compile "$pkg" compiled_models/
+              base="${pkg%.mlpackage}"
+              if [ -d "compiled_models/${base}.mlmodelc" ]; then
+                if [ "$base" = "yolo11s" ]; then
+                  mv "compiled_models/${base}.mlmodelc" compiled_models/YOLO11s.mlmodelc
+                elif [ "$base" = "yolov8s" ]; then
+                  mv "compiled_models/${base}.mlmodelc" compiled_models/YOLOv8s.mlmodelc
+                else
+                  mv "compiled_models/${base}.mlmodelc" compiled_models/YOLOv8n.mlmodelc
+                fi
+                echo "SUCCESS: Compiled ${base} CoreML FP16+NMS"
+                break
+              fi
             fi
-          fi
+          done
           set -e
 
-          if [ ! -d "compiled_models/YOLOv8n.mlmodelc" ]; then
-            echo "Primary YOLOv8n export unavailable; downloading Apple official YOLOv3TinyInt8LUT.mlmodel..."
+          if [ ! -d "compiled_models/YOLO11s.mlmodelc" ] && [ ! -d "compiled_models/YOLOv8s.mlmodelc" ] && [ ! -d "compiled_models/YOLOv8n.mlmodelc" ]; then
+            echo "Primary export unavailable; downloading Apple official YOLOv3TinyInt8LUT.mlmodel..."
             curl -fsSL "https://ml-assets.apple.com/coreml/models/Image/ObjectDetection/YOLOv3Tiny/YOLOv3TinyInt8LUT.mlmodel" -o VehicleDetector.mlmodel
             xcrun coremlcompiler compile VehicleDetector.mlmodel compiled_models/
             echo "SUCCESS: Compiled Apple VehicleDetector.mlmodelc"
@@ -75,40 +91,40 @@ jobs:
 
       - name: Bundle CoreML Model & Package Sideload / CarPlay-Cert IPAs
         run: |
-          if [ -d "compiled_models/YOLOv8n.mlmodelc" ]; then
-            echo "Embedding YOLOv8n.mlmodelc into LaneViewPro.app..."
-            cp -R compiled_models/YOLOv8n.mlmodelc build/Build/Products/Release-iphoneos/LaneViewPro.app/YOLOv8n.mlmodelc
-          elif [ -d "compiled_models/VehicleDetector.mlmodelc" ]; then
-            echo "Embedding VehicleDetector.mlmodelc into LaneViewPro.app..."
-            cp -R compiled_models/VehicleDetector.mlmodelc build/Build/Products/Release-iphoneos/LaneViewPro.app/VehicleDetector.mlmodelc
-          fi
+          for m in YOLO11s.mlmodelc YOLOv8s.mlmodelc YOLOv8n.mlmodelc VehicleDetector.mlmodelc; do
+            if [ -d "compiled_models/$m" ]; then
+              echo "Embedding $m into LaneViewPro.app..."
+              cp -R "compiled_models/$m" "build/Build/Products/Release-iphoneos/LaneViewPro.app/$m"
+              break
+            fi
+          done
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry LaneView-iPhone16Pro-v1.9.2-Sideload.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v2.1.0-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry LaneView-iPhone16Pro-v1.9.2-CarPlayCert.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v2.1.0-CarPlayCert.ipa Payload
 
-          ls -lh LaneView-iPhone16Pro-v1.9.2-*.ipa
+          ls -lh LaneView-iPhone16Pro-v2.1.0-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v1.9.2-IPAs
-          path: LaneView-iPhone16Pro-v1.9.2-*.ipa
+          name: LaneView-iPhone16Pro-v2.1.0-IPAs
+          path: LaneView-iPhone16Pro-v2.1.0-*.ipa
           retention-days: 30
 
       - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.9.2-iphone16pro
-          name: "LaneView iPhone 16 Pro v1.9.2 - Multi-Class AI Vehicle Detection (Car, Motorbike, Truck, Bus) + 3D Models"
+          tag_name: v2.1.0-iphone16pro
+          name: "LaneView iPhone 16 Pro v2.1.0 - Full ADAS Vision Suite (YOLO11s + ByteTrack Kalman + Curved Lanes/LDW + VN Signs & Traffic Lights)"
           files: |
-            LaneView-iPhone16Pro-v1.9.2-Sideload.ipa
-            LaneView-iPhone16Pro-v1.9.2-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v2.1.0-Sideload.ipa
+            LaneView-iPhone16Pro-v2.1.0-CarPlayCert.ipa
           draft: false
           prerelease: false
 

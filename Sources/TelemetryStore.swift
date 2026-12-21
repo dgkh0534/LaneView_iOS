@@ -91,6 +91,14 @@ struct TelemetrySnapshot {
     var aiHorizonY: CGFloat = 0.52
     var aiCameraCalibrated: Bool = false
     var aiCalibrationProgress: Double = 0.0
+    /// -1.0 = sharp left curve, 0.0 = straight, +1.0 = sharp right curve
+    var roadCurvature: CGFloat = 0.0
+    /// -1 = drifting left out of lane, 0 = centered, +1 = drifting right out of lane
+    var ldwDirection: Int = 0
+    /// Live YOLO11s traffic light state ("Đỏ", "Vàng", "Xanh")
+    var aiTrafficLightState: String? = nil
+    /// Recognized VN traffic sign alert (e.g. "Khu đông dân cư", "Hết KĐDC", "STOP")
+    var aiSignAlertText: String? = nil
     var liveActivityRunning: Bool = false
     var navVehicleMode: NavigationVehicleMode = .car
 }
