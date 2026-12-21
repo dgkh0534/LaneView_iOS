@@ -6,7 +6,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        _ = TelemetryStore.shared
         return true
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        TelemetryStore.shared.endAllLiveActivitiesForTermination()
     }
 
     func application(

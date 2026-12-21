@@ -14,4 +14,9 @@ final class PhoneSceneDelegate: UIResponder, UIWindowSceneDelegate {
         win.makeKeyAndVisible()
         self.window = win
     }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        // User swiped the app closed from App Switcher -> dismiss Dynamic Island immediately
+        TelemetryStore.shared.endAllLiveActivitiesForTermination()
+    }
 }

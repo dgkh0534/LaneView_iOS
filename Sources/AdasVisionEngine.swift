@@ -296,31 +296,18 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     // CoreML YOLO object detector (YOLOv8n.mlmodelc auto-compiled & bundled in CI)
     private var coreMLModel: VNCoreMLModel?
 
-    private enum VehicleKind {
-        case car
-        case motorbike
-        case heavy // truck / bus
-
-        var realWidthMeters: Double {
-            switch self {
-            case .car: return 1.82
-            case .motorbike: return 0.78
-            case .heavy: return 2.45
-            }
-        }
-    }
-
     private struct RawVehicleDetection {
         let box: CGRect
-        let kind: VehicleKind
+        let kind: DetectedVehicleType
         let confidence: Float
     }
 
-    // Multi-frame temporal vehicle tracker state with velocity coasting & distance hysteresis
+    // Multi-frame temporal vehicle tracker state with class-vote hysteresis & velocity coasting
     private struct TrackedVehicle {
         let id: Int
         var box: CGRect
-        var kind: VehicleKind
+        var kind: DetectedVehicleType
+        var classScores: [DetectedVehicleType: Float]
         var vx: CGFloat
         var vy: CGFloat
         var prevWidthForFov: Double
@@ -351,11 +338,16 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         "sports_car", "convertible", "station_wagon", "recreational_vehicle", "motor_vehicle"
     ]
     private let motorbikeClassTokens: Set<String> = [
-        "motorcycle", "motorbike", "scooter", "moped", "bicycle"
+        "motorcycle", "motorbike", "scooter", "moped"
     ]
-    private let heavyClassTokens: Set<String> = [
-        "truck", "bus", "fire_engine", "tractor", "trailer", "moving_van", "tow_truck",
-        "school_bus", "trolleybus"
+    private let bicycleClassTokens: Set<String> = [
+        "bicycle", "bike"
+    ]
+    private let truckClassTokens: Set<String> = [
+        "truck", "fire_engine", "tractor", "trailer", "moving_van", "tow_truck", "pickup_truck"
+    ]
+    private let busClassTokens: Set<String> = [
+        "bus", "school_bus", "trolleybus", "coach", "minibus"
     ]
 
     // Strong non-vehicle tokens to reject buildings, roads, dashboards, signs, and indoor objects
@@ -631,7 +623,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         if coreMLModel == nil && !saliencyCandidates.isEmpty {
             let topCandidates = Array(saliencyCandidates.prefix(4))
             var classifyReqs: [VNRequest] = []
-            var verifiedKinds: [VehicleKind?] = Array(repeating: nil, count: topCandidates.count)
+            var verifiedKinds: [DetectedVehicleType?] = Array(repeating: nil, count: topCandidates.count)
 
             for (idx, box) in topCandidates.enumerated() {
                 let padded = paddedROI(for: box)
@@ -725,9 +717,15 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 snap.lastSignTime = Date()
                 snap.aiStatusText = "Biển báo: \(limit) km/h"
             } else if !stableVehicles.isEmpty {
-                let nearest = stableVehicles.map { $0.estimatedMeters }.min() ?? 0
+                let nearestCar = stableVehicles.min { $0.estimatedMeters < $1.estimatedMeters }
                 let tag = calibrated ? "" : " (căn góc…)"
-                snap.aiStatusText = "\(stableVehicles.count) xe • \(nearest)m\(tag)"
+                if stableVehicles.count == 1, let v = nearestCar {
+                    snap.aiStatusText = "\(v.vehicleType.shortLabel) • \(v.estimatedMeters)m\(tag)"
+                } else if let v = nearestCar {
+                    snap.aiStatusText = "\(stableVehicles.count) xe • \(v.vehicleType.shortLabel) \(v.estimatedMeters)m"
+                } else {
+                    snap.aiStatusText = "\(stableVehicles.count) xe\(tag)"
+                }
             } else if !calibrated {
                 let pct = Int((calibProgress * 100).rounded())
                 snap.aiStatusText = pct > 0 ? "Tự căn góc \(pct)%" : "AI đang tự căn góc"
@@ -743,13 +741,17 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         for obs in observations where obs.confidence >= 0.45 {
             guard let top = obs.labels.first else { continue }
             let label = top.identifier.lowercased()
-            let kind: VehicleKind
+            let kind: DetectedVehicleType
             if label == "car" || label == "van" || label == "suv" {
                 kind = .car
-            } else if label == "motorcycle" || label == "motorbike" || label == "bicycle" {
+            } else if label == "motorcycle" || label == "motorbike" {
                 kind = .motorbike
-            } else if label == "truck" || label == "bus" {
-                kind = .heavy
+            } else if label == "bicycle" {
+                kind = .bicycle
+            } else if label == "truck" {
+                kind = .truck
+            } else if label == "bus" {
+                kind = .bus
             } else {
                 continue
             }
@@ -805,9 +807,9 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return CGRect(x: minX, y: minY, width: max(0.02, maxX - minX), height: max(0.02, maxY - minY))
     }
 
-    private func classifyStrictVehicleKind(_ observations: [VNClassificationObservation]) -> VehicleKind? {
+    private func classifyStrictVehicleKind(_ observations: [VNClassificationObservation]) -> DetectedVehicleType? {
         var bestVehicleConf: Float = 0
-        var bestKind: VehicleKind = .car
+        var bestKind: DetectedVehicleType = .car
         var bestRejectConf: Float = 0
 
         for obs in observations.prefix(20) {
@@ -823,10 +825,20 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     bestVehicleConf = obs.confidence
                     bestKind = .motorbike
                 }
-            } else if heavyClassTokens.contains(id) {
+            } else if bicycleClassTokens.contains(id) {
                 if obs.confidence > bestVehicleConf {
                     bestVehicleConf = obs.confidence
-                    bestKind = .heavy
+                    bestKind = .bicycle
+                }
+            } else if truckClassTokens.contains(id) {
+                if obs.confidence > bestVehicleConf {
+                    bestVehicleConf = obs.confidence
+                    bestKind = .truck
+                }
+            } else if busClassTokens.contains(id) {
+                if obs.confidence > bestVehicleConf {
+                    bestVehicleConf = obs.confidence
+                    bestKind = .bus
                 }
             } else if nonVehicleRejectTokens.contains(id) {
                 if obs.confidence > bestRejectConf {
@@ -845,7 +857,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     // MARK: - Stage 1C: Self-Calibrating Pinhole + Ground-Plane Distance Fusion
     private func estimateCalibratedDistanceMeters(
         box: CGRect,
-        kind: VehicleKind,
+        kind: DetectedVehicleType,
         frameW: Double,
         frameH: Double
     ) -> Double {
@@ -863,7 +875,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 let groundWeight: Double
                 if calibrator.isCalibrated {
                     // Motorbikes have narrower width boxes -> lean more on calibrated ground contact
-                    groundWeight = (kind == .motorbike) ? 0.42 : 0.30
+                    groundWeight = (kind == .motorbike || kind == .bicycle) ? 0.42 : 0.30
                 } else {
                     groundWeight = 0.18
                 }
@@ -935,7 +947,14 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 tr.vx = tr.vx * 0.70 + (newX - tr.box.origin.x) * 0.30
                 tr.vy = tr.vy * 0.70 + (newY - tr.box.origin.y) * 0.30
                 tr.box = CGRect(x: newX, y: newY, width: newW, height: newH)
-                tr.kind = det.kind
+                // Exponentially decayed class-vote hysteresis prevents label flickering
+                for (k, v) in tr.classScores {
+                    tr.classScores[k] = v * 0.78
+                }
+                tr.classScores[det.kind, default: 0] += det.confidence
+                if let winner = tr.classScores.max(by: { $0.value < $1.value })?.key {
+                    tr.kind = winner
+                }
 
                 let distAlpha = Double(alpha)
                 tr.estimatedMeters = tr.estimatedMeters * (1 - distAlpha) + estMeters * distAlpha
@@ -943,7 +962,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     tr.displayedMeters = max(2, min(90, Int(tr.estimatedMeters.rounded())))
                 }
                 tr.normalizedDepth = tr.normalizedDepth * (1 - alpha) + normDepth * alpha
-                tr.laneOffset = laneOffsetWithHysteresis(midX: tr.box.midX, previousLane: tr.laneOffset)
+                tr.laneOffset = laneOffsetWithHysteresis(midX: tr.box.midX, estimatedBumperMeters: tr.estimatedMeters, frameW: frameW, frameH: frameH, previousLane: tr.laneOffset)
                 tr.hits = min(40, tr.hits + 1)
                 tr.missed = 0
 
@@ -971,13 +990,14 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 }
 
                 trackedVehicles[idx] = tr
-            } else if trackedVehicles.count < 8 {
-                let lane = laneOffsetWithHysteresis(midX: box.midX, previousLane: nil)
+            } else if trackedVehicles.count < 12 {
+                let lane = laneOffsetWithHysteresis(midX: box.midX, estimatedBumperMeters: estMeters, frameW: frameW, frameH: frameH, previousLane: nil)
                 let roundedM = max(2, min(90, Int(estMeters.rounded())))
                 let newTrack = TrackedVehicle(
                     id: nextTrackId,
                     box: box,
                     kind: det.kind,
+                    classScores: [det.kind: det.confidence],
                     vx: 0,
                     vy: 0,
                     prevWidthForFov: Double(box.width),
@@ -1024,28 +1044,49 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     laneOffset: tr.laneOffset,
                     normalizedDepth: tr.normalizedDepth,
                     estimatedMeters: tr.displayedMeters,
-                    visionBox: tr.box
+                    visionBox: tr.box,
+                    vehicleType: tr.kind
                 )
             }
 
         return deduplicateByLane(confirmed)
     }
 
-    private func laneOffsetWithHysteresis(midX: CGFloat, previousLane: Int?) -> Int {
-        guard let prev = previousLane else {
-            if midX < 0.37 { return -1 }
-            if midX > 0.63 { return 1 }
-            return 0
+    /// Perspective-accurate lane classifier using real-world lateral offset in meters:
+    /// lateralM = ((box.midX - 0.5) * camDistM) / fNormX (standard VN lane width ≈ 3.5m).
+    private func laneOffsetWithHysteresis(
+        midX: CGFloat,
+        estimatedBumperMeters: Double,
+        frameW: Double,
+        frameH: Double,
+        previousLane: Int?
+    ) -> Int {
+        let (fNormX, _) = calibrator.focalLengths(frameW: frameW, frameH: frameH)
+        let camDistM = estimatedBumperMeters + VehicleProfileStore.shared.cameraToBumperMeters
+        let lateralM = ((Double(midX) - 0.5) * camDistM) / max(0.35, fNormX)
+        let halfLane = 1.75   // 3.5m standard lane width
+        let hyst = 0.38       // hysteresis prevents flickering near dashed line
+
+        let rawLane: Int
+        if lateralM < -(halfLane + 3.5) {
+            rawLane = -2
+        } else if lateralM < -halfLane {
+            rawLane = -1
+        } else if lateralM > (halfLane + 3.5) {
+            rawLane = 2
+        } else if lateralM > halfLane {
+            rawLane = 1
+        } else {
+            rawLane = 0
         }
-        switch prev {
-        case -1:
-            return midX > 0.42 ? 0 : -1
-        case 1:
-            return midX < 0.58 ? 0 : 1
-        default:
-            if midX < 0.33 { return -1 }
-            if midX > 0.67 { return 1 }
-            return 0
+
+        guard let prev = previousLane, prev != rawLane else { return rawLane }
+        // Require crossing the lane boundary by at least `hyst` meters before switching lanes
+        let boundaryM = (Double(prev) + (rawLane > prev ? 0.5 : -0.5)) * 3.5
+        if rawLane > prev {
+            return (lateralM > boundaryM + hyst) ? rawLane : prev
+        } else {
+            return (lateralM < boundaryM - hyst) ? rawLane : prev
         }
     }
 
@@ -1059,17 +1100,19 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     private func deduplicateByLane(_ items: [DetectedVehicle]) -> [DetectedVehicle] {
-        var byLane: [Int: DetectedVehicle] = [:]
-        for v in items {
-            if let existing = byLane[v.laneOffset] {
-                if v.estimatedMeters < existing.estimatedMeters {
-                    byLane[v.laneOffset] = v
-                }
-            } else {
-                byLane[v.laneOffset] = v
+        // Keep up to 2 distinct vehicles per lane (separated by >= 7m) so multi-car highways show multiple vehicles
+        var grouped: [Int: [DetectedVehicle]] = [:]
+        for v in items.sorted(by: { $0.estimatedMeters < $1.estimatedMeters }) {
+            var list = grouped[v.laneOffset] ?? []
+            if list.count < 2 && !list.contains(where: { abs($0.estimatedMeters - v.estimatedMeters) < 7 }) {
+                list.append(v)
+                grouped[v.laneOffset] = list
             }
         }
-        return Array(byLane.values).sorted { $0.laneOffset < $1.laneOffset }
+        return grouped.values.flatMap { $0 }
+            .sorted { $0.estimatedMeters < $1.estimatedMeters }
+            .prefix(6)
+            .map { $0 }
     }
 
     // MARK: - Vietnam Speed Sign Parser (QCVN 41:2019 P.127: Accurate OCR + Dual-Ring Red/White Check)

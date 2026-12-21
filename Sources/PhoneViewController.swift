@@ -3823,7 +3823,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     @objc private func toggleLiveActivity() {
-        TelemetryStore.shared.toggleLiveActivity()
+        TelemetryStore.shared.setLiveActivityEnabled(drawerLiveSwitch.isOn)
     }
 
     private func showToast(_ text: String) {

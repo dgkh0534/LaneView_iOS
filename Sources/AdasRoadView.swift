@@ -430,36 +430,90 @@ final class AdasRoadView: UIView {
             ctx.restoreGState()
         }
 
-        // 9. Real AI-Detected Vehicles (True native aspect ratio, compact inside their lane)
+        // 9. Real AI-Detected Vehicles (Distinct 3D sprites per vehicle type: Xe con, Xe máy, Xe tải, Xe khách)
         if snap.aiCameraActive {
             let leadAspect: CGFloat = leadCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.18
             let sortedCars = snap.detectedVehicles.sorted { $0.normalizedDepth > $1.normalizedDepth }
             for car in sortedCars {
-                let targetLane = max(0, min(laneCount - 1, egoLaneIndex + car.laneOffset))
-                let t = max(0.10, min(0.40, 0.44 - car.normalizedDepth * 0.40))
+                let rawLane = egoLaneIndex + car.laneOffset
+                // Skip vehicles outside the currently displayed road lane count
+                guard rawLane >= 0 && rawLane < laneCount else { continue }
+                let targetLane = rawLane
+
+                let t = max(0.09, min(0.41, 0.44 - car.normalizedDepth * 0.40))
                 let carY = horizonY + (h - horizonY) * t
                 let carX = laneCenterX(lane: targetLane, at: t)
-                let carW = min(singleLaneWidth(at: t) * 0.46, 68)
-                let carH = carW * leadAspect
-                let carRect = CGRect(x: carX - carW * 0.5, y: carY - carH * 0.5, width: carW, height: carH)
+                let laneW = singleLaneWidth(at: t)
+
+                // Exact 3D perspective ray angle of `targetLane` centerline so every vehicle
+                // sits strictly parallel to and centered INSIDE its own lane (left, center, or right!)
+                let laneTopX = laneCenterX(lane: targetLane, at: 0.0)
+                let laneBotX = laneCenterX(lane: targetLane, at: 1.0)
+                let laneRayDx = laneTopX - laneBotX
+                let laneRayDy = horizonY - h // negative (upward)
+                let laneTiltAngle = atan2(laneRayDx, -laneRayDy)
+
+                // Keep compact margin inside lane borders even after perspective tilt
+                let baseCarW = min(laneW * 0.44, 64)
+                let localW: CGFloat
+                let localH: CGFloat
+                switch car.vehicleType {
+                case .car:
+                    localW = baseCarW
+                    localH = localW * leadAspect
+                case .motorbike, .bicycle:
+                    localW = max(13, baseCarW * 0.44)
+                    localH = localW * 1.42
+                case .truck:
+                    localW = min(laneW * 0.52, 76)
+                    localH = localW * 1.32
+                case .bus:
+                    localW = min(laneW * 0.54, 78)
+                    localH = localW * 1.38
+                }
+                let localRect = CGRect(x: -localW * 0.5, y: -localH * 0.5, width: localW, height: localH)
 
                 ctx.saveGState()
-                ctx.setFillColor(UIColor.black.withAlphaComponent(0.32).cgColor)
-                ctx.fillEllipse(in: CGRect(x: carRect.minX + carW * 0.14, y: carRect.maxY - carH * 0.14, width: carW * 0.72, height: carH * 0.16))
+                ctx.translateBy(x: carX, y: carY)
+                ctx.rotate(by: laneTiltAngle)
+                switch car.vehicleType {
+                case .car:
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.32)
+                    if let img = leadCarImage {
+                        img.draw(in: localRect)
+                    }
+                case .motorbike, .bicycle:
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.30)
+                    draw3DMotorbike(ctx: ctx, rect: localRect, isBicycle: car.vehicleType == .bicycle)
+                case .truck:
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
+                    draw3DTruck(ctx: ctx, rect: localRect)
+                case .bus:
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
+                    draw3DBus(ctx: ctx, rect: localRect)
+                }
                 ctx.restoreGState()
 
-                if let img = leadCarImage {
-                    img.draw(in: carRect)
-                }
-
-                if car.laneOffset == 0 {
-                    let tag = "\(car.estimatedMeters)m"
-                    let tagFont = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
-                    let tagColor = snap.fcwWarning ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1) : UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
-                    let attr: [NSAttributedString.Key: Any] = [.font: tagFont, .foregroundColor: tagColor]
-                    let sz = (tag as NSString).size(withAttributes: attr)
-                    (tag as NSString).draw(in: CGRect(x: carX - sz.width * 0.5, y: carRect.minY - sz.height - 4, width: sz.width, height: sz.height), withAttributes: attr)
-                }
+                // Upright, readable color-coded type + distance label right above the tilted vehicle
+                let isDanger = (car.laneOffset == 0 && snap.fcwWarning)
+                let tagColor = vehicleTagColor(for: car.vehicleType, isDanger: isDanger)
+                let tag = "\(car.vehicleType.shortLabel) • \(car.estimatedMeters)m"
+                let tagFont = UIFont.monospacedDigitSystemFont(ofSize: car.laneOffset == 0 ? 10.5 : 9.5, weight: .bold)
+                let sh = NSShadow()
+                sh.shadowColor = UIColor.black.withAlphaComponent(0.70)
+                sh.shadowBlurRadius = 2.5
+                sh.shadowOffset = CGSize(width: 0, height: 1)
+                let attr: [NSAttributedString.Key: Any] = [
+                    .font: tagFont,
+                    .foregroundColor: tagColor,
+                    .shadow: sh
+                ]
+                let sz = (tag as NSString).size(withAttributes: attr)
+                let topAnchorY = carY - (localH * 0.5) * cos(laneTiltAngle)
+                (tag as NSString).draw(
+                    in: CGRect(x: carX - sz.width * 0.5, y: topAnchorY - sz.height - 3, width: sz.width, height: sz.height),
+                    withAttributes: attr
+                )
             }
         }
 
@@ -473,5 +527,186 @@ final class AdasRoadView: UIView {
         if let egoImg = egoCarImage {
             egoImg.draw(in: egoRect)
         }
+    }
+
+    private func vehicleTagColor(for type: DetectedVehicleType, isDanger: Bool) -> UIColor {
+        if isDanger { return UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1) }
+        switch type {
+        case .car: return UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
+        case .motorbike: return UIColor(red: 52/255, green: 211/255, blue: 153/255, alpha: 1)
+        case .truck: return UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 1)
+        case .bus: return UIColor(red: 192/255, green: 132/255, blue: 252/255, alpha: 1)
+        case .bicycle: return UIColor(red: 45/255, green: 212/255, blue: 191/255, alpha: 1)
+        }
+    }
+
+    private func drawVehicleShadow(ctx: CGContext, rect: CGRect, alpha: CGFloat) {
+        ctx.saveGState()
+        ctx.setFillColor(UIColor.black.withAlphaComponent(alpha).cgColor)
+        ctx.fillEllipse(in: CGRect(
+            x: rect.minX + rect.width * 0.12,
+            y: rect.maxY - rect.height * 0.14,
+            width: rect.width * 0.76,
+            height: rect.height * 0.16
+        ))
+        ctx.restoreGState()
+    }
+
+    /// 3D rear-perspective Motorbike + Rider silhouette
+    private func draw3DMotorbike(ctx: CGContext, rect: CGRect, isBicycle: Bool) {
+        ctx.saveGState()
+        let w = rect.width
+        let h = rect.height
+        let cx = rect.midX
+
+        // Rear tire
+        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 1).cgColor)
+        let tireRect = CGRect(x: cx - w * 0.14, y: rect.maxY - h * 0.34, width: w * 0.28, height: h * 0.30)
+        ctx.addPath(UIBezierPath(roundedRect: tireRect, cornerRadius: w * 0.10).cgPath)
+        ctx.fillPath()
+
+        // Bike rear body / fairing
+        let bodyColor = isBicycle
+            ? UIColor(red: 20/255, green: 184/255, blue: 166/255, alpha: 1)
+            : UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+        ctx.setFillColor(bodyColor.cgColor)
+        let fairingRect = CGRect(x: cx - w * 0.28, y: rect.minY + h * 0.42, width: w * 0.56, height: h * 0.32)
+        ctx.addPath(UIBezierPath(roundedRect: fairingRect, cornerRadius: w * 0.18).cgPath)
+        ctx.fillPath()
+
+        // Handlebars
+        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 1).cgColor)
+        ctx.setLineWidth(max(1.5, w * 0.08))
+        ctx.setLineCap(.round)
+        ctx.move(to: CGPoint(x: rect.minX + w * 0.06, y: rect.minY + h * 0.34))
+        ctx.addLine(to: CGPoint(x: rect.maxX - w * 0.06, y: rect.minY + h * 0.34))
+        ctx.strokePath()
+
+        // Rider torso
+        ctx.setFillColor(UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 1).cgColor)
+        let torsoRect = CGRect(x: cx - w * 0.30, y: rect.minY + h * 0.22, width: w * 0.60, height: h * 0.30)
+        ctx.addPath(UIBezierPath(roundedRect: torsoRect, cornerRadius: w * 0.22).cgPath)
+        ctx.fillPath()
+
+        // Rider helmet (crisp glossy light sphere)
+        ctx.setFillColor(UIColor(red: 241/255, green: 245/255, blue: 249/255, alpha: 1).cgColor)
+        let helmD = w * 0.42
+        ctx.fillEllipse(in: CGRect(x: cx - helmD * 0.5, y: rect.minY + h * 0.04, width: helmD, height: helmD))
+
+        // Glowing red rear taillight
+        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1).cgColor)
+        let tailRect = CGRect(x: cx - w * 0.14, y: rect.minY + h * 0.60, width: w * 0.28, height: max(2.5, h * 0.07))
+        ctx.addPath(UIBezierPath(roundedRect: tailRect, cornerRadius: 1.5).cgPath)
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    /// 3D rear-perspective Box / Cargo Truck
+    private func draw3DTruck(ctx: CGContext, rect: CGRect) {
+        ctx.saveGState()
+        let w = rect.width
+        let h = rect.height
+
+        // Lower chassis & dual rear tires
+        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 1).cgColor)
+        let wheelW = w * 0.17
+        let wheelH = h * 0.18
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.08, y: rect.maxY - wheelH, width: wheelW, height: wheelH), cornerRadius: 2).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.08 - wheelW, y: rect.maxY - wheelH, width: wheelW, height: wheelH), cornerRadius: 2).cgPath)
+        ctx.fillPath()
+
+        // 3D top roof bevel (perspective foreshortened)
+        let roofPath = UIBezierPath()
+        roofPath.move(to: CGPoint(x: rect.minX + w * 0.10, y: rect.minY))
+        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.10, y: rect.minY))
+        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.04, y: rect.minY + h * 0.18))
+        roofPath.addLine(to: CGPoint(x: rect.minX + w * 0.04, y: rect.minY + h * 0.18))
+        roofPath.close()
+        ctx.setFillColor(UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 1).cgColor)
+        ctx.addPath(roofPath.cgPath)
+        ctx.fillPath()
+
+        // Main cargo box rear face (metallic silver-white with amber accent stripe)
+        let cargoRect = CGRect(x: rect.minX + w * 0.04, y: rect.minY + h * 0.17, width: w * 0.92, height: h * 0.64)
+        ctx.setFillColor(UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: cargoRect, cornerRadius: 4).cgPath)
+        ctx.fillPath()
+
+        // Center cargo door seam
+        ctx.setStrokeColor(UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.7).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.move(to: CGPoint(x: rect.midX, y: cargoRect.minY + 3))
+        ctx.addLine(to: CGPoint(x: rect.midX, y: cargoRect.maxY - 3))
+        ctx.strokePath()
+
+        // Amber reflective safety strip across rear cargo doors
+        ctx.setFillColor(UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.92).cgColor)
+        ctx.fill(CGRect(x: cargoRect.minX + 3, y: cargoRect.maxY - h * 0.09, width: cargoRect.width - 6, height: max(2.5, h * 0.05)))
+
+        // Dark rear bumper + twin red taillights
+        let bumperRect = CGRect(x: rect.minX + w * 0.06, y: cargoRect.maxY, width: w * 0.88, height: h * 0.10)
+        ctx.setFillColor(UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: bumperRect, cornerRadius: 2).cgPath)
+        ctx.fillPath()
+
+        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1).cgColor)
+        let tlW = w * 0.16
+        let tlH = max(2.5, h * 0.055)
+        ctx.fill(CGRect(x: bumperRect.minX + 3, y: bumperRect.midY - tlH * 0.5, width: tlW, height: tlH))
+        ctx.fill(CGRect(x: bumperRect.maxX - 3 - tlW, y: bumperRect.midY - tlH * 0.5, width: tlW, height: tlH))
+        ctx.restoreGState()
+    }
+
+    /// 3D rear-perspective Passenger Bus / Coach
+    private func draw3DBus(ctx: CGContext, rect: CGRect) {
+        ctx.saveGState()
+        let w = rect.width
+        let h = rect.height
+
+        // Tires
+        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 1).cgColor)
+        let wheelW = w * 0.16
+        let wheelH = h * 0.14
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.08, y: rect.maxY - wheelH, width: wheelW, height: wheelH), cornerRadius: 2).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.08 - wheelW, y: rect.maxY - wheelH, width: wheelW, height: wheelH), cornerRadius: 2).cgPath)
+        ctx.fillPath()
+
+        // 3D coach roof + A/C pod
+        let roofPath = UIBezierPath()
+        roofPath.move(to: CGPoint(x: rect.minX + w * 0.12, y: rect.minY))
+        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.12, y: rect.minY))
+        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.04, y: rect.minY + h * 0.22))
+        roofPath.addLine(to: CGPoint(x: rect.minX + w * 0.04, y: rect.minY + h * 0.22))
+        roofPath.close()
+        ctx.setFillColor(UIColor(red: 233/255, green: 213/255, blue: 255/255, alpha: 1).cgColor)
+        ctx.addPath(roofPath.cgPath)
+        ctx.fillPath()
+
+        // Roof A/C unit
+        ctx.setFillColor(UIColor(red: 192/255, green: 132/255, blue: 252/255, alpha: 0.95).cgColor)
+        let acRect = CGRect(x: rect.midX - w * 0.22, y: rect.minY + h * 0.04, width: w * 0.44, height: h * 0.10)
+        ctx.addPath(UIBezierPath(roundedRect: acRect, cornerRadius: 3).cgPath)
+        ctx.fillPath()
+
+        // Main bus rear body
+        let bodyRect = CGRect(x: rect.minX + w * 0.04, y: rect.minY + h * 0.20, width: w * 0.92, height: h * 0.70)
+        ctx.setFillColor(UIColor(red: 216/255, green: 180/255, blue: 254/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: bodyRect, cornerRadius: 5).cgPath)
+        ctx.fillPath()
+
+        // Dark panoramic rear windshield
+        let glassRect = CGRect(x: bodyRect.minX + w * 0.08, y: bodyRect.minY + h * 0.06, width: bodyRect.width - w * 0.16, height: bodyRect.height * 0.40)
+        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.92).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: glassRect, cornerRadius: 3).cgPath)
+        ctx.fillPath()
+
+        // Twin wide coach taillights
+        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1).cgColor)
+        let tlW = w * 0.20
+        let tlH = max(3.0, h * 0.06)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: bodyRect.minX + 4, y: bodyRect.maxY - h * 0.14, width: tlW, height: tlH), cornerRadius: 1.5).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: bodyRect.maxX - 4 - tlW, y: bodyRect.maxY - h * 0.14, width: tlW, height: tlH), cornerRadius: 1.5).cgPath)
+        ctx.fillPath()
+        ctx.restoreGState()
     }
 }

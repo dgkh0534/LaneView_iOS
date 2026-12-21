@@ -2,15 +2,18 @@ import UIKit
 import AVFoundation
 
 /// Compact Apple-style rounded PiP camera preview showing live road feed,
-/// auto-calibrated optical horizon guide line, aspect-fill aligned vehicle boxes with
-/// distance badges, and long-press to reset camera auto-calibration.
+/// auto-calibrated optical horizon guide line, color-coded per-class vehicle boxes
+/// (`Xe con`, `Xe máy`, `Xe tải`, `Xe khách`, `Xe đạp`) with distance badges,
+/// and long-press to reset camera auto-calibration.
 final class AiCameraPipView: UIView {
 
     private let previewLayer = AVCaptureVideoPreviewLayer()
     private let horizonLayer = CAShapeLayer()
-    private let boxLayer = CAShapeLayer()
-    private let badgeContainerLayer = CALayer()
+    private let overlayContainerLayer = CALayer()
+    private var boxLayers: [CAShapeLayer] = []
     private var badgeLayers: [CATextLayer] = []
+    private let maxVisibleVehicles = 6
+
     private let statusBg = UIView()
     private let statusDot = UIView()
     private let statusLabel = UILabel()
@@ -42,24 +45,26 @@ final class AiCameraPipView: UIView {
         horizonLayer.lineDashPattern = [4, 3]
         layer.addSublayer(horizonLayer)
 
-        boxLayer.fillColor = UIColor.clear.cgColor
-        boxLayer.strokeColor = UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.95).cgColor
-        boxLayer.lineWidth = 2.0
-        layer.addSublayer(boxLayer)
+        layer.addSublayer(overlayContainerLayer)
+        for _ in 0..<maxVisibleVehicles {
+            let bl = CAShapeLayer()
+            bl.fillColor = UIColor.clear.cgColor
+            bl.lineWidth = 1.8
+            bl.isHidden = true
+            overlayContainerLayer.addSublayer(bl)
+            boxLayers.append(bl)
 
-        layer.addSublayer(badgeContainerLayer)
-        for _ in 0..<3 {
             let tl = CATextLayer()
             tl.contentsScale = UIScreen.main.scale
-            tl.fontSize = 9.5
-            tl.font = UIFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
+            tl.fontSize = 8.5
+            tl.font = UIFont.systemFont(ofSize: 8.5, weight: .bold)
             tl.alignmentMode = .center
             tl.foregroundColor = UIColor.white.cgColor
-            tl.backgroundColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.85).cgColor
+            tl.backgroundColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.88).cgColor
             tl.cornerRadius = 4
             tl.masksToBounds = true
             tl.isHidden = true
-            badgeContainerLayer.addSublayer(tl)
+            overlayContainerLayer.addSublayer(tl)
             badgeLayers.append(tl)
         }
 
@@ -112,12 +117,30 @@ final class AiCameraPipView: UIView {
         super.layoutSubviews()
         previewLayer.frame = bounds
         horizonLayer.frame = bounds
-        boxLayer.frame = bounds
-        badgeContainerLayer.frame = bounds
+        overlayContainerLayer.frame = bounds
+        for bl in boxLayers {
+            bl.frame = bounds
+        }
     }
 
-    /// Maps a Vision normalized bottom-left rect to exact pixel coordinates inside the
-    /// `.resizeAspectFill` 9:16 portrait preview layer.
+    private func color(for type: DetectedVehicleType, isDanger: Bool) -> UIColor {
+        if isDanger {
+            return UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.96)
+        }
+        switch type {
+        case .car:
+            return UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.95) // Cyan
+        case .motorbike:
+            return UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.95) // Emerald
+        case .truck:
+            return UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.95) // Amber/Orange
+        case .bus:
+            return UIColor(red: 168/255, green: 85/255, blue: 247/255, alpha: 0.95) // Purple
+        case .bicycle:
+            return UIColor(red: 20/255, green: 184/255, blue: 166/255, alpha: 0.95) // Teal
+        }
+    }
+
     private func mappedLayerRect(for visionBox: CGRect) -> CGRect {
         let w = bounds.width
         let h = bounds.height
@@ -159,14 +182,10 @@ final class AiCameraPipView: UIView {
                 ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
                 : UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 1))
 
-        let strokeColor = snapshot.fcwWarning
-            ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.95).cgColor
-            : UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.95).cgColor
-
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        // Draw subtle auto-calibrated optical horizon line
+        // Subtle auto-calibrated optical horizon line
         let hRect = mappedLayerRect(for: CGRect(x: 0, y: snapshot.aiHorizonY, width: 1, height: 0.001))
         let hy = max(6, min(bounds.height - 28, hRect.minY))
         let hPath = UIBezierPath()
@@ -177,35 +196,38 @@ final class AiCameraPipView: UIView {
             ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.45).cgColor
             : UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 0.55).cgColor
 
-        boxLayer.strokeColor = strokeColor
-        let path = UIBezierPath()
+        let vehicles = Array(snapshot.detectedVehicles.prefix(maxVisibleVehicles))
+        for idx in 0..<maxVisibleVehicles {
+            let bl = boxLayers[idx]
+            let badge = badgeLayers[idx]
 
-        for (idx, car) in snapshot.detectedVehicles.prefix(3).enumerated() {
-            let rect = mappedLayerRect(for: car.visionBox)
-            path.append(UIBezierPath(roundedRect: rect, cornerRadius: 4))
+            if idx < vehicles.count {
+                let car = vehicles[idx]
+                let isDanger = (car.laneOffset == 0 && snapshot.fcwWarning)
+                let boxColor = color(for: car.vehicleType, isDanger: isDanger)
+                let rect = mappedLayerRect(for: car.visionBox)
 
-            if idx < badgeLayers.count {
-                let badge = badgeLayers[idx]
-                badge.string = "\(car.estimatedMeters)m"
-                let bw: CGFloat = 32
+                bl.strokeColor = boxColor.cgColor
+                bl.path = UIBezierPath(roundedRect: rect, cornerRadius: 4).cgPath
+                bl.isHidden = false
+
+                let labelText = "\(car.vehicleType.shortLabel) \(car.estimatedMeters)m"
+                badge.string = labelText
+                let bw: CGFloat = min(bounds.width - 6, max(44, CGFloat(labelText.count) * 5.2 + 8))
                 let bh: CGFloat = 13
                 let bx = max(2, min(bounds.width - bw - 2, rect.midX - bw * 0.5))
                 let by = max(2, rect.minY - bh - 2)
                 badge.frame = CGRect(x: bx, y: by, width: bw, height: bh)
-                badge.backgroundColor = (car.laneOffset == 0 && snapshot.fcwWarning)
+                badge.backgroundColor = isDanger
                     ? UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 0.92).cgColor
-                    : UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.86).cgColor
+                    : boxColor.withAlphaComponent(0.86).cgColor
                 badge.isHidden = false
+            } else {
+                bl.isHidden = true
+                badge.isHidden = true
             }
         }
 
-        if snapshot.detectedVehicles.count < badgeLayers.count {
-            for idx in snapshot.detectedVehicles.count..<badgeLayers.count {
-                badgeLayers[idx].isHidden = true
-            }
-        }
-
-        boxLayer.path = path.cgPath
         CATransaction.commit()
     }
 }

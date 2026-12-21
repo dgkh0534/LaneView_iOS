@@ -3,6 +3,28 @@ import CoreLocation
 import CoreGraphics
 import ActivityKit
 
+enum DetectedVehicleType: String, Equatable {
+    case car = "Xe con"
+    case motorbike = "Xe máy"
+    case truck = "Xe tải"
+    case bus = "Xe khách"
+    case bicycle = "Xe đạp"
+
+    var realWidthMeters: Double {
+        switch self {
+        case .car: return 1.82
+        case .motorbike: return 0.78
+        case .truck: return 2.45
+        case .bus: return 2.50
+        case .bicycle: return 0.68
+        }
+    }
+
+    var shortLabel: String {
+        return rawValue
+    }
+}
+
 struct DetectedVehicle: Equatable {
     let id: Int
     /// -1 = left lane, 0 = center (ego) lane, +1 = right lane
@@ -13,6 +35,8 @@ struct DetectedVehicle: Equatable {
     let estimatedMeters: Int
     /// Normalized Vision bounding box (origin bottom-left 0..1)
     let visionBox: CGRect
+    /// Classified vehicle type (Xe con, Xe máy, Xe tải, Xe khách, Xe đạp)
+    let vehicleType: DetectedVehicleType
 }
 
 struct OsmCameraNode: Codable, Equatable {
@@ -79,8 +103,43 @@ final class TelemetryStore {
     private var _snapshot = TelemetrySnapshot()
     private var currentActivity: Activity<LaneSpeedAttributes>?
     private var lastLiveUpdate: Date = .distantPast
+    private let liveActivityPrefKey = "lv_live_activity_enabled_v1"
 
-    private init() {}
+    private init() {
+        syncExistingLiveActivitiesOnLaunch()
+    }
+
+    private func syncExistingLiveActivitiesOnLaunch() {
+        let existing = Activity<LaneSpeedAttributes>.activities
+        let prefEnabled = UserDefaults.standard.bool(forKey: liveActivityPrefKey)
+        if !prefEnabled {
+            // User toggled Dynamic Island OFF -> immediately purge any orphaned Live Activities
+            _snapshot.liveActivityRunning = false
+            currentActivity = nil
+            if !existing.isEmpty {
+                Task.detached(priority: .userInitiated) {
+                    for act in existing {
+                        await act.end(nil, dismissalPolicy: .immediate)
+                    }
+                }
+            }
+        } else if let first = existing.first {
+            currentActivity = first
+            _snapshot.liveActivityRunning = true
+            // End any extra duplicate activities
+            let extras = Array(existing.dropFirst())
+            if !extras.isEmpty {
+                Task.detached(priority: .utility) {
+                    for act in extras {
+                        await act.end(nil, dismissalPolicy: .immediate)
+                    }
+                }
+            }
+        } else {
+            _snapshot.liveActivityRunning = false
+            currentActivity = nil
+        }
+    }
 
     var snapshot: TelemetrySnapshot {
         lock.lock()
@@ -113,16 +172,37 @@ final class TelemetryStore {
         }
     }
 
-    func toggleLiveActivity() {
-        if currentActivity != nil {
-            stopLiveActivity()
-        } else {
+    func setLiveActivityEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: liveActivityPrefKey)
+        if enabled {
             startLiveActivity()
+        } else {
+            stopLiveActivity()
         }
     }
 
+    func toggleLiveActivity() {
+        let isRunning = (currentActivity != nil) || !Activity<LaneSpeedAttributes>.activities.isEmpty
+        setLiveActivityEnabled(!isRunning)
+    }
+
     func startLiveActivity() {
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        UserDefaults.standard.set(true, forKey: liveActivityPrefKey)
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            update { $0.liveActivityRunning = false }
+            return
+        }
+
+        // Clean up any stale/duplicate activities before creating a fresh one
+        let existing = Activity<LaneSpeedAttributes>.activities
+        if !existing.isEmpty {
+            Task.detached(priority: .userInitiated) {
+                for act in existing {
+                    await act.end(nil, dismissalPolicy: .immediate)
+                }
+            }
+        }
+
         let snap = snapshot
         let v = snap.speedKmh ?? 0
         let overspeed = v > snap.speedLimitKmh && v > 0
@@ -142,17 +222,44 @@ final class TelemetryStore {
             lastLiveUpdate = Date()
             update { $0.liveActivityRunning = true }
         } catch {
+            currentActivity = nil
             update { $0.liveActivityRunning = false }
         }
     }
 
     func stopLiveActivity() {
-        guard let activity = currentActivity else { return }
+        UserDefaults.standard.set(false, forKey: liveActivityPrefKey)
+        let tracked = currentActivity
         currentActivity = nil
         update { $0.liveActivityRunning = false }
-        Task {
-            await activity.end(nil, dismissalPolicy: .immediate)
+
+        // Always end EVERY active Live Activity (including orphaned ones from prior app sessions)
+        let allActivities = Activity<LaneSpeedAttributes>.activities
+        Task.detached(priority: .userInitiated) {
+            var endedIds = Set<String>()
+            if let act = tracked {
+                endedIds.insert(act.id)
+                await act.end(nil, dismissalPolicy: .immediate)
+            }
+            for act in allActivities where !endedIds.contains(act.id) {
+                await act.end(nil, dismissalPolicy: .immediate)
+            }
         }
+    }
+
+    /// Synchronously dismisses all Dynamic Island Live Activities when the user swipes the app closed.
+    func endAllLiveActivitiesForTermination() {
+        currentActivity = nil
+        let allActivities = Activity<LaneSpeedAttributes>.activities
+        guard !allActivities.isEmpty else { return }
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached(priority: .high) {
+            for act in allActivities {
+                await act.end(nil, dismissalPolicy: .immediate)
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 1.2)
     }
 
     private func pushLiveActivityIfNeeded(snap: TelemetrySnapshot, force: Bool) {
