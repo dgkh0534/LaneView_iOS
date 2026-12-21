@@ -39,7 +39,9 @@ enum AppThemeMode: Int {
 
     var interfaceStyle: UIUserInterfaceStyle {
         switch self {
-        case .auto: return .unspecified
+        case .auto:
+            let hour = Calendar.current.component(.hour, from: Date())
+            return (hour >= 18 || hour < 6) ? .dark : .light
         case .light: return .light
         case .dark: return .dark
         }
@@ -465,6 +467,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let recentTableView = UITableView(frame: .zero, style: .plain)
     private var recentPlaces: [SavedPlaceItem] = []
     private var mapAutoRecenterTimer: Timer?
+    private var autoThemeTimer: Timer?
     private var mapTapGesture: UITapGestureRecognizer?
     private let routeTextContainer = FadingTextContainerView()
     private let searchTriggerBtn = UIButton(type: .system)
@@ -518,6 +521,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
         speechSynthesizer.delegate = self
         UrbanGpsEngine.shared.start()
+        autoThemeTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+            guard let self = self, AppTheme.mode == .auto else { return }
+            self.applySavedTheme()
+        }
 
         telemetryObserver = NotificationCenter.default.addObserver(
             forName: TelemetryStore.didChangeNotification,
@@ -548,6 +555,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
     deinit {
         mapAutoRecenterTimer?.invalidate()
+        autoThemeTimer?.invalidate()
         UIApplication.shared.isIdleTimerDisabled = false
         adasRoadView.stopAnimation()
         AdasVisionEngine.shared.stop()
@@ -572,8 +580,17 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
     private func updateFloatingButtonBorders() {
         let borderCG = AppTheme.border.cgColor
-        [menuBtn, aiCamBtn, audioBtn, toggle3DBtn, zoomInBtn, zoomOutBtn, laneGuidanceCard, homeChip, workChip, addChip].forEach {
+        let glassBorderCG = AppTheme.border.withAlphaComponent(0.55).cgColor
+        [menuBtn, laneGuidanceCard, homeChip, workChip, addChip].forEach {
             $0.layer.borderColor = borderCG
+        }
+        let glassEffect = makeGlassMaterialEffect()
+        [gofaActionRail, gofaZoomRail, roadNamePill].forEach {
+            $0.effect = glassEffect
+            $0.layer.borderColor = glassBorderCG
+        }
+        if let menuBlur = menuBtn.viewWithTag(8801) as? UIVisualEffectView {
+            menuBlur.effect = glassEffect
         }
     }
 

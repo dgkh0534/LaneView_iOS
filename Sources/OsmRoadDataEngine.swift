@@ -28,7 +28,7 @@ final class OsmRoadDataEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 14
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.6.4 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.6.5 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
@@ -77,19 +77,44 @@ final class OsmRoadDataEngine {
         fetchOsmData(around: center, radiusM: radius, updateGpsMetadata: false)
     }
 
+    private func bearingDegrees(from a: CLLocationCoordinate2D, to b: CLLocationCoordinate2D) -> Double {
+        let lat1 = a.latitude * .pi / 180.0
+        let lat2 = b.latitude * .pi / 180.0
+        let dLon = (b.longitude - a.longitude) * .pi / 180.0
+        let y = sin(dLon) * cos(lat2)
+        let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+        let deg = atan2(y, x) * 180.0 / .pi
+        return deg >= 0 ? deg : deg + 360.0
+    }
+
+    private func smallestAngleDiff(_ a: Double, _ b: Double) -> Double {
+        let diff = abs(a - b).truncatingRemainder(dividingBy: 360.0)
+        return diff > 180.0 ? 360.0 - diff : diff
+    }
+
     private func updateNearbyCameraDistance(from location: CLLocation) {
         let nodes = TelemetryStore.shared.snapshot.osmNodes
         guard !nodes.isEmpty else { return }
         var nearestCam: Int? = nil
         var nearestIsRedLight = false
+        let isMovingWithHeading = (location.speed >= 2.2 && location.course >= 0)
+
         for node in nodes where (node.isSpeedCamera || node.isRedLightCamera) {
             let camLoc = CLLocation(latitude: node.latitude, longitude: node.longitude)
             let d = Int(location.distance(from: camLoc).rounded())
-            if d <= 500 {
-                if nearestCam == nil || d < (nearestCam ?? Int.max) {
-                    nearestCam = d
-                    nearestIsRedLight = node.isRedLightCamera && !node.isSpeedCamera
+            if d > 500 { continue }
+
+            // Filter out cameras behind the car or on opposite/parallel lanes when moving (>= ~8 km/h)
+            if isMovingWithHeading && d > 35 {
+                let bearing = bearingDegrees(from: location.coordinate, to: camLoc.coordinate)
+                if smallestAngleDiff(location.course, bearing) > 55.0 {
+                    continue
                 }
+            }
+
+            if nearestCam == nil || d < (nearestCam ?? Int.max) {
+                nearestCam = d
+                nearestIsRedLight = node.isRedLightCamera && !node.isSpeedCamera
             }
         }
         let cur = TelemetryStore.shared.snapshot
