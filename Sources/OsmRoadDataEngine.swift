@@ -28,7 +28,7 @@ final class OsmRoadDataEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 14
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.6.5 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.6.6 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 

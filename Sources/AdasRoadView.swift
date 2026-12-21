@@ -250,6 +250,89 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
+        // 7A. 3D Perspective Roadside Street Name (auto-placed on wider outer shoulder, never inside lanes)
+        let rawRoadName = snap.currentRoadName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawRoadName.isEmpty {
+            let displayRoad = rawRoadName.count > 28 ? String(rawRoadName.prefix(27)) + "…" : rawRoadName
+            let leftMarginMid = laneX(index: 0, at: 0.50)
+            let rightMarginMid = w - laneX(index: CGFloat(laneCount), at: 0.50)
+            let useRightShoulder = (rightMarginMid >= leftMarginMid)
+
+            // Offset cleanly outside the outer road edge line (never on the asphalt/lanes)
+            let shoulderOffset: CGFloat = 0.17
+            let shoulderSlot: CGFloat = useRightShoulder ? (CGFloat(laneCount) + shoulderOffset) : -shoulderOffset
+
+            let pBottom = CGPoint(x: laneX(index: shoulderSlot, at: 1.0), y: h)
+            let pTop = CGPoint(x: laneX(index: shoulderSlot, at: 0.0), y: horizonY)
+            let rayDx = pTop.x - pBottom.x
+            let rayDy = pTop.y - pBottom.y
+            let rayLen = max(1.0, hypot(rayDx, rayDy))
+            let rayAngle = atan2(rayDy, rayDx)
+
+            // Measure base character widths with refined small typography
+            let baseFont = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
+            let baseRefLaneW = singleLaneWidth(at: 0.58)
+            let chars = Array(displayRoad)
+            let baseWidths: [CGFloat] = chars.map { ch in
+                let s = String(ch) as NSString
+                return max(3.6, s.size(withAttributes: [.font: baseFont]).width + 0.6)
+            }
+            let totalBaseW = baseWidths.reduce(0, +)
+
+            // Fit nicely within foreground-to-midground band [tMin=0.18 .. tStart=0.58]
+            let tStart: CGFloat = 0.58
+            let maxSpanT: CGFloat = 0.40
+            let estAvgScale: CGFloat = 0.78
+            let estTotalT = (totalBaseW * estAvgScale) / rayLen
+            let fitScale: CGFloat = estTotalT > maxSpanT ? max(0.68, maxSpanT / estTotalT) : 1.0
+
+            let baseTextColor = isDark
+                ? UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 1)
+                : UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 1)
+            let shadowColor = isDark
+                ? UIColor.black.withAlphaComponent(0.55)
+                : UIColor.white.withAlphaComponent(0.65)
+
+            var curT = tStart
+            for (idx, ch) in chars.enumerated() {
+                let perspRatio = singleLaneWidth(at: curT) / max(1.0, baseRefLaneW)
+                let charScale = perspRatio * fitScale
+                let advPx = baseWidths[idx] * charScale * 0.92
+                let charCenterT = curT - (advPx * 0.5) / rayLen
+                if charCenterT < 0.14 { break }
+
+                let cx = laneX(index: shoulderSlot, at: charCenterT)
+                let cy = horizonY + (h - horizonY) * charCenterT
+
+                // Skip if too close to horizontal screen edge
+                if cx > 8 && cx < w - 8 {
+                    let depthAlpha = max(0.22, min(0.72, (charCenterT - 0.12) / 0.46 * 0.72))
+                    let sh = NSShadow()
+                    sh.shadowColor = shadowColor.withAlphaComponent(depthAlpha * 0.7)
+                    sh.shadowBlurRadius = 2.0
+                    sh.shadowOffset = CGSize(width: 0, height: 1)
+
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: baseFont,
+                        .foregroundColor: baseTextColor.withAlphaComponent(depthAlpha),
+                        .shadow: sh
+                    ]
+                    let s = String(ch) as NSString
+                    let sz = s.size(withAttributes: attrs)
+
+                    ctx.saveGState()
+                    ctx.translateBy(x: cx, y: cy)
+                    ctx.rotate(by: rayAngle)
+                    // 3D ground-plane foreshortening aligned with ADAS camera pitch
+                    ctx.scaleBy(x: charScale * 0.90, y: charScale * 0.74)
+                    s.draw(at: CGPoint(x: -sz.width * 0.5, y: -sz.height * 0.5), withAttributes: attrs)
+                    ctx.restoreGState()
+                }
+
+                curT -= advPx / rayLen
+            }
+        }
+
         // 7B. Ego-Lane-Only Minimum Safe Distance Guide Line (Dynamic by Speed, TT 38/2019)
         let safeDistM = SafeDistanceCalc.minSafeDistanceM(for: speedKmh > 0 ? speedKmh : snap.speedLimitKmh) ?? 35
         let safeNormDepth = max(0.08, min(0.84, CGFloat(safeDistM) / 70.0))

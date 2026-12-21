@@ -440,6 +440,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     // GOFA Glassmorphic Toolbar Containers & Floating Pills
     private let gofaActionRail = UIVisualEffectView()
     private let gofaZoomRail = UIVisualEffectView()
+    private var gofa3DDivider: UIView?
     private let gofaCameraBadge = UIView()
     private let gofaCameraDistLabel = UILabel()
     private let gofaCameraSubLabel = UILabel()
@@ -746,6 +747,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         adasToggleBtn.layer.shadowRadius = 10
         adasToggleBtn.layer.shadowOffset = CGSize(width: 0, height: 3)
         adasToggleBtn.addTarget(self, action: #selector(toggleAdasMode), for: .touchUpInside)
+        adasToggleBtn.isHidden = true
         styleAdasToggleButton()
         view.addSubview(adasToggleBtn)
 
@@ -768,11 +770,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
         // GOFA Upper Glass Capsule Rail: [AI Camera | Audio | 3D]
         applyGlassStyling(to: gofaActionRail, cornerRadius: 23)
+        let div3D = makeHairlineDivider()
+        gofa3DDivider = div3D
         let actionCol = UIStackView(arrangedSubviews: [
             aiCamBtn,
             makeHairlineDivider(),
             audioBtn,
-            makeHairlineDivider(),
+            div3D,
             toggle3DBtn
         ])
         actionCol.translatesAutoresizingMaskIntoConstraints = false
@@ -1016,7 +1020,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             turnIconView.widthAnchor.constraint(equalToConstant: 28),
             turnIconView.heightAnchor.constraint(equalToConstant: 28),
 
-            laneGuidanceCard.topAnchor.constraint(equalTo: adasToggleBtn.bottomAnchor, constant: 10),
+            laneGuidanceCard.topAnchor.constraint(equalTo: menuBtn.bottomAnchor, constant: 10),
             laneGuidanceCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             laneGuidanceCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -72),
 
@@ -1660,7 +1664,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         nameRow.spacing = 6
 
         let verLbl = UILabel()
-        verLbl.text = "v1.5.9"
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.6"
+        verLbl.text = "v\(appVer)"
         verLbl.font = AppleFont.sf(12.5, weight: .medium)
         verLbl.textColor = AppTheme.textSecondary
 
@@ -1946,8 +1951,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
         menuBtn.isHidden = isAdasMode
         adasBackBtn.isHidden = !isAdasMode
-        adasToggleBtn.isHidden = isAdasMode
+        adasToggleBtn.isHidden = true
         toggle3DBtn.isHidden = isAdasMode
+        gofa3DDivider?.isHidden = isAdasMode
+        gofaZoomRail.isHidden = isAdasMode
         zoomInBtn.isHidden = isAdasMode
         zoomOutBtn.isHidden = isAdasMode
         recenterBtn.isHidden = isAdasMode
@@ -3215,7 +3222,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         pill.clipsToBounds = true
         pill.alpha = 0
         view.addSubview(pill)
-        let topAnchorTarget = laneGuidanceCard.isHidden ? adasToggleBtn.bottomAnchor : laneGuidanceCard.bottomAnchor
+        let topAnchorTarget = laneGuidanceCard.isHidden ? menuBtn.bottomAnchor : laneGuidanceCard.bottomAnchor
         NSLayoutConstraint.activate([
             pill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             pill.topAnchor.constraint(equalTo: topAnchorTarget, constant: 10),
