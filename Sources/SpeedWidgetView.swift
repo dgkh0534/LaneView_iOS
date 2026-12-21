@@ -66,7 +66,10 @@ final class SpeedWidgetView: UIView {
         let distValueStr = minSafeM.map { "\($0) m" } ?? "—"
         let distTitle = "Khoảng cách tối thiểu"
 
-        let speedColor = speedMuted ? UIColor.white.withAlphaComponent(0.45) : UIColor.white
+        let isOverspeed = (activeSpeedKmh ?? 0) > snap.speedLimitKmh && (activeSpeedKmh ?? 0) > 0
+        let speedColor: UIColor = isOverspeed
+            ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+            : (speedMuted ? UIColor.white.withAlphaComponent(0.45) : UIColor.white)
         let unitColor = UIColor.white.withAlphaComponent(0.60)
         let distColor = (minSafeM != nil)
             ? UIColor(red: 64/255, green: 224/255, blue: 136/255, alpha: 1)

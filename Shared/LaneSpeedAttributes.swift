@@ -16,10 +16,12 @@ public struct LaneSpeedAttributes: ActivityAttributes {
     public struct ContentState: Codable, Hashable {
         public var speedKmh: Int?
         public var minSafeDistanceM: Int?
+        public var isOverspeed: Bool
 
-        public init(speedKmh: Int?, minSafeDistanceM: Int?) {
+        public init(speedKmh: Int?, minSafeDistanceM: Int?, isOverspeed: Bool = false) {
             self.speedKmh = speedKmh
             self.minSafeDistanceM = minSafeDistanceM
+            self.isOverspeed = isOverspeed
         }
     }
 

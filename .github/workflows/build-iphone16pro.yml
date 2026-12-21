@@ -1,4 +1,4 @@
-﻿name: Build LaneView iPhone 16 Pro (iOS 18+ v1.7.0)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v1.8.1)
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Clone repo (SHA-256 compatible)
         env:
@@ -22,6 +22,25 @@ jobs:
 
       - name: Install XcodeGen
         run: brew install xcodegen
+
+      - name: Export & Compile YOLOv8n CoreML Vehicle Detector (A18 Pro ANE)
+        continue-on-error: true
+        run: |
+          python3 -m venv .yolo_venv
+          source .yolo_venv/bin/activate
+          pip install --quiet --upgrade pip
+          pip install --quiet "ultralytics>=8.3.0" "coremltools>=8.0" "numpy<2"
+          python3 - << 'PY'
+          from ultralytics import YOLO
+          model = YOLO("yolov8n.pt")
+          model.export(format="coreml", nms=True, half=True, imgsz=640)
+          PY
+          mkdir -p compiled_models
+          xcrun coremlcompiler compile yolov8n.mlpackage compiled_models/
+          if [ -d "compiled_models/yolov8n.mlmodelc" ]; then
+            mv compiled_models/yolov8n.mlmodelc compiled_models/YOLOv8n.mlmodelc
+          fi
+          ls -lh compiled_models/
 
       - name: Build Release App for iPhone 16 Pro (iOS 18.0+)
         run: |
@@ -38,34 +57,41 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             build 2>&1 | tee build.log
 
-      - name: Package Sideload & CarPlay-Cert IPAs
+      - name: Bundle YOLOv8n.mlmodelc & Package Sideload / CarPlay-Cert IPAs
         run: |
+          if [ -d "compiled_models/YOLOv8n.mlmodelc" ]; then
+            echo "Embedding YOLOv8n.mlmodelc into LaneViewPro.app..."
+            cp -R compiled_models/YOLOv8n.mlmodelc build/Build/Products/Release-iphoneos/LaneViewPro.app/YOLOv8n.mlmodelc
+          else
+            echo "YOLOv8n.mlmodelc not built; app will use strict Apple Vision fallback."
+          fi
+
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry LaneView-iPhone16Pro-v1.7.0-Sideload.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v1.8.1-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry LaneView-iPhone16Pro-v1.7.0-CarPlayCert.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v1.8.1-CarPlayCert.ipa Payload
 
-          ls -lh LaneView-iPhone16Pro-v1.7.0-*.ipa
+          ls -lh LaneView-iPhone16Pro-v1.8.1-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v1.7.0-IPAs
-          path: LaneView-iPhone16Pro-v1.7.0-*.ipa
+          name: LaneView-iPhone16Pro-v1.8.1-IPAs
+          path: LaneView-iPhone16Pro-v1.8.1-*.ipa
           retention-days: 30
 
       - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.7.0-iphone16pro
-          name: "LaneView iPhone 16 Pro v1.7.0 - Precision 28m Road Snapping, Standalone Nav & Ego ADAS"
+          tag_name: v1.8.1-iphone16pro
+          name: "LaneView iPhone 16 Pro v1.8.1 - AI Vision YOLOv8n CoreML, Calibrated Distance & VN Speed Sign Reader"
           files: |
-            LaneView-iPhone16Pro-v1.7.0-Sideload.ipa
-            LaneView-iPhone16Pro-v1.7.0-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v1.8.1-Sideload.ipa
+            LaneView-iPhone16Pro-v1.8.1-CarPlayCert.ipa
           draft: false
           prerelease: false
 

@@ -18,7 +18,7 @@ struct LaneSpeedLiveActivity: Widget {
                     Text(context.state.speedKmh.map { "\($0)" } ?? "—")
                         .font(.system(size: 42, weight: .bold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundColor(.white)
+                        .foregroundColor(context.state.isOverspeed ? Color(red: 0.94, green: 0.27, blue: 0.27) : .white)
                     Text("km/h")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.white.opacity(0.6))
@@ -51,7 +51,7 @@ struct LaneSpeedLiveActivity: Widget {
                         Text(context.state.speedKmh.map { "\($0)" } ?? "—")
                             .font(.system(size: 34, weight: .bold, design: .rounded))
                             .monospacedDigit()
-                            .foregroundColor(.white)
+                            .foregroundColor(context.state.isOverspeed ? Color(red: 0.94, green: 0.27, blue: 0.27) : .white)
                         Text("km/h")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(.white.opacity(0.6))
@@ -74,7 +74,7 @@ struct LaneSpeedLiveActivity: Widget {
                 Text(context.state.speedKmh.map { "\($0)" } ?? "—")
                     .font(.system(size: 15, weight: .bold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundColor(.white)
+                    .foregroundColor(context.state.isOverspeed ? Color(red: 0.94, green: 0.27, blue: 0.27) : .white)
             } compactTrailing: {
                 Text(context.state.minSafeDistanceM.map { "\($0)m" } ?? "—")
                     .font(.system(size: 14, weight: .bold, design: .rounded))
@@ -84,7 +84,7 @@ struct LaneSpeedLiveActivity: Widget {
                 Text(context.state.speedKmh.map { "\($0)" } ?? "—")
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundColor(.white)
+                    .foregroundColor(context.state.isOverspeed ? Color(red: 0.94, green: 0.27, blue: 0.27) : .white)
             }
         }
     }

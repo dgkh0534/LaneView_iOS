@@ -3,6 +3,7 @@ import MapKit
 import CoreLocation
 import AudioToolbox
 import AVFoundation
+import Speech
 
 // MARK: - Unified Apple Typography (100% SF Pro & SF Pro Rounded)
 enum AppleFont {
@@ -53,6 +54,9 @@ enum AppTheme {
     private static let trafficKey = "lv150_show_traffic"
     private static let laneMarkingsKey = "lv150_show_lane_markings"
     private static let drivingPoisKey = "lv150_show_driving_pois"
+    private static let avoidTollsKey = "lv172_avoid_tolls"
+    private static let avoidHighwaysKey = "lv172_avoid_highways"
+    private static let camAlertMetersKey = "lv172_cam_alert_m"
 
     static var mode: AppThemeMode {
         get { AppThemeMode(rawValue: UserDefaults.standard.integer(forKey: modeKey)) ?? .auto }
@@ -78,6 +82,24 @@ enum AppTheme {
             return UserDefaults.standard.bool(forKey: drivingPoisKey)
         }
         set { UserDefaults.standard.set(newValue, forKey: drivingPoisKey) }
+    }
+
+    static var avoidTolls: Bool {
+        get { UserDefaults.standard.bool(forKey: avoidTollsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: avoidTollsKey) }
+    }
+
+    static var avoidHighways: Bool {
+        get { UserDefaults.standard.bool(forKey: avoidHighwaysKey) }
+        set { UserDefaults.standard.set(newValue, forKey: avoidHighwaysKey) }
+    }
+
+    static var cameraAlertMeters: Int {
+        get {
+            let v = UserDefaults.standard.integer(forKey: camAlertMetersKey)
+            return [300, 500, 800].contains(v) ? v : 500
+        }
+        set { UserDefaults.standard.set(newValue, forKey: camAlertMetersKey) }
     }
 
     static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
@@ -162,6 +184,26 @@ final class PlacesStore {
         var list = load(key: recentKey).filter { $0.name != item.name }
         list.insert(item, at: 0)
         recent = list
+    }
+
+    func addFavorite(_ item: SavedPlaceItem) {
+        var list = saved.filter { $0.id != item.id }
+        list.insert(item, at: 0)
+        saved = list
+    }
+
+    func updateFavorite(at index: Int, with item: SavedPlaceItem) {
+        var list = saved
+        guard index >= 0 && index < list.count else { return }
+        list[index] = item
+        saved = list
+    }
+
+    func removeFavorite(at index: Int) {
+        var list = saved
+        guard index >= 0 && index < list.count else { return }
+        list.remove(at: index)
+        saved = list
     }
 
     private func load(key: String) -> [SavedPlaceItem] {
@@ -649,8 +691,21 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private var autoThemeTimer: Timer?
     private var mapTapGesture: UITapGestureRecognizer?
     private let routeTextContainer = FadingTextContainerView()
+    private let searchBarContainer = UIView()
     private let searchTriggerBtn = UIButton(type: .system)
     private let searchPlaceholderLabel = UILabel()
+    private let voiceSearchBtn = UIButton(type: .system)
+    private let avoidRouteBtn = UIButton(type: .system)
+    private let drawerCamDistControl = UISegmentedControl(items: ["300m", "500m", "800m"])
+    private let drawerAvoidTollsSwitch = UISwitch()
+    private let drawerAvoidHighwaysSwitch = UISwitch()
+    private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "vi-VN"))
+    private let voiceAudioEngine = AVAudioEngine()
+    private var voiceRecognitionReq: SFSpeechAudioBufferRecognitionRequest?
+    private var voiceRecognitionTask: SFSpeechRecognitionTask?
+    private var voiceSilenceTimer: Timer?
+    private var isListeningVoice = false
+    private var lastRecognizedVoiceText = ""
     private let routeBanner = UIView()
     private let routeTitleLabel = UILabel()
     private let routeSubLabel = UILabel()
@@ -683,6 +738,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let drawerLiveSwitch = UISwitch()
     private let drawerVehicleBtn = UIButton(type: .system)
     private let drawerThemeControl = UISegmentedControl(items: ["Tự động", "Sáng", "Tối"])
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        if !laneGuidanceCard.isHidden {
+            return .lightContent
+        }
+        return .default
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -1262,6 +1324,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         pipTopBelowGuidanceConstraint?.isActive = showingGuidance && !showingCamBadge
         pipTopBelowCamBadgeConstraint?.isActive = showingCamBadge
 
+        setNeedsStatusBarAppearanceUpdate()
         if animated {
             UIView.animate(withDuration: 0.22) {
                 self.view.layoutIfNeeded()
@@ -1388,7 +1451,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         limitCircle.layer.shadowOpacity = 0.22
         limitCircle.layer.shadowRadius = 6
         limitCircle.layer.shadowOffset = CGSize(width: 0, height: 2)
-        limitCircle.isUserInteractionEnabled = false
+        limitCircle.isUserInteractionEnabled = true
+        limitCircle.addTarget(self, action: #selector(cycleSpeedLimitTapped), for: .touchUpInside)
         view.addSubview(limitCircle)
 
         alertBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -1523,22 +1587,36 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         sheetPanGesture = pan
         bottomSheet.addGestureRecognizer(pan)
 
+        searchBarContainer.translatesAutoresizingMaskIntoConstraints = false
+        searchBarContainer.backgroundColor = AppTheme.subtleBg
+        searchBarContainer.layer.cornerRadius = 23
+        searchBarContainer.clipsToBounds = true
+
         searchTriggerBtn.translatesAutoresizingMaskIntoConstraints = false
-        searchTriggerBtn.backgroundColor = AppTheme.subtleBg
-        searchTriggerBtn.layer.cornerRadius = 23
+        searchTriggerBtn.backgroundColor = .clear
         searchTriggerBtn.addTarget(self, action: #selector(openSearch), for: .touchUpInside)
 
         let searchIcon = UIImageView(image: UIImage(systemName: "magnifyingglass", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)))
         searchIcon.translatesAutoresizingMaskIntoConstraints = false
         searchIcon.tintColor = AppTheme.textSecondary
+        searchIcon.isUserInteractionEnabled = false
 
         searchPlaceholderLabel.translatesAutoresizingMaskIntoConstraints = false
         searchPlaceholderLabel.text = "Bạn muốn đi đâu?"
         searchPlaceholderLabel.font = AppleFont.sf(16, weight: .medium)
         searchPlaceholderLabel.textColor = AppTheme.textSecondary
+        searchPlaceholderLabel.isUserInteractionEnabled = false
+
+        voiceSearchBtn.translatesAutoresizingMaskIntoConstraints = false
+        let micCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        voiceSearchBtn.setImage(UIImage(systemName: "mic.fill", withConfiguration: micCfg), for: .normal)
+        voiceSearchBtn.tintColor = AppTheme.textSecondary
+        voiceSearchBtn.addTarget(self, action: #selector(voiceSearchTapped), for: .touchUpInside)
 
         searchTriggerBtn.addSubview(searchIcon)
         searchTriggerBtn.addSubview(searchPlaceholderLabel)
+        searchBarContainer.addSubview(searchTriggerBtn)
+        searchBarContainer.addSubview(voiceSearchBtn)
 
         routeBanner.translatesAutoresizingMaskIntoConstraints = false
         routeBanner.backgroundColor = AppTheme.routeBannerBg
@@ -1599,12 +1677,17 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         motorbikeModeBtn.addTarget(self, action: #selector(selectMotorbikeMode), for: .touchUpInside)
         styleVehicleModeButtons()
 
+        avoidRouteBtn.translatesAutoresizingMaskIntoConstraints = false
+        avoidRouteBtn.addTarget(self, action: #selector(openAvoidOptionsSheet), for: .touchUpInside)
+        styleAvoidRouteButton()
+
         routeModeRow.translatesAutoresizingMaskIntoConstraints = false
         routeModeRow.axis = .horizontal
-        routeModeRow.spacing = 8
+        routeModeRow.spacing = 6
         routeModeRow.distribution = .fillEqually
         routeModeRow.addArrangedSubview(carModeBtn)
         routeModeRow.addArrangedSubview(motorbikeModeBtn)
+        routeModeRow.addArrangedSubview(avoidRouteBtn)
 
         func configureNavUtilityBtn(_ btn: UIButton, title: String, symbol: String, tint: UIColor) {
             var cfg = UIButton.Configuration.filled()
@@ -1649,12 +1732,14 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
         configureChip(homeChip, title: "Nhà", symbol: "house.fill", iconColor: UIColor(red: 249/255, green: 115/255, blue: 22/255, alpha: 1))
         homeChip.addTarget(self, action: #selector(goHomeTapped), for: .touchUpInside)
+        homeChip.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(editHomeLongPress(_:))))
 
         configureChip(workChip, title: "Cơ quan", symbol: "briefcase.fill", iconColor: UIColor(red: 217/255, green: 119/255, blue: 6/255, alpha: 1))
         workChip.addTarget(self, action: #selector(goWorkTapped), for: .touchUpInside)
+        workChip.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(editWorkLongPress(_:))))
 
-        configureChip(addChip, title: "Mới", symbol: "plus", iconColor: AppTheme.accentCyan)
-        addChip.addTarget(self, action: #selector(openSearch), for: .touchUpInside)
+        configureChip(addChip, title: "Yêu thích", symbol: "star.fill", iconColor: UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1))
+        addChip.addTarget(self, action: #selector(openSavedPlacesSheet), for: .touchUpInside)
 
         chipRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
         [homeChip, workChip, addChip].forEach { chipRow.addArrangedSubview($0) }
@@ -1663,7 +1748,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         chipRow.spacing = 8
         chipRow.distribution = .fillEqually
 
-        let sheetStack = UIStackView(arrangedSubviews: [searchTriggerBtn, routeBanner, chipRow])
+        let sheetStack = UIStackView(arrangedSubviews: [searchBarContainer, routeBanner, chipRow])
         sheetStack.translatesAutoresizingMaskIntoConstraints = false
         sheetStack.axis = .vertical
         sheetStack.spacing = 12
@@ -1739,11 +1824,22 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             handle.widthAnchor.constraint(equalToConstant: 40),
             handle.heightAnchor.constraint(equalToConstant: 4.5),
 
-            searchTriggerBtn.heightAnchor.constraint(equalToConstant: 46),
+            searchBarContainer.heightAnchor.constraint(equalToConstant: 46),
+            searchTriggerBtn.topAnchor.constraint(equalTo: searchBarContainer.topAnchor),
+            searchTriggerBtn.bottomAnchor.constraint(equalTo: searchBarContainer.bottomAnchor),
+            searchTriggerBtn.leadingAnchor.constraint(equalTo: searchBarContainer.leadingAnchor),
+            searchTriggerBtn.trailingAnchor.constraint(equalTo: voiceSearchBtn.leadingAnchor, constant: -2),
+
             searchIcon.leadingAnchor.constraint(equalTo: searchTriggerBtn.leadingAnchor, constant: 16),
             searchIcon.centerYAnchor.constraint(equalTo: searchTriggerBtn.centerYAnchor),
             searchPlaceholderLabel.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 10),
+            searchPlaceholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: searchTriggerBtn.trailingAnchor, constant: -4),
             searchPlaceholderLabel.centerYAnchor.constraint(equalTo: searchTriggerBtn.centerYAnchor),
+
+            voiceSearchBtn.trailingAnchor.constraint(equalTo: searchBarContainer.trailingAnchor, constant: -6),
+            voiceSearchBtn.centerYAnchor.constraint(equalTo: searchBarContainer.centerYAnchor),
+            voiceSearchBtn.widthAnchor.constraint(equalToConstant: 40),
+            voiceSearchBtn.heightAnchor.constraint(equalToConstant: 40),
 
             rbHeight,
             routeTextContainer.leadingAnchor.constraint(equalTo: routeBanner.leadingAnchor, constant: 13),
@@ -1877,22 +1973,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         nameRow.alignment = .center
         nameRow.spacing = 6
 
-        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.7.0"
-        let profilePill = UILabel()
-        profilePill.text = "  Honda City RS • v\(appVer)  "
-        profilePill.font = AppleFont.rounded(11.5, weight: .semibold)
-        profilePill.textColor = UIColor(red: 0/255, green: 136/255, blue: 235/255, alpha: 1.0)
-        profilePill.backgroundColor = AppTheme.subtleBg
-        profilePill.layer.cornerRadius = 11
-        profilePill.clipsToBounds = true
-        profilePill.heightAnchor.constraint(equalToConstant: 22).isActive = true
-
-        let titleCol = UIStackView(arrangedSubviews: [nameRow, profilePill])
-        titleCol.axis = .vertical
-        titleCol.alignment = .leading
-        titleCol.spacing = 4
-
-        let brandHeaderRow = UIStackView(arrangedSubviews: [logoImgView, titleCol])
+        let brandHeaderRow = UIStackView(arrangedSubviews: [logoImgView, nameRow])
         brandHeaderRow.axis = .horizontal
         brandHeaderRow.alignment = .center
         brandHeaderRow.spacing = 12
@@ -1968,6 +2049,17 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let poisRow = makeSwitchRow(title: "Địa điểm bản đồ (POI)", sw: drawerPoisSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showDrivingPOIs, action: #selector(toggleDrivingPois))
         let trafficRow = makeSwitchRow(title: "Mật độ giao thông Apple", sw: drawerTrafficSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showTraffic, action: #selector(toggleTrafficOverlay))
         let liveRow = makeSwitchRow(title: "Dynamic Island", sw: drawerLiveSwitch, tint: AppTheme.accentCyan, isOn: false, action: #selector(toggleLiveActivity))
+        let tollsRow = makeSwitchRow(title: "Tránh trạm thu phí", sw: drawerAvoidTollsSwitch, tint: UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 1), isOn: AppTheme.avoidTolls, action: #selector(toggleAvoidTolls))
+        let highwaysRow = makeSwitchRow(title: "Tránh đường cao tốc", sw: drawerAvoidHighwaysSwitch, tint: UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 1), isOn: AppTheme.avoidHighways, action: #selector(toggleAvoidHighways))
+
+        let camDistTitle = UILabel()
+        camDistTitle.text = "Cảnh báo camera trước"
+        camDistTitle.font = AppleFont.sf(14, weight: .semibold)
+        camDistTitle.textColor = AppTheme.textPrimary
+        let camPresetIdx = [300, 500, 800].firstIndex(of: AppTheme.cameraAlertMeters) ?? 1
+        drawerCamDistControl.selectedSegmentIndex = camPresetIdx
+        drawerCamDistControl.setTitleTextAttributes([.font: AppleFont.sf(13, weight: .medium)], for: .normal)
+        drawerCamDistControl.addTarget(self, action: #selector(cameraAlertDistanceChanged), for: .valueChanged)
 
         let adasMenuBtn = UIButton(type: .system)
         var adasCfg = UIButton.Configuration.filled()
@@ -1987,19 +2079,36 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         scroll.showsVerticalScrollIndicator = false
         drawerPanel.addSubview(scroll)
 
-        let footerVer = UILabel()
-        footerVer.text = "LaneView Pro v\(appVer)"
-        footerVer.font = AppleFont.sf(12, weight: .medium)
-        footerVer.textColor = AppTheme.textSecondary.withAlphaComponent(0.65)
-        footerVer.textAlignment = .center
+        // Saved Places & Favorites button (Nhà, Cơ quan, Yêu thích)
+        let savedPlacesBtn = UIButton(type: .system)
+        var spCfg = UIButton.Configuration.filled()
+        spCfg.title = "Địa điểm đã lưu"
+        spCfg.subtitle = "Nhà, Cơ quan & Yêu thích"
+        spCfg.image = UIImage(systemName: "star.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold))
+        spCfg.imagePadding = 10
+        spCfg.baseBackgroundColor = AppTheme.subtleBg
+        spCfg.baseForegroundColor = AppTheme.textPrimary
+        spCfg.cornerStyle = .large
+        spCfg.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+        spCfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 14.5, weight: .semibold, rounded: false)
+        spCfg.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = AppleFont.sf(12, weight: .regular)
+            out.foregroundColor = AppTheme.textSecondary
+            return out
+        }
+        savedPlacesBtn.configuration = spCfg
+        savedPlacesBtn.contentHorizontalAlignment = .leading
+        savedPlacesBtn.addTarget(self, action: #selector(openSavedPlacesFromMenu), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [drawerTopBar, brandHeaderRow, drawerGpsLabel, themeTitle, drawerThemeControl, vehicleTitle, drawerVehicleBtn, aiRow, poisRow, trafficRow, liveRow, adasMenuBtn, footerVer])
+        let stack = UIStackView(arrangedSubviews: [drawerTopBar, brandHeaderRow, savedPlacesBtn, themeTitle, drawerThemeControl, camDistTitle, drawerCamDistControl, vehicleTitle, drawerVehicleBtn, tollsRow, highwaysRow, aiRow, poisRow, trafficRow, liveRow, adasMenuBtn])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
         stack.spacing = 12
-        stack.setCustomSpacing(8, after: brandHeaderRow)
-        stack.setCustomSpacing(14, after: drawerGpsLabel)
+        stack.setCustomSpacing(14, after: brandHeaderRow)
+        stack.setCustomSpacing(14, after: savedPlacesBtn)
         stack.setCustomSpacing(7, after: themeTitle)
+        stack.setCustomSpacing(7, after: camDistTitle)
         stack.setCustomSpacing(7, after: vehicleTitle)
         stack.setCustomSpacing(16, after: liveRow)
         scroll.addSubview(stack)
@@ -2093,7 +2202,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         }
 
         // Update GOFA Camera Countdown Badge (show when OSM speed or red-light camera within 500m)
-        if let camDist = snap.nearbyCameraMeters, camDist <= 500, !isAdasMode {
+        let camThresholdM = AppTheme.cameraAlertMeters
+        if let camDist = snap.nearbyCameraMeters, camDist <= camThresholdM, !isAdasMode {
             gofaCameraDistLabel.text = "\(camDist)m"
             if snap.nearbyCameraIsRedLight {
                 gofaCameraSubLabel.text = camDist <= 150 ? "Đèn đỏ ngay trước!" : "Camera đèn đỏ"
@@ -2157,7 +2267,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         
 
         // Proximity voice + toast warning for real OSM speed / red-light camera within 300m (throttled every 25s)
-        if let camDist = snap.nearbyCameraMeters, camDist <= 300 {
+        if let camDist = snap.nearbyCameraMeters, camDist <= camThresholdM {
             let now = Date()
             if now.timeIntervalSince(lastCameraAlertTime) >= 25.0 {
                 lastCameraAlertTime = now
@@ -2624,8 +2734,237 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         }
     }
 
-    private func presentSearch(assignMode: SearchAssignMode?) {
-        let vc = WazeSearchViewController(assignMode: assignMode, userCoord: TelemetryStore.shared.snapshot.currentLocation?.coordinate ?? mapView.userLocation.coordinate)
+    @objc private func editHomeLongPress(_ gr: UILongPressGestureRecognizer) {
+        guard gr.state == .began else { return }
+        openSavedPlacesSheet()
+    }
+
+    @objc private func editWorkLongPress(_ gr: UILongPressGestureRecognizer) {
+        guard gr.state == .began else { return }
+        openSavedPlacesSheet()
+    }
+
+    @objc private func openSavedPlacesFromMenu() {
+        closeDrawer()
+        openSavedPlacesSheet()
+    }
+
+    @objc private func cycleSpeedLimitTapped() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        TelemetryStore.shared.cycleSpeedLimit()
+        let lim = TelemetryStore.shared.snapshot.speedLimitKmh
+        showToast("Giới hạn tốc độ: \(lim) km/h (Thủ công)")
+    }
+
+    @objc private func cameraAlertDistanceChanged() {
+        let presets = [300, 500, 800]
+        let idx = max(0, min(presets.count - 1, drawerCamDistControl.selectedSegmentIndex))
+        AppTheme.cameraAlertMeters = presets[idx]
+        showToast("Báo camera phạt nguội trước \(presets[idx])m")
+    }
+
+    @objc private func toggleAvoidTolls() {
+        AppTheme.avoidTolls = drawerAvoidTollsSwitch.isOn
+        styleAvoidRouteButton()
+        if let dest = activeDestination { routeTo(item: dest) }
+    }
+
+    @objc private func toggleAvoidHighways() {
+        AppTheme.avoidHighways = drawerAvoidHighwaysSwitch.isOn
+        styleAvoidRouteButton()
+        if let dest = activeDestination { routeTo(item: dest) }
+    }
+
+    private func styleAvoidRouteButton() {
+        let activeCount = (AppTheme.avoidTolls ? 1 : 0) + (AppTheme.avoidHighways ? 1 : 0)
+        var cfg = UIButton.Configuration.filled()
+        cfg.cornerStyle = .capsule
+        cfg.title = activeCount > 0 ? "Tránh (\(activeCount))" : "Tránh"
+        cfg.image = UIImage(systemName: "slider.horizontal.3", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
+        cfg.imagePadding = 4
+        cfg.titleLineBreakMode = .byClipping
+        cfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 12, weight: .semibold, rounded: true)
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+        if activeCount > 0 {
+            cfg.baseBackgroundColor = UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 1.0)
+            cfg.baseForegroundColor = .white
+        } else {
+            cfg.baseBackgroundColor = AppTheme.subtleBg
+            cfg.baseForegroundColor = AppTheme.textPrimary
+        }
+        avoidRouteBtn.configuration = cfg
+    }
+
+    @objc private func openAvoidOptionsSheet() {
+        let sheet = UIAlertController(title: "Tùy chọn tránh đường", message: "Áp dụng cho chế độ dẫn đường Ô tô", preferredStyle: .actionSheet)
+        let tollMark = AppTheme.avoidTolls ? "✓ " : ""
+        let hwyMark = AppTheme.avoidHighways ? "✓ " : ""
+        sheet.addAction(UIAlertAction(title: "\(tollMark)Tránh trạm thu phí", style: .default) { [weak self] _ in
+            AppTheme.avoidTolls.toggle()
+            self?.drawerAvoidTollsSwitch.isOn = AppTheme.avoidTolls
+            self?.styleAvoidRouteButton()
+            if let dest = self?.activeDestination { self?.routeTo(item: dest) }
+        })
+        sheet.addAction(UIAlertAction(title: "\(hwyMark)Tránh đường cao tốc", style: .default) { [weak self] _ in
+            AppTheme.avoidHighways.toggle()
+            self?.drawerAvoidHighwaysSwitch.isOn = AppTheme.avoidHighways
+            self?.styleAvoidRouteButton()
+            if let dest = self?.activeDestination { self?.routeTo(item: dest) }
+        })
+        sheet.addAction(UIAlertAction(title: "Đóng", style: .cancel))
+        present(sheet, animated: true)
+    }
+
+    @objc private func voiceSearchTapped() {
+        if isListeningVoice {
+            stopVoiceListening(commitResult: true)
+            return
+        }
+        SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard authStatus == .authorized else {
+                    self.showToast("Cần cấp quyền Nhận diện giọng nói trong Cài đặt")
+                    return
+                }
+                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                    DispatchQueue.main.async {
+                        if granted {
+                            self.startVoiceListening()
+                        } else {
+                            self.showToast("Cần cấp quyền Micro để tìm bằng giọng nói")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func startVoiceListening() {
+        stopVoiceListening(commitResult: false)
+        guard let recognizer = speechRecognizer, recognizer.isAvailable else {
+            showToast("Nhận diện giọng nói tiếng Việt tạm không khả dụng")
+            return
+        }
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+        } catch {
+            showToast("Không thể mở Micro")
+            return
+        }
+
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        voiceRecognitionReq = req
+        lastRecognizedVoiceText = ""
+        isListeningVoice = true
+        voiceSearchBtn.tintColor = AppTheme.accentRed
+        searchPlaceholderLabel.text = "Đang nghe… (nói địa điểm hoặc 'Về nhà')"
+
+        let inputNode = voiceAudioEngine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            self?.voiceRecognitionReq?.append(buffer)
+        }
+
+        voiceAudioEngine.prepare()
+        do {
+            try voiceAudioEngine.start()
+        } catch {
+            stopVoiceListening(commitResult: false)
+            showToast("Lỗi khởi động Micro")
+            return
+        }
+
+        voiceSilenceTimer = Timer.scheduledTimer(withTimeInterval: 5.5, repeats: false) { [weak self] _ in
+            self?.stopVoiceListening(commitResult: true)
+        }
+
+        voiceRecognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
+            guard let self = self else { return }
+            if let res = result {
+                let text = res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    self.lastRecognizedVoiceText = text
+                    DispatchQueue.main.async {
+                        self.searchPlaceholderLabel.text = text
+                        self.voiceSilenceTimer?.invalidate()
+                        self.voiceSilenceTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+                            self?.stopVoiceListening(commitResult: true)
+                        }
+                    }
+                }
+                if res.isFinal {
+                    DispatchQueue.main.async {
+                        self.stopVoiceListening(commitResult: true)
+                    }
+                }
+            } else if error != nil {
+                DispatchQueue.main.async {
+                    self.stopVoiceListening(commitResult: !self.lastRecognizedVoiceText.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func stopVoiceListening(commitResult: Bool) {
+        voiceSilenceTimer?.invalidate()
+        voiceSilenceTimer = nil
+        if voiceAudioEngine.isRunning {
+            voiceAudioEngine.stop()
+            voiceAudioEngine.inputNode.removeTap(onBus: 0)
+        }
+        voiceRecognitionReq?.endAudio()
+        voiceRecognitionReq = nil
+        voiceRecognitionTask?.cancel()
+        voiceRecognitionTask = nil
+
+        let wasListening = isListeningVoice
+        isListeningVoice = false
+        voiceSearchBtn.tintColor = AppTheme.textSecondary
+        searchPlaceholderLabel.text = "Bạn muốn đi đâu?"
+
+        // Restore playback ducking session for TTS voice guidance
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .voicePrompt, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])
+
+        guard wasListening && commitResult else { return }
+        let spoken = lastRecognizedVoiceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !spoken.isEmpty else { return }
+        let lower = spoken.lowercased()
+        if lower.contains("về nhà") || lower == "nhà" {
+            goHomeTapped()
+        } else if lower.contains("cơ quan") || lower.contains("công ty") {
+            goWorkTapped()
+        } else {
+            presentSearch(assignMode: nil, initialQuery: spoken)
+        }
+    }
+
+    @objc private func openSavedPlacesSheet() {
+        let userCoord = TelemetryStore.shared.snapshot.currentLocation?.coordinate ?? mapView.userLocation.location?.coordinate
+        let curRoad = TelemetryStore.shared.snapshot.currentRoadName
+        let vc = SavedPlacesViewController(userCoord: userCoord, currentRoadName: curRoad)
+        vc.onSelectNavigate = { [weak self] item in
+            guard let self = self else { return }
+            PlacesStore.shared.addRecent(item)
+            self.reloadRecentPlaces()
+            self.routeTo(item: item)
+        }
+        let nav = UINavigationController(rootViewController: vc)
+        nav.overrideUserInterfaceStyle = AppTheme.mode.interfaceStyle
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.large(), .medium()]
+            sheet.prefersGrabberVisible = true
+        }
+        present(nav, animated: true)
+    }
+
+    private func presentSearch(assignMode: SearchAssignMode?, initialQuery: String? = nil) {
+        let vc = WazeSearchViewController(assignMode: assignMode, userCoord: TelemetryStore.shared.snapshot.currentLocation?.coordinate ?? mapView.userLocation.coordinate, initialQuery: initialQuery)
         vc.modalPresentationStyle = .fullScreen
         vc.overrideUserInterfaceStyle = AppTheme.mode.interfaceStyle
         vc.onSelectPlace = { [weak self] item in
@@ -2678,7 +3017,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         routeSubLabel.text = (selectedMode == .motorbike) ? "Đang tìm tuyến xe máy (tránh cao tốc)…" : "Đang tính lộ trình ô tô…"
 
         clearAllRouteOverlays()
-        MotorbikeRoutingEngine.shared.calculateRoutes(from: origin, to: destCoord, mode: selectedMode) { [weak self] routes in
+        MotorbikeRoutingEngine.shared.calculateRoutes(from: origin, to: destCoord, mode: selectedMode, avoidTolls: AppTheme.avoidTolls, avoidHighways: AppTheme.avoidHighways) { [weak self] routes in
             guard let self = self else { return }
             if !routes.isEmpty {
                 self.candidateRoutes = routes
@@ -2928,7 +3267,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
     private func recalculateRouteInPlace(from origin: CLLocationCoordinate2D, to dest: SavedPlaceItem) {
         let destCoord = CLLocationCoordinate2D(latitude: dest.latitude, longitude: dest.longitude)
-        MotorbikeRoutingEngine.shared.calculateRoute(from: origin, to: destCoord, mode: currentNavMode) { [weak self] newRoute in
+        MotorbikeRoutingEngine.shared.calculateRoute(from: origin, to: destCoord, mode: currentNavMode, avoidTolls: AppTheme.avoidTolls, avoidHighways: AppTheme.avoidHighways) { [weak self] newRoute in
             guard let self = self, let newRoute = newRoute else { return }
             self.candidateRoutes = [newRoute]
             self.selectedRouteIndex = 0
@@ -3490,20 +3829,33 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private func showToast(_ text: String) {
         let pill = UILabel()
         pill.translatesAutoresizingMaskIntoConstraints = false
-        pill.text = "  \(text)  "
+        pill.text = "   \(text)   "
         pill.font = AppleFont.sf(13, weight: .semibold)
         pill.textColor = .white
-        pill.backgroundColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.92)
+        pill.textAlignment = .center
+        pill.adjustsFontSizeToFitWidth = true
+        pill.minimumScaleFactor = 0.82
+        pill.backgroundColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.94)
         pill.layer.cornerRadius = 16
         pill.clipsToBounds = true
         pill.alpha = 0
         view.addSubview(pill)
-        let topAnchorTarget = laneGuidanceCard.isHidden ? menuBtn.bottomAnchor : laneGuidanceCard.bottomAnchor
-        NSLayoutConstraint.activate([
+
+        let drawerOpen = !drawerBackdrop.isHidden
+        var constraints: [NSLayoutConstraint] = [
             pill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            pill.topAnchor.constraint(equalTo: topAnchorTarget, constant: 10),
+            pill.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 18),
+            pill.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -18),
             pill.heightAnchor.constraint(equalToConstant: 32)
-        ])
+        ]
+        if drawerOpen {
+            constraints.append(pill.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20))
+        } else if !laneGuidanceCard.isHidden {
+            constraints.append(pill.topAnchor.constraint(equalTo: laneGuidanceCard.bottomAnchor, constant: 10))
+        } else {
+            constraints.append(pill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8))
+        }
+        NSLayoutConstraint.activate(constraints)
         UIView.animate(withDuration: 0.2, animations: { pill.alpha = 1 }) { _ in
             UIView.animate(withDuration: 0.25, delay: 1.8, options: [], animations: { pill.alpha = 0 }) { _ in
                 pill.removeFromSuperview()
@@ -3680,6 +4032,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 enum SearchAssignMode {
     case home
     case work
+    case favorite
 }
 
 final class WazeSearchViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate, MKLocalSearchCompleterDelegate {
@@ -3688,6 +4041,7 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
 
     private let assignMode: SearchAssignMode?
     private let userCoord: CLLocationCoordinate2D?
+    private let initialQuery: String?
 
     private let backBtn = UIButton(type: .system)
     private let searchField = UITextField()
@@ -3701,9 +4055,10 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
     private var displayedPlaces: [SavedPlaceItem] = []
     private var showingSearchResults = false
 
-    init(assignMode: SearchAssignMode?, userCoord: CLLocationCoordinate2D?) {
+    init(assignMode: SearchAssignMode?, userCoord: CLLocationCoordinate2D?, initialQuery: String? = nil) {
         self.assignMode = assignMode
         self.userCoord = userCoord
+        self.initialQuery = initialQuery
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -3719,6 +4074,10 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
         setupUI()
         displayedPlaces = PlacesStore.shared.recent
         tableView.reloadData()
+        if let q = initialQuery, !q.isEmpty {
+            searchField.text = q
+            queryChanged()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -3752,6 +4111,7 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
         switch assignMode {
         case .home: placeholderText = "Nhập địa chỉ Nhà của bạn…"
         case .work: placeholderText = "Nhập địa chỉ Cơ quan…"
+        case .favorite: placeholderText = "Tìm địa điểm yêu thích để lưu…"
         case .none: placeholderText = "Tìm địa điểm, số nhà, hẻm…"
         }
         searchField.attributedPlaceholder = NSAttributedString(
@@ -4036,6 +4396,312 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
             dismiss(animated: true) {
                 self.onSelectPlace?(place)
             }
+        }
+    }
+}
+
+
+// MARK: - Saved Places & Favorites Manager (Nhà, Cơ quan & Địa điểm yêu thích)
+final class SavedPlacesViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+
+    var onSelectNavigate: ((SavedPlaceItem) -> Void)?
+
+    private let userCoord: CLLocationCoordinate2D?
+    private let currentRoadName: String
+    private let tableView = UITableView(frame: .zero, style: .insetGrouped)
+
+    init(userCoord: CLLocationCoordinate2D?, currentRoadName: String) {
+        self.userCoord = userCoord
+        self.currentRoadName = currentRoadName
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "Địa điểm đã lưu"
+        view.backgroundColor = .systemGroupedBackground
+
+        navigationItem.leftBarButtonItem = UIBarButtonItem(
+            title: "Đóng",
+            style: .plain,
+            target: self,
+            action: #selector(closeTapped)
+        )
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            image: UIImage(systemName: "plus.circle.fill"),
+            style: .plain,
+            target: self,
+            action: #selector(addFavoriteTapped)
+        )
+
+        tableView.translatesAutoresizingMaskIntoConstraints = false
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 62
+        view.addSubview(tableView)
+
+        NSLayoutConstraint.activate([
+            tableView.topAnchor.constraint(equalTo: view.topAnchor),
+            tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+    }
+
+    @objc private func closeTapped() {
+        dismiss(animated: true)
+    }
+
+    @objc private func addFavoriteTapped() {
+        let sheet = UIAlertController(title: "Thêm địa điểm yêu thích", message: nil, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "Tìm địa điểm trên bản đồ", style: .default) { [weak self] _ in
+            self?.presentPlacePicker(mode: .favorite) { item in
+                PlacesStore.shared.addFavorite(item)
+                self?.tableView.reloadData()
+            }
+        })
+        if let coord = userCoord {
+            sheet.addAction(UIAlertAction(title: "Lưu vị trí hiện tại (GPS)", style: .default) { [weak self] _ in
+                self?.promptCustomName(title: "Đặt tên địa điểm yêu thích", defaultName: self?.currentRoadName.isEmpty == false ? (self?.currentRoadName ?? "") : "Vị trí hiện tại") { name in
+                    let addr = self?.currentRoadName.isEmpty == false
+                        ? (self?.currentRoadName ?? "")
+                        : String(format: "%.5f, %.5f", coord.latitude, coord.longitude)
+                    let item = SavedPlaceItem(
+                        id: UUID().uuidString,
+                        name: name,
+                        address: addr,
+                        latitude: coord.latitude,
+                        longitude: coord.longitude,
+                        category: "favorite"
+                    )
+                    PlacesStore.shared.addFavorite(item)
+                    self?.tableView.reloadData()
+                }
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Huỷ", style: .cancel))
+        present(sheet, animated: true)
+    }
+
+    private func presentPlacePicker(mode: SearchAssignMode, completion: @escaping (SavedPlaceItem) -> Void) {
+        let searchVC = WazeSearchViewController(assignMode: mode, userCoord: userCoord)
+        searchVC.modalPresentationStyle = .fullScreen
+        searchVC.overrideUserInterfaceStyle = AppTheme.mode.interfaceStyle
+        searchVC.onSelectPlace = { item in
+            completion(item)
+        }
+        present(searchVC, animated: true)
+    }
+
+    private func promptCustomName(title: String, defaultName: String, completion: @escaping (String) -> Void) {
+        let alert = UIAlertController(title: title, message: nil, preferredStyle: .alert)
+        alert.addTextField { tf in
+            tf.text = defaultName
+            tf.placeholder = "Nhập tên hiển thị…"
+            tf.clearButtonMode = .whileEditing
+        }
+        alert.addAction(UIAlertAction(title: "Lưu", style: .default) { _ in
+            let text = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !text.isEmpty else { return }
+            completion(text)
+        })
+        alert.addAction(UIAlertAction(title: "Huỷ", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func showEditHomeOrWork(isHome: Bool) {
+        let label = isHome ? "Nhà" : "Cơ quan"
+        let current = isHome ? PlacesStore.shared.home : PlacesStore.shared.work
+        let sheet = UIAlertController(title: "Chỉnh sửa \(label)", message: current?.address, preferredStyle: .actionSheet)
+
+        sheet.addAction(UIAlertAction(title: "Tìm địa chỉ mới", style: .default) { [weak self] _ in
+            self?.presentPlacePicker(mode: isHome ? .home : .work) { item in
+                var updated = item
+                if updated.name.isEmpty { updated.name = label }
+                if isHome { PlacesStore.shared.home = updated } else { PlacesStore.shared.work = updated }
+                self?.tableView.reloadData()
+            }
+        })
+
+        if let coord = userCoord {
+            sheet.addAction(UIAlertAction(title: "Dùng vị trí GPS hiện tại", style: .default) { [weak self] _ in
+                let addr = self?.currentRoadName.isEmpty == false
+                    ? (self?.currentRoadName ?? "")
+                    : String(format: "%.5f, %.5f", coord.latitude, coord.longitude)
+                let item = SavedPlaceItem(
+                    id: isHome ? "home_place" : "work_place",
+                    name: label,
+                    address: addr,
+                    latitude: coord.latitude,
+                    longitude: coord.longitude,
+                    category: isHome ? "home" : "work"
+                )
+                if isHome { PlacesStore.shared.home = item } else { PlacesStore.shared.work = item }
+                self?.tableView.reloadData()
+            })
+        }
+
+        if let existing = current {
+            sheet.addAction(UIAlertAction(title: "Đổi tên hiển thị", style: .default) { [weak self] _ in
+                self?.promptCustomName(title: "Đổi tên \(label)", defaultName: existing.name) { newName in
+                    var updated = existing
+                    updated.name = newName
+                    if isHome { PlacesStore.shared.home = updated } else { PlacesStore.shared.work = updated }
+                    self?.tableView.reloadData()
+                }
+            })
+            sheet.addAction(UIAlertAction(title: "Xoá địa chỉ \(label)", style: .destructive) { [weak self] _ in
+                if isHome { PlacesStore.shared.home = nil } else { PlacesStore.shared.work = nil }
+                self?.tableView.reloadData()
+            })
+        }
+
+        sheet.addAction(UIAlertAction(title: "Huỷ", style: .cancel))
+        present(sheet, animated: true)
+    }
+
+    private func showEditFavorite(at index: Int) {
+        let favs = PlacesStore.shared.saved
+        guard index >= 0 && index < favs.count else { return }
+        let current = favs[index]
+        let sheet = UIAlertController(title: current.name, message: current.address, preferredStyle: .actionSheet)
+
+        sheet.addAction(UIAlertAction(title: "Đổi tên", style: .default) { [weak self] _ in
+            self?.promptCustomName(title: "Đổi tên địa điểm", defaultName: current.name) { newName in
+                var updated = current
+                updated.name = newName
+                PlacesStore.shared.updateFavorite(at: index, with: updated)
+                self?.tableView.reloadData()
+            }
+        })
+        sheet.addAction(UIAlertAction(title: "Đổi vị trí (Tìm mới)", style: .default) { [weak self] _ in
+            self?.presentPlacePicker(mode: .favorite) { newItem in
+                PlacesStore.shared.updateFavorite(at: index, with: newItem)
+                self?.tableView.reloadData()
+            }
+        })
+        sheet.addAction(UIAlertAction(title: "Xoá khỏi yêu thích", style: .destructive) { [weak self] _ in
+            PlacesStore.shared.removeFavorite(at: index)
+            self?.tableView.reloadData()
+        })
+        sheet.addAction(UIAlertAction(title: "Huỷ", style: .cancel))
+        present(sheet, animated: true)
+    }
+
+    // MARK: - UITableViewDataSource & Delegate
+    func numberOfSections(in tableView: UITableView) -> Int {
+        return 2
+    }
+
+    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        return section == 0 ? "Nhà & Cơ quan" : "Địa điểm yêu thích"
+    }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        if section == 0 { return 2 }
+        let count = PlacesStore.shared.saved.count
+        return max(1, count)
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+        cell.textLabel?.font = AppleFont.sf(15.5, weight: .semibold)
+        cell.detailTextLabel?.font = AppleFont.sf(12.5, weight: .regular)
+        cell.detailTextLabel?.textColor = .secondaryLabel
+        cell.detailTextLabel?.numberOfLines = 1
+
+        if indexPath.section == 0 {
+            let isHome = (indexPath.row == 0)
+            let item = isHome ? PlacesStore.shared.home : PlacesStore.shared.work
+            cell.imageView?.image = UIImage(systemName: isHome ? "house.fill" : "briefcase.fill")
+            cell.imageView?.tintColor = isHome
+                ? UIColor(red: 249/255, green: 115/255, blue: 22/255, alpha: 1)
+                : UIColor(red: 217/255, green: 119/255, blue: 6/255, alpha: 1)
+            cell.textLabel?.text = isHome ? (item?.name ?? "Nhà") : (item?.name ?? "Cơ quan")
+            cell.detailTextLabel?.text = item?.address ?? "Chưa đặt — Chạm để thêm"
+
+            let editBtn = UIButton(type: .system)
+            editBtn.setTitle("Sửa", for: .normal)
+            editBtn.titleLabel?.font = AppleFont.sf(13.5, weight: .semibold)
+            editBtn.sizeToFit()
+            editBtn.tag = isHome ? 100 : 101
+            editBtn.addTarget(self, action: #selector(editRowTapped(_:)), for: .touchUpInside)
+            cell.accessoryView = editBtn
+            return cell
+        }
+
+        let favs = PlacesStore.shared.saved
+        if favs.isEmpty {
+            cell.imageView?.image = UIImage(systemName: "plus.circle.fill")
+            cell.imageView?.tintColor = UIColor(red: 0/255, green: 153/255, blue: 255/255, alpha: 1)
+            cell.textLabel?.text = "Thêm địa điểm yêu thích"
+            cell.detailTextLabel?.text = "Lưu quán quen, nhà người thân, bãi gửi xe…"
+            cell.accessoryType = .disclosureIndicator
+            return cell
+        }
+
+        let item = favs[indexPath.row]
+        cell.imageView?.image = UIImage(systemName: "star.fill")
+        cell.imageView?.tintColor = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
+        cell.textLabel?.text = item.name
+        cell.detailTextLabel?.text = item.address
+
+        let editBtn = UIButton(type: .system)
+        editBtn.setTitle("Sửa", for: .normal)
+        editBtn.titleLabel?.font = AppleFont.sf(13.5, weight: .semibold)
+        editBtn.sizeToFit()
+        editBtn.tag = 200 + indexPath.row
+        editBtn.addTarget(self, action: #selector(editRowTapped(_:)), for: .touchUpInside)
+        cell.accessoryView = editBtn
+        return cell
+    }
+
+    @objc private func editRowTapped(_ sender: UIButton) {
+        if sender.tag == 100 {
+            showEditHomeOrWork(isHome: true)
+        } else if sender.tag == 101 {
+            showEditHomeOrWork(isHome: false)
+        } else if sender.tag >= 200 {
+            showEditFavorite(at: sender.tag - 200)
+        }
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        if indexPath.section == 0 {
+            let isHome = (indexPath.row == 0)
+            if let item = (isHome ? PlacesStore.shared.home : PlacesStore.shared.work) {
+                dismiss(animated: true) { [weak self] in
+                    self?.onSelectNavigate?(item)
+                }
+            } else {
+                showEditHomeOrWork(isHome: isHome)
+            }
+            return
+        }
+
+        let favs = PlacesStore.shared.saved
+        if favs.isEmpty {
+            addFavoriteTapped()
+            return
+        }
+        let item = favs[indexPath.row]
+        dismiss(animated: true) { [weak self] in
+            self?.onSelectNavigate?(item)
+        }
+    }
+
+    func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
+        return indexPath.section == 1 && !PlacesStore.shared.saved.isEmpty
+    }
+
+    func tableView(_ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle, forRowAt indexPath: IndexPath) {
+        if editingStyle == .delete && indexPath.section == 1 {
+            PlacesStore.shared.removeFavorite(at: indexPath.row)
+            tableView.reloadData()
         }
     }
 }

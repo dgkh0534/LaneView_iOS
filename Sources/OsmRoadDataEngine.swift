@@ -24,12 +24,53 @@ final class OsmRoadDataEngine {
     private var lastViewportTime: Date = .distantPast
     private var isFetchingViewport = false
 
+    private struct CachedCameraStore: Codable {
+        var updatedAt: Date
+        var cameras: [OsmCameraNode]
+    }
+
+    private var cachedCameras: [OsmCameraNode] = []
+    private let cacheLock = NSLock()
+    private var cacheFileURL: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("laneview_osm_cameras_v1.json")
+    }
+
     private init() {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 14
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.7.0 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.7.3 (iOS)"]
         session = URLSession(configuration: cfg)
+        loadCameraCache()
+    }
+
+    private func loadCameraCache() {
+        guard let url = cacheFileURL,
+              let data = try? Data(contentsOf: url),
+              let store = try? JSONDecoder().decode(CachedCameraStore.self, from: data) else { return }
+        // Keep cache fresh for 7 days
+        if Date().timeIntervalSince(store.updatedAt) <= 7 * 24 * 3600 {
+            cacheLock.lock()
+            cachedCameras = store.cameras
+            cacheLock.unlock()
+        }
+    }
+
+    private func mergeAndPersistCameras(_ fresh: [OsmCameraNode]) {
+        guard !fresh.isEmpty else { return }
+        cacheLock.lock()
+        var byId: [Int64: OsmCameraNode] = [:]
+        for c in cachedCameras { byId[c.id] = c }
+        for c in fresh where (c.isSpeedCamera || c.isRedLightCamera) { byId[c.id] = c }
+        let merged = Array(byId.values.prefix(400))
+        cachedCameras = merged
+        cacheLock.unlock()
+
+        if let url = cacheFileURL,
+           let data = try? JSONEncoder().encode(CachedCameraStore(updatedAt: Date(), cameras: merged)) {
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     func updateIfNeeded(for location: CLLocation) {
@@ -93,8 +134,19 @@ final class OsmRoadDataEngine {
     }
 
     private func updateNearbyCameraDistance(from location: CLLocation) {
-        let nodes = TelemetryStore.shared.snapshot.osmNodes
+        let liveNodes = TelemetryStore.shared.snapshot.osmNodes
+        cacheLock.lock()
+        let diskCams = cachedCameras
+        cacheLock.unlock()
+
+        var combinedById: [Int64: OsmCameraNode] = [:]
+        for n in diskCams { combinedById[n.id] = n }
+        for n in liveNodes where (n.isSpeedCamera || n.isRedLightCamera) { combinedById[n.id] = n }
+        let nodes = Array(combinedById.values)
         guard !nodes.isEmpty else { return }
+
+        let savedAlertM = UserDefaults.standard.integer(forKey: "lv172_cam_alert_m")
+        let maxRangeM = max(300, min(850, savedAlertM > 0 ? savedAlertM : 500))
         var nearestCam: Int? = nil
         var nearestIsRedLight = false
         let isMovingWithHeading = (location.speed >= 2.2 && location.course >= 0)
@@ -102,7 +154,7 @@ final class OsmRoadDataEngine {
         for node in nodes where (node.isSpeedCamera || node.isRedLightCamera) {
             let camLoc = CLLocation(latitude: node.latitude, longitude: node.longitude)
             let d = Int(location.distance(from: camLoc).rounded())
-            if d > 500 { continue }
+            if d > maxRangeM { continue }
 
             // Filter out cameras behind the car or on opposite/parallel lanes when moving (>= ~8 km/h)
             if isMovingWithHeading && d > 35 {
@@ -143,9 +195,9 @@ final class OsmRoadDataEngine {
             [out:json][timeout:9];
             (
               way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction"];
-              node(around:600,\(lat),\(lon))["highway"="speed_camera"];
-              node(around:600,\(lat),\(lon))["enforcement"~"maxspeed|traffic_signals|red_light"];
-              node(around:600,\(lat),\(lon))["surveillance"="traffic"];
+              node(around:900,\(lat),\(lon))["highway"="speed_camera"];
+              node(around:900,\(lat),\(lon))["enforcement"~"maxspeed|traffic_signals|red_light"];
+              node(around:900,\(lat),\(lon))["surveillance"="traffic"];
               node(around:450,\(lat),\(lon))["highway"="traffic_signals"];
             );
             out tags geom;
@@ -335,6 +387,7 @@ final class OsmRoadDataEngine {
             snap.osmDataReady = true
             snap.osmRoadGeometries = orderedGeoms
             if updateGpsMetadata {
+                self.mergeAndPersistCameras(cameras)
                 let nearestSignals = signals.sorted { $0.1 < $1.1 }.prefix(8).map { $0.0 }
                 snap.osmNodes = cameras + nearestSignals
                 if let rn = roadName {

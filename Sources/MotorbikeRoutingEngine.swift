@@ -46,7 +46,7 @@ final class MotorbikeRoutingEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 9
         cfg.timeoutIntervalForResource = 12
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.5.9 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.7.3 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
@@ -54,9 +54,11 @@ final class MotorbikeRoutingEngine {
         from origin: CLLocationCoordinate2D,
         to destination: CLLocationCoordinate2D,
         mode: NavigationVehicleMode,
+        avoidTolls: Bool = false,
+        avoidHighways: Bool = false,
         completion: @escaping (UnifiedNavRoute?) -> Void
     ) {
-        calculateRoutes(from: origin, to: destination, mode: mode) { routes in
+        calculateRoutes(from: origin, to: destination, mode: mode, avoidTolls: avoidTolls, avoidHighways: avoidHighways) { routes in
             completion(routes.first)
         }
     }
@@ -65,13 +67,15 @@ final class MotorbikeRoutingEngine {
         from origin: CLLocationCoordinate2D,
         to destination: CLLocationCoordinate2D,
         mode: NavigationVehicleMode,
+        avoidTolls: Bool = false,
+        avoidHighways: Bool = false,
         completion: @escaping ([UnifiedNavRoute]) -> Void
     ) {
         switch mode {
         case .car:
-            calculateAppleRoutes(from: origin, to: destination, mode: .car, avoidHighways: false, sourceLabel: "Ô tô", completion: completion)
+            calculateAppleRoutes(from: origin, to: destination, mode: .car, avoidTolls: avoidTolls, avoidHighways: avoidHighways, sourceLabel: "Ô tô", completion: completion)
         case .motorbike:
-            calculateAppleRoutes(from: origin, to: destination, mode: .motorbike, avoidHighways: true, sourceLabel: "Xe máy", completion: completion)
+            calculateAppleRoutes(from: origin, to: destination, mode: .motorbike, avoidTolls: true, avoidHighways: true, sourceLabel: "Xe máy", completion: completion)
         }
     }
 
@@ -80,6 +84,7 @@ final class MotorbikeRoutingEngine {
         from origin: CLLocationCoordinate2D,
         to destination: CLLocationCoordinate2D,
         mode: NavigationVehicleMode,
+        avoidTolls: Bool,
         avoidHighways: Bool,
         sourceLabel: String,
         completion: @escaping ([UnifiedNavRoute]) -> Void
@@ -90,7 +95,7 @@ final class MotorbikeRoutingEngine {
         req.transportType = .automobile
         req.requestsAlternateRoutes = true
         req.highwayPreference = avoidHighways ? .avoid : .any
-        req.tollPreference = avoidHighways ? .avoid : .any
+        req.tollPreference = avoidTolls ? .avoid : .any
 
         MKDirections(request: req).calculate { resp, _ in
             guard let mkRoutes = resp?.routes, !mkRoutes.isEmpty else {

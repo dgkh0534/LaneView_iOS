@@ -15,7 +15,7 @@ struct DetectedVehicle: Equatable {
     let visionBox: CGRect
 }
 
-struct OsmCameraNode: Equatable {
+struct OsmCameraNode: Codable, Equatable {
     let id: Int64
     let latitude: Double
     let longitude: Double
@@ -64,6 +64,9 @@ struct TelemetrySnapshot {
     var aiStatusText: String = "AI Camera tắt"
     var detectedVehicles: [DetectedVehicle] = []
     var fcwWarning: Bool = false
+    var aiHorizonY: CGFloat = 0.52
+    var aiCameraCalibrated: Bool = false
+    var aiCalibrationProgress: Double = 0.0
     var liveActivityRunning: Bool = false
     var navVehicleMode: NavigationVehicleMode = .car
 }
@@ -98,7 +101,7 @@ final class TelemetryStore {
     }
 
     func cycleSpeedLimit() {
-        let presets = [50, 60, 80, 100, 120]
+        let presets = [40, 50, 60, 70, 80, 90, 100, 120]
         update { snap in
             if let idx = presets.firstIndex(of: snap.speedLimitKmh) {
                 snap.speedLimitKmh = presets[(idx + 1) % presets.count]
@@ -121,9 +124,12 @@ final class TelemetryStore {
     func startLiveActivity() {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let snap = snapshot
+        let v = snap.speedKmh ?? 0
+        let overspeed = v > snap.speedLimitKmh && v > 0
         let state = LaneSpeedAttributes.ContentState(
             speedKmh: snap.speedKmh,
-            minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: snap.speedKmh)
+            minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: snap.speedKmh),
+            isOverspeed: overspeed
         )
         let content = ActivityContent(state: state, staleDate: nil)
         do {
@@ -154,9 +160,12 @@ final class TelemetryStore {
         let now = Date()
         if !force && now.timeIntervalSince(lastLiveUpdate) < 0.9 { return }
         lastLiveUpdate = now
+        let v = snap.speedKmh ?? 0
+        let overspeed = v > snap.speedLimitKmh && v > 0
         let state = LaneSpeedAttributes.ContentState(
             speedKmh: snap.speedKmh,
-            minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: snap.speedKmh)
+            minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: snap.speedKmh),
+            isOverspeed: overspeed
         )
         let content = ActivityContent(state: state, staleDate: nil)
         Task {
@@ -180,6 +189,16 @@ enum VehiclePreset: String, CaseIterable {
         case .fordRangerXLS: return 2.20
         case .hondaCivicRS: return 1.95
         case .custom: return 1.80
+        }
+    }
+
+    var defaultCameraHeightM: Double {
+        switch self {
+        case .hondaCityRS: return 1.22
+        case .mazdaCX8Deluxe: return 1.45
+        case .fordRangerXLS: return 1.62
+        case .hondaCivicRS: return 1.18
+        case .custom: return 1.25
         }
     }
 

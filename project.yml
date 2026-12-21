@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.7.0"
-    CURRENT_PROJECT_VERSION: "27"
+    MARKETING_VERSION: "1.8.1"
+    CURRENT_PROJECT_VERSION: "32"
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
@@ -28,6 +28,8 @@ targets:
       properties:
         CFBundleDisplayName: LaneView
         CFBundleName: LaneView
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         NSSupportsLiveActivities: true
         LSApplicationQueriesSchemes:
@@ -35,6 +37,8 @@ targets:
           - comgooglemaps
         UIBackgroundModes:
           - location
+        NSMicrophoneUsageDescription: Sử dụng Micro để tìm điểm đến bằng giọng nói tiếng Việt khi đang lái xe.
+        NSSpeechRecognitionUsageDescription: Nhận diện giọng nói tiếng Việt để tìm nhanh địa điểm và tuyến đường.
         NSCameraUsageDescription: Sử dụng camera sau chạy AI Vision local để nhận diện xe phía trước và đọc biển báo tốc độ Việt Nam.
         NSLocationWhenInUseUsageDescription: Sử dụng GPS để định vị, tìm điểm đến và hiển thị tốc độ trực tiếp.
         NSLocationAlwaysAndWhenInUseUsageDescription: Sử dụng GPS nền để duy trì tốc độ trực tiếp trên CarPlay và Dynamic Island.
@@ -72,6 +76,7 @@ targets:
       - sdk: Vision.framework
       - sdk: CoreML.framework
       - sdk: AudioToolbox.framework
+      - sdk: Speech.framework
 
   LaneViewLiveWidget:
     type: app-extension
