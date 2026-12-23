@@ -44,9 +44,9 @@ final class MotorbikeRoutingEngine {
 
     private init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 9
-        cfg.timeoutIntervalForResource = 12
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.7.3 (iOS)"]
+        cfg.timeoutIntervalForRequest = 4.5
+        cfg.timeoutIntervalForResource = 6.0
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/2.6.1 (iOS)"]
         session = URLSession(configuration: cfg)
     }
 
@@ -75,7 +75,44 @@ final class MotorbikeRoutingEngine {
         case .car:
             calculateAppleRoutes(from: origin, to: destination, mode: .car, avoidTolls: avoidTolls, avoidHighways: avoidHighways, sourceLabel: "Ô tô", completion: completion)
         case .motorbike:
-            calculateAppleRoutes(from: origin, to: destination, mode: .motorbike, avoidTolls: true, avoidHighways: true, sourceLabel: "Xe máy", completion: completion)
+            // Query Valhalla OSM (respects motorcycle=no & avoids expressways) + Apple fallback in parallel
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var valhallaRoute: UnifiedNavRoute? = nil
+            var appleRoutes: [UnifiedNavRoute] = []
+
+            group.enter()
+            calculateValhallaMotorbikeRoute(from: origin, to: destination) { route in
+                lock.lock()
+                valhallaRoute = route
+                lock.unlock()
+                group.leave()
+            }
+
+            group.enter()
+            calculateAppleRoutes(from: origin, to: destination, mode: .motorbike, avoidTolls: true, avoidHighways: true, sourceLabel: "Xe máy") { routes in
+                lock.lock()
+                appleRoutes = routes
+                lock.unlock()
+                group.leave()
+            }
+
+            group.notify(queue: .main) {
+                var merged: [UnifiedNavRoute] = []
+                if let vr = valhallaRoute {
+                    merged.append(vr)
+                }
+                for ar in appleRoutes where merged.count < 3 {
+                    // Avoid duplicate route with nearly identical distance & time
+                    let isDup = merged.contains {
+                        abs($0.distanceM - ar.distanceM) < 120 && abs($0.expectedTravelTimeSec - ar.expectedTravelTimeSec) < 45
+                    }
+                    if !isDup {
+                        merged.append(ar)
+                    }
+                }
+                completion(merged)
+            }
         }
     }
 

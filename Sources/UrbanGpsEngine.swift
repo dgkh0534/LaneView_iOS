@@ -13,6 +13,7 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
     private var lastHeadingPublishTime: Date = .distantPast
     private var lastGeocodeTime: Date = .distantPast
     private var lastGeocodeLocation: CLLocation?
+    private var wasOverspeedInLastTick = false
 
     private override init() {
         super.init()
@@ -39,7 +40,10 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
         let status = manager.authorizationStatus
         if status == .authorizedWhenInUse || status == .authorizedAlways {
             beginUpdates()
-            manager.requestLocation()
+            // Avoid calling requestLocation() while continuous updates already have a recent fix
+            if lastValidLocation == nil {
+                manager.requestLocation()
+            }
         } else if status == .notDetermined {
             manager.requestWhenInUseAuthorization()
         }
@@ -107,8 +111,9 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
             return
         }
 
+        let prevLoc = lastValidLocation
         var rawSpeedMs = loc.speed
-        if rawSpeedMs < 0, let prev = lastValidLocation {
+        if rawSpeedMs < 0, let prev = prevLoc {
             let dt = loc.timestamp.timeIntervalSince(prev.timestamp)
             if dt >= 0.5 && dt <= 3.5 {
                 let d = loc.distance(from: prev)
@@ -136,6 +141,21 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
         let finalKmh = Int((smoothSpeedMs * 3.6).rounded())
         let course = (loc.course >= 0 && smoothSpeedMs >= 1.2) ? loc.course : lastHeadingDeg
 
+        // Accumulate live trip distance & moving duration (reject GPS teleport jumps)
+        var deltaDistM = 0.0
+        var deltaMovingSec = 0.0
+        if let prev = prevLoc {
+            let dt = loc.timestamp.timeIntervalSince(prev.timestamp)
+            if dt > 0.1 && dt <= 10.0 {
+                let segM = loc.distance(from: prev)
+                // Valid driving movement: > 1.5m and realistic speed <= 55 m/s (~200 km/h)
+                if finalKmh >= 4 && segM >= 1.5 && segM <= dt * 55.0 {
+                    deltaDistM = segM
+                    deltaMovingSec = dt
+                }
+            }
+        }
+
         TelemetryStore.shared.update { snap in
             snap.speedKmh = finalKmh
             snap.currentLocation = loc
@@ -143,6 +163,19 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
             snap.accuracyM = acc
             snap.hasValidGpsFix = true
             snap.gpsDetail = "GPS ±\(Int(acc.rounded()))m"
+
+            if deltaDistM > 0 {
+                snap.tripDistanceMeters += deltaDistM
+                snap.tripMovingSeconds += deltaMovingSec
+            }
+            if finalKmh > snap.tripMaxSpeedKmh {
+                snap.tripMaxSpeedKmh = finalKmh
+            }
+            let isOver = finalKmh > snap.speedLimitKmh + 3 && finalKmh > 0
+            if isOver && !self.wasOverspeedInLastTick {
+                snap.tripOverspeedCount += 1
+            }
+            self.wasOverspeedInLastTick = isOver
         }
 
         OsmRoadDataEngine.shared.updateIfNeeded(for: loc)
@@ -222,6 +255,11 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        if let clErr = error as? CLError, clErr.code == .locationUnknown,
+           let last = lastValidLocation, abs(last.timestamp.timeIntervalSinceNow) < 15.0 {
+            // Transient error while we still have a recent fix — don't overwrite status
+            return
+        }
         TelemetryStore.shared.update { $0.gpsDetail = "Đang tìm lại GPS…" }
     }
 }

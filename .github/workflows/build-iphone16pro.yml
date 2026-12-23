@@ -1,4 +1,4 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ v2.6.0 YOLO26s)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v2.6.1 YOLO26s)
 
 on:
   workflow_dispatch:
@@ -25,7 +25,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: compiled_models
-          key: coreml-yolo26s-vnsign-v1
+          key: coreml-yolo26s-vnsign-v2
 
       - name: Setup Python 3.11 for CoreML Export
         if: steps.coreml-cache.outputs.cache-hit != 'true'
@@ -64,10 +64,26 @@ jobs:
                   print(f"Exporting {name} to CoreML FP16+NMS...")
                   signal.alarm(300)
                   model = YOLO(name)
-                  model.export(format="coreml", nms=True, half=True, imgsz=640)
+                  exported_path = model.export(format="coreml", nms=True, half=True, imgsz=640)
                   signal.alarm(0)
-                  print(f"SUCCESS exported {name}")
-                  break
+                  # Verify exported CoreML model exposes either Vision NMS outputs or End-to-End [1,N,6] tensor
+                  import coremltools as ct
+                  ml = ct.models.MLModel(str(exported_path))
+                  spec = ml.get_spec()
+                  out_names = [o.name.lower() for o in spec.description.output]
+                  print(f"Verified {name} CoreML outputs: {out_names}")
+                  has_vision_nms = ("coordinates" in out_names and "confidence" in out_names)
+                  has_e2e_tensor = any(
+                      o.type.WhichOneof("Type") == "multiArrayType" and len(o.type.multiArrayType.shape) >= 2 and o.type.multiArrayType.shape[-1] == 6
+                      for o in spec.description.output
+                  )
+                  if has_vision_nms or has_e2e_tensor:
+                      print(f"SUCCESS exported & verified {name} (nms={has_vision_nms}, e2e={has_e2e_tensor})")
+                      break
+                  else:
+                      print(f"Warning: {name} output schema incompatible with Vision/E2E decoder; trying next fallback...")
+                      import shutil
+                      shutil.rmtree(str(exported_path), ignore_errors=True)
               except Exception as e:
                   signal.alarm(0)
                   print(f"Failed {name}: {e}")
@@ -199,30 +215,30 @@ jobs:
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry LaneView-iPhone16Pro-v2.6.0-Sideload.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v2.6.1-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry LaneView-iPhone16Pro-v2.6.0-CarPlayCert.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v2.6.1-CarPlayCert.ipa Payload
 
-          ls -lh LaneView-iPhone16Pro-v2.6.0-*.ipa
+          ls -lh LaneView-iPhone16Pro-v2.6.1-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v2.6.0-IPAs
-          path: LaneView-iPhone16Pro-v2.6.0-*.ipa
+          name: LaneView-iPhone16Pro-v2.6.1-IPAs
+          path: LaneView-iPhone16Pro-v2.6.1-*.ipa
           retention-days: 30
 
       - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.6.0-iphone16pro
-          name: "LaneView iPhone 16 Pro v2.6.0 - YOLO26s SOTA + VnTrafficSign + Cognitive ADAS Brain"
+          tag_name: v2.6.1-iphone16pro
+          name: "LaneView iPhone 16 Pro v2.6.1 - YOLO26s + 60fps ProMotion + HUD Mirror + UI Fixes"
           files: |
-            LaneView-iPhone16Pro-v2.6.0-Sideload.ipa
-            LaneView-iPhone16Pro-v2.6.0-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v2.6.1-Sideload.ipa
+            LaneView-iPhone16Pro-v2.6.1-CarPlayCert.ipa
           draft: false
           prerelease: false
 

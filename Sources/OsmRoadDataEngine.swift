@@ -15,6 +15,7 @@ final class OsmRoadDataEngine {
     ]
     private var endpointIndex = 0
     private let session: URLSession
+    private let stateLock = NSLock()
 
     private var lastQueryLocation: CLLocation?
     private var lastQueryTime: Date = .distantPast
@@ -82,16 +83,26 @@ final class OsmRoadDataEngine {
         }
 
         let now = Date()
-        if isFetching { return }
-        if let prev = lastQueryLocation {
+        stateLock.lock()
+        let busy = isFetching
+        let prev = lastQueryLocation
+        let prevTime = lastQueryTime
+        if busy {
+            stateLock.unlock()
+            return
+        }
+        if let prev = prev {
             let moved = location.distance(from: prev)
-            let elapsed = now.timeIntervalSince(lastQueryTime)
+            let elapsed = now.timeIntervalSince(prevTime)
             if moved < 45 && elapsed < 10 {
+                stateLock.unlock()
                 return
             }
         }
         lastQueryLocation = location
         lastQueryTime = now
+        isFetching = true
+        stateLock.unlock()
         fetchOsmData(around: location.coordinate, radiusM: 280, updateGpsMetadata: true)
     }
 
@@ -100,20 +111,29 @@ final class OsmRoadDataEngine {
     func fetchViewportRoadsIfNeeded(around center: CLLocationCoordinate2D, cameraDistanceM: Double) {
         guard cameraDistanceM <= 2600 else { return }
         let now = Date()
-        if isFetchingViewport || isFetching { return }
-
         let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
+        stateLock.lock()
+        if isFetchingViewport || isFetching {
+            stateLock.unlock()
+            return
+        }
         if let prev = lastViewportCenter {
             let moved = centerLoc.distance(from: prev)
             let elapsed = now.timeIntervalSince(lastViewportTime)
             if moved < 65 && elapsed < 3.5 {
+                stateLock.unlock()
                 return
             }
         }
-        if now.timeIntervalSince(lastViewportTime) < 2.2 { return }
-
+        if now.timeIntervalSince(lastViewportTime) < 2.2 {
+            stateLock.unlock()
+            return
+        }
         lastViewportCenter = centerLoc
         lastViewportTime = now
+        isFetchingViewport = true
+        stateLock.unlock()
+
         let radius = max(180, min(380, Int((cameraDistanceM * 0.42).rounded())))
         fetchOsmData(around: center, radiusM: radius, updateGpsMetadata: false)
     }
@@ -179,12 +199,6 @@ final class OsmRoadDataEngine {
     }
 
     private func fetchOsmData(around coord: CLLocationCoordinate2D, radiusM: Int, updateGpsMetadata: Bool) {
-        if updateGpsMetadata {
-            isFetching = true
-        } else {
-            isFetchingViewport = true
-        }
-
         let lat = String(format: "%.6f", coord.latitude)
         let lon = String(format: "%.6f", coord.longitude)
         let geomRadius = max(160, min(380, radiusM))
@@ -212,9 +226,14 @@ final class OsmRoadDataEngine {
             """
         }
 
+        stateLock.lock()
         let urlStr = endpoints[endpointIndex % endpoints.count]
+        stateLock.unlock()
+
         guard let url = URL(string: urlStr) else {
+            stateLock.lock()
             if updateGpsMetadata { isFetching = false } else { isFetchingViewport = false }
+            stateLock.unlock()
             return
         }
 
@@ -228,19 +247,25 @@ final class OsmRoadDataEngine {
         session.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
             defer {
+                self.stateLock.lock()
                 if updateGpsMetadata {
                     self.isFetching = false
                 } else {
                     self.isFetchingViewport = false
                 }
+                self.stateLock.unlock()
             }
 
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                self.stateLock.lock()
                 self.endpointIndex += 1
+                self.stateLock.unlock()
                 return
             }
             guard error == nil, let data = data else {
+                self.stateLock.lock()
                 self.endpointIndex += 1
+                self.stateLock.unlock()
                 return
             }
             self.parseOverpassJson(data, centerCoord: coord, updateGpsMetadata: updateGpsMetadata)

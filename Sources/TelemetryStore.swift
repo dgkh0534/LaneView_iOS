@@ -119,6 +119,11 @@ struct TelemetrySnapshot {
     var aiSignAlertCategory: Int = 0
     var liveActivityRunning: Bool = false
     var navVehicleMode: NavigationVehicleMode = .car
+    /// Live Trip Telemetry (distance km, max speed, avg moving speed, active drive seconds, overspeed count)
+    var tripDistanceMeters: Double = 0
+    var tripMaxSpeedKmh: Int = 0
+    var tripMovingSeconds: TimeInterval = 0
+    var tripOverspeedCount: Int = 0
 }
 
 final class TelemetryStore {
@@ -195,6 +200,15 @@ final class TelemetryStore {
             }
             snap.speedLimitFromSign = false
             snap.speedLimitSource = "Thủ công"
+        }
+    }
+
+    func resetTripStats() {
+        update { snap in
+            snap.tripDistanceMeters = 0
+            snap.tripMaxSpeedKmh = 0
+            snap.tripMovingSeconds = 0
+            snap.tripOverspeedCount = 0
         }
     }
 

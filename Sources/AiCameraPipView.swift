@@ -17,6 +17,8 @@ final class AiCameraPipView: UIView {
     private let statusBg = UIView()
     private let statusDot = UIView()
     private let statusLabel = UILabel()
+    private var isLandscapeFeed = false
+    var onTapToggleCompact: (() -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -104,6 +106,36 @@ final class AiCameraPipView: UIView {
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPressRecalibrate(_:)))
         longPress.minimumPressDuration = 0.8
         addGestureRecognizer(longPress)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTapResize))
+        tap.require(toFail: longPress)
+        addGestureRecognizer(tap)
+    }
+
+    @objc private func handleTapResize() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onTapToggleCompact?()
+    }
+
+    func updateOrientation(_ orientation: UIInterfaceOrientation) {
+        let angle: CGFloat
+        switch orientation {
+        case .landscapeRight:
+            angle = 0
+            isLandscapeFeed = true
+        case .landscapeLeft:
+            angle = 180
+            isLandscapeFeed = true
+        case .portraitUpsideDown:
+            angle = 270
+            isLandscapeFeed = false
+        default:
+            angle = 90
+            isLandscapeFeed = false
+        }
+        if let conn = previewLayer.connection, conn.isVideoRotationAngleSupported(angle) {
+            conn.videoRotationAngle = angle
+        }
     }
 
     @objc private func handleLongPressRecalibrate(_ gesture: UILongPressGestureRecognizer) {
@@ -146,7 +178,7 @@ final class AiCameraPipView: UIView {
         let h = bounds.height
         guard w > 1, h > 1 else { return .zero }
 
-        let videoAspect: CGFloat = 9.0 / 16.0
+        let videoAspect: CGFloat = isLandscapeFeed ? (16.0 / 9.0) : (9.0 / 16.0)
         let viewAspect = w / h
 
         let scaledW: CGFloat
@@ -211,9 +243,9 @@ final class AiCameraPipView: UIView {
                 bl.path = UIBezierPath(roundedRect: rect, cornerRadius: 4).cgPath
                 bl.isHidden = false
 
-                let labelText = car.vehicleType.shortLabel
+                let labelText = "\(car.vehicleType.shortLabel) \(car.estimatedMeters)m"
                 badge.string = labelText
-                let bw: CGFloat = min(bounds.width - 6, max(44, CGFloat(labelText.count) * 5.2 + 8))
+                let bw: CGFloat = min(bounds.width - 6, max(48, CGFloat(labelText.count) * 5.0 + 10))
                 let bh: CGFloat = 13
                 let bx = max(2, min(bounds.width - bw - 2, rect.midX - bw * 0.5))
                 let by = max(2, rect.minY - bh - 2)

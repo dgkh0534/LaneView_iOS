@@ -294,10 +294,16 @@ final class WazeChevronPuckView: MKAnnotationView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private var lastAppliedRelRad: CGFloat?
+
     func updateHeading(courseDeg: Double, mapHeadingDeg: Double) {
         guard courseDeg >= 0 else { return }
         let relRad = CGFloat((courseDeg - mapHeadingDeg) * .pi / 180.0)
-        UIView.animate(withDuration: 0.22, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+        if let prev = lastAppliedRelRad, abs(sin(relRad - prev)) < 0.025 && cos(relRad - prev) > 0.99 {
+            return
+        }
+        lastAppliedRelRad = relRad
+        UIView.animate(withDuration: 0.22, delay: 0, options: [.beginFromCurrentState, .curveEaseOut, .allowUserInteraction]) {
             self.chevronContainer.transform = CGAffineTransform(rotationAngle: relRad)
         }
     }
@@ -604,8 +610,31 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private var pipTopNormalConstraint: NSLayoutConstraint?
     private var pipTopBelowGuidanceConstraint: NSLayoutConstraint?
     private var pipTopBelowCamBadgeConstraint: NSLayoutConstraint?
+    private var pipWidthConstraint: NSLayoutConstraint?
+    private var pipHeightConstraint: NSLayoutConstraint?
+    private var isPipCompact = false
     private var camBadgeTopNormalConstraint: NSLayoutConstraint?
     private var camBadgeTopBelowGuidanceConstraint: NSLayoutConstraint?
+    private var adasBackTopNormalConstraint: NSLayoutConstraint?
+    private var adasBackTopBelowGuidanceConstraint: NSLayoutConstraint?
+    private var isHudMirrorMode = false
+    private weak var activeToastView: UIView?
+
+    private static let etaClockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    // Telemetry UI diffing caches (avoid redundant UIKit work at 7.5Hz AI Vision cadence)
+    private var lastDisplayedSpeed: Int = -1
+    private var lastDisplayedLimit: Int = -1
+    private var lastDisplayedOverspeed: Bool = false
+    private var lastDisplayedGpsDetail: String = ""
+    private var lastDisplayedVehicleSummary: String = ""
+    private var lastDisplayedAiActive: Bool? = nil
+    private var lastDisplayedRoadName: String = ""
+    private var lastTripRenderTime: Date = .distantPast
 
     private var is3DMode = true
     private var isAudioMuted = false
@@ -640,6 +669,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let rightStack = UIStackView()
     private let audioBtn = UIButton(type: .system)
     private let toggle3DBtn = UIButton(type: .system)
+    private let hudMirrorBtn = UIButton(type: .system)
     private let aiCamBtn = UIButton(type: .system)
     private let zoomInBtn = UIButton(type: .system)
     private let zoomOutBtn = UIButton(type: .system)
@@ -669,6 +699,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let gofaActionRail = UIVisualEffectView()
     private let gofaZoomRail = UIVisualEffectView()
     private var gofa3DDivider: UIView?
+    private var gofaHudMirrorDivider: UIView?
     private let gofaCameraBadge = UIView()
     private let gofaCameraDistLabel = UILabel()
     private let gofaCameraSubLabel = UILabel()
@@ -746,6 +777,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let drawerLiveSwitch = UISwitch()
     private let drawerVehicleBtn = UIButton(type: .system)
     private let drawerThemeControl = UISegmentedControl(items: ["Tự động", "Sáng", "Tối"])
+    private let tripDistValueLabel = UILabel()
+    private let tripMaxSpeedValueLabel = UILabel()
+    private let tripAvgSpeedValueLabel = UILabel()
+    private let tripDurationValueLabel = UILabel()
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
         if !laneGuidanceCard.isHidden {
@@ -788,11 +823,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         applySavedTheme()
+        syncCurrentInterfaceOrientation()
     }
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         applySheetDetent(sheetDetent, animated: false)
+        syncAdasViewportInsets()
     }
 
     override func viewDidLayoutSubviews() {
@@ -800,6 +837,70 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         if bottomSheetHeightConstraint?.constant ?? 0 < 40, view.bounds.height > 200 {
             applySheetDetent(sheetDetent, animated: false)
         }
+        syncCompactOrientationControls()
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            guard let self = self else { return }
+            self.syncCompactOrientationControls(targetSize: size)
+            self.updatePipDimensions(for: size)
+            self.applySheetDetent(self.sheetDetent, animated: false)
+            self.syncAdasViewportInsets()
+            self.view.layoutIfNeeded()
+        }, completion: { [weak self] _ in
+            self?.syncCurrentInterfaceOrientation()
+        })
+    }
+
+    private func syncCurrentInterfaceOrientation() {
+        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+        AdasVisionEngine.shared.updateVideoOrientation(for: orientation)
+        aiCameraPip.updateOrientation(orientation)
+        updatePipDimensions(for: view.bounds.size)
+        syncCompactOrientationControls(targetSize: view.bounds.size)
+    }
+
+    private func syncCompactOrientationControls(targetSize: CGSize? = nil) {
+        let sz = targetSize ?? view.bounds.size
+        let isCompactHeight = sz.height > 100 && sz.height < 520
+        // Hide zoom rail in compact Landscape (pinch-to-zoom works natively & prevents overlap with alertBtn)
+        let shouldHideZoom = isAdasMode || isCompactHeight
+        if gofaZoomRail.isHidden != shouldHideZoom {
+            gofaZoomRail.isHidden = shouldHideZoom
+        }
+    }
+
+    private func updatePipDimensions(for size: CGSize) {
+        let isLandscape = size.width > size.height
+        let showingTopExtras = !laneGuidanceCard.isHidden || !gofaCameraBadge.isHidden
+        let targetW: CGFloat
+        let targetH: CGFloat
+        if isLandscape {
+            targetW = isPipCompact ? 96 : 124
+            targetH = isPipCompact ? 68 : 84
+        } else if isPipCompact || showingTopExtras {
+            targetW = 104
+            targetH = 134
+        } else {
+            targetW = 120
+            targetH = 158
+        }
+        pipWidthConstraint?.constant = targetW
+        pipHeightConstraint?.constant = targetH
+    }
+
+    private func syncAdasViewportInsets() {
+        let topBarMaxY: CGFloat
+        if !laneGuidanceCard.isHidden {
+            topBarMaxY = max(view.safeAreaInsets.top + 88, laneGuidanceCard.frame.maxY + 8)
+        } else {
+            topBarMaxY = view.safeAreaInsets.top + 56
+        }
+        let sheetH = bottomSheetHeightConstraint?.constant ?? sheetDetentHeight(for: sheetDetent)
+        let clampedBottom = min(sheetH, sheetDetentHeight(for: .medium))
+        adasRoadView.viewportInsets = UIEdgeInsets(top: topBarMaxY, left: 0, bottom: clampedBottom + 10, right: 0)
     }
 
     deinit {
@@ -1010,22 +1111,33 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         configureRailTextButton(toggle3DBtn, title: "3D")
         toggle3DBtn.addTarget(self, action: #selector(toggle3DMode), for: .touchUpInside)
 
+        configureRailIconButton(hudMirrorBtn, symbol: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill")
+        hudMirrorBtn.layer.cornerRadius = 20
+        hudMirrorBtn.clipsToBounds = true
+        hudMirrorBtn.isHidden = true
+        hudMirrorBtn.addTarget(self, action: #selector(toggleHudMirrorMode), for: .touchUpInside)
+
         configureRailIconButton(zoomInBtn, symbol: "plus")
         zoomInBtn.addTarget(self, action: #selector(zoomIn), for: .touchUpInside)
 
         configureRailIconButton(zoomOutBtn, symbol: "minus")
         zoomOutBtn.addTarget(self, action: #selector(zoomOut), for: .touchUpInside)
 
-        // GOFA Upper Glass Capsule Rail: [AI Camera | Audio | 3D]
+        // GOFA Upper Glass Capsule Rail: [AI Camera | Audio | 3D or HUD Mirror]
         applyGlassStyling(to: gofaActionRail, cornerRadius: 23)
         let div3D = makeHairlineDivider()
         gofa3DDivider = div3D
+        let divHud = makeHairlineDivider()
+        divHud.isHidden = true
+        gofaHudMirrorDivider = divHud
         let actionCol = UIStackView(arrangedSubviews: [
             aiCamBtn,
             makeHairlineDivider(),
             audioBtn,
             div3D,
-            toggle3DBtn
+            toggle3DBtn,
+            divHud,
+            hudMirrorBtn
         ])
         actionCol.translatesAutoresizingMaskIntoConstraints = false
         actionCol.axis = .vertical
@@ -1104,6 +1216,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let rsNormalTop = rightStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10)
         rsNormalTop.isActive = true
         rightStackNormalTopConstraint = rsNormalTop
+        let abNormalTop = adasBackBtn.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10)
+        abNormalTop.isActive = true
+        adasBackTopNormalConstraint = abNormalTop
 
         NSLayoutConstraint.activate([
             menuBtn.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
@@ -1117,7 +1232,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             adasToggleBtn.leadingAnchor.constraint(greaterThanOrEqualTo: menuBtn.trailingAnchor, constant: 10),
             adasToggleBtn.trailingAnchor.constraint(lessThanOrEqualTo: rightStack.leadingAnchor, constant: -10),
 
-            adasBackBtn.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
             adasBackBtn.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             adasBackBtn.heightAnchor.constraint(equalToConstant: 44),
 
@@ -1151,21 +1265,34 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             camTextCol.centerYAnchor.constraint(equalTo: gofaCameraBadge.centerYAnchor)
         ])
 
-        // Compact AI Camera PiP Preview (top-left dynamically below Menu / Guidance / Camera Badge)
+        // Compact AI Camera PiP Preview (top-left dynamically below Menu / Guidance / Camera Badge, tap to toggle size)
         aiCameraPip.translatesAutoresizingMaskIntoConstraints = false
         aiCameraPip.isHidden = true
         aiCameraPip.alpha = 0
+        aiCameraPip.onTapToggleCompact = { [weak self] in
+            guard let self = self else { return }
+            self.isPipCompact.toggle()
+            self.updatePipDimensions(for: self.view.bounds.size)
+            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0.4, options: [.allowUserInteraction]) {
+                self.view.layoutIfNeeded()
+            }
+        }
         view.addSubview(aiCameraPip)
         let normalTop = aiCameraPip.topAnchor.constraint(equalTo: menuBtn.bottomAnchor, constant: 10)
         pipTopNormalConstraint = normalTop
         let belowCamTop = aiCameraPip.topAnchor.constraint(equalTo: gofaCameraBadge.bottomAnchor, constant: 10)
         belowCamTop.isActive = false
         pipTopBelowCamBadgeConstraint = belowCamTop
+        let pipW = aiCameraPip.widthAnchor.constraint(equalToConstant: 120)
+        let pipH = aiCameraPip.heightAnchor.constraint(equalToConstant: 158)
+        pipH.priority = UILayoutPriority(750)
+        pipWidthConstraint = pipW
+        pipHeightConstraint = pipH
         NSLayoutConstraint.activate([
             normalTop,
             aiCameraPip.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            aiCameraPip.widthAnchor.constraint(equalToConstant: 120),
-            aiCameraPip.heightAnchor.constraint(equalToConstant: 158)
+            pipW,
+            pipH
         ])
     }
 
@@ -1314,6 +1441,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         pipTopBelowGuidanceConstraint?.isActive = false
         rightStackBelowGuidanceConstraint = rightStack.topAnchor.constraint(equalTo: laneGuidanceCard.bottomAnchor, constant: 12)
         rightStackBelowGuidanceConstraint?.isActive = false
+        adasBackTopBelowGuidanceConstraint = adasBackBtn.topAnchor.constraint(equalTo: laneGuidanceCard.bottomAnchor, constant: 10)
+        adasBackTopBelowGuidanceConstraint?.isActive = false
     }
 
     private func updatePipPositionForGuidance(animated: Bool = true) {
@@ -1324,58 +1453,53 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         camBadgeTopBelowGuidanceConstraint?.isActive = showingGuidance
         rightStackNormalTopConstraint?.isActive = !showingGuidance
         rightStackBelowGuidanceConstraint?.isActive = showingGuidance
+        adasBackTopNormalConstraint?.isActive = !showingGuidance
+        adasBackTopBelowGuidanceConstraint?.isActive = showingGuidance
         if !isAdasMode {
             menuBtn.isHidden = showingGuidance
         }
 
-        pipTopNormalConstraint?.isActive = !showingGuidance && !showingCamBadge
-        pipTopBelowGuidanceConstraint?.isActive = showingGuidance && !showingCamBadge
-        pipTopBelowCamBadgeConstraint?.isActive = showingCamBadge
+        if isAdasMode && showingGuidance {
+            pipTopNormalConstraint?.isActive = false
+            pipTopBelowCamBadgeConstraint?.isActive = false
+            // Keep PiP cleanly below adasBackBtn in ADAS + Navigation mode
+            pipTopBelowGuidanceConstraint?.constant = 64
+            pipTopBelowGuidanceConstraint?.isActive = true
+        } else {
+            pipTopBelowGuidanceConstraint?.constant = 10
+            pipTopNormalConstraint?.isActive = !showingGuidance && !showingCamBadge
+            pipTopBelowGuidanceConstraint?.isActive = showingGuidance && !showingCamBadge
+            pipTopBelowCamBadgeConstraint?.isActive = showingCamBadge
+        }
 
+        updatePipDimensions(for: view.bounds.size)
         setNeedsStatusBarAppearanceUpdate()
         if animated {
             UIView.animate(withDuration: 0.22) {
                 self.view.layoutIfNeeded()
+                self.syncAdasViewportInsets()
             }
+        } else {
+            view.layoutIfNeeded()
+            syncAdasViewportInsets()
         }
     }
 
-    private func updateIntersectionLaneGuidance(from route: UnifiedNavRoute) {
+    private func parseTurnIntent(for instructions: String) -> (intent: TurnIntent, symbol: String) {
+        let lower = instructions.lowercased()
+        if lower.contains("u-turn") || lower.contains("quay đầu") {
+            return (.uTurn, "arrow.uturn.left")
+        } else if lower.contains("left") || lower.contains("trái") {
+            return (.left, "arrow.turn.up.left")
+        } else if lower.contains("right") || lower.contains("phải") {
+            return (.right, "arrow.turn.up.right")
+        }
+        return (.straight, "arrow.up")
+    }
+
+    private func rebuildLaneArrows(for intent: TurnIntent, isMoto: Bool) {
         let snap = TelemetryStore.shared.snapshot
         let laneCount = max(2, min(4, snap.autoLaneCount))
-        let isMoto = (route.mode == .motorbike)
-
-        // Pick first meaningful non-empty maneuver step
-        let step = route.steps.first(where: { !$0.instructions.isEmpty && $0.distanceM > 15 }) ?? route.steps.last
-        let instructions = step?.instructions ?? "Đi thẳng theo lộ trình"
-        let distM = Int((step?.distanceM ?? route.distanceM).rounded())
-        let lower = instructions.lowercased()
-
-        let intent: TurnIntent
-        let mainSymbol: String
-        if lower.contains("u-turn") || lower.contains("quay đầu") {
-            intent = .uTurn
-            mainSymbol = "arrow.uturn.left"
-        } else if lower.contains("left") || lower.contains("trái") {
-            intent = .left
-            mainSymbol = "arrow.turn.up.left"
-        } else if lower.contains("right") || lower.contains("phải") {
-            intent = .right
-            mainSymbol = "arrow.turn.up.right"
-        } else {
-            intent = .straight
-            mainSymbol = "arrow.up"
-        }
-
-        turnIconView.image = UIImage(systemName: mainSymbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .bold))
-        if distM >= 1000 {
-            turnDistLabel.text = String(format: "%.1f km", Double(distM) / 1000.0)
-        } else {
-            turnDistLabel.text = "\(distM) m"
-        }
-        turnRoadLabel.text = localizeNavigationTextToVietnamese(instructions)
-
-        // Rebuild Intersection Lane Arrows Row
         laneArrowsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let symCfg = UIImage.SymbolConfiguration(pointSize: 17, weight: .bold)
 
@@ -1399,6 +1523,25 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             iv.tintColor = isRecommended ? activeTint : UIColor.white.withAlphaComponent(0.32)
             laneArrowsStack.addArrangedSubview(iv)
         }
+    }
+
+    private func updateIntersectionLaneGuidance(from route: UnifiedNavRoute) {
+        let isMoto = (route.mode == .motorbike)
+
+        // Pick first meaningful non-empty maneuver step
+        let step = route.steps.first(where: { !$0.instructions.isEmpty && $0.distanceM > 15 }) ?? route.steps.last
+        let instructions = step?.instructions ?? "Đi thẳng theo lộ trình"
+        let distM = Int((step?.distanceM ?? route.distanceM).rounded())
+        let parsed = parseTurnIntent(for: instructions)
+
+        turnIconView.image = UIImage(systemName: parsed.symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .bold))
+        if distM >= 1000 {
+            turnDistLabel.text = String(format: "%.1f km", Double(distM) / 1000.0)
+        } else {
+            turnDistLabel.text = "\(distM) m"
+        }
+        turnRoadLabel.text = localizeNavigationTextToVietnamese(instructions)
+        rebuildLaneArrows(for: parsed.intent, isMoto: isMoto)
 
         laneGuidanceCard.isHidden = false
         updatePipPositionForGuidance()
@@ -1451,8 +1594,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         limitCircle.backgroundColor = .white
         limitCircle.setTitle("60", for: .normal)
         limitCircle.setTitleColor(.black, for: .normal)
-        limitCircle.titleLabel?.font = AppleFont.monoDigits(14, weight: .heavy)
-        limitCircle.layer.cornerRadius = 19
+        limitCircle.titleLabel?.font = AppleFont.monoDigits(13.5, weight: .heavy)
+        limitCircle.titleLabel?.adjustsFontSizeToFitWidth = true
+        limitCircle.titleLabel?.minimumScaleFactor = 0.72
+        limitCircle.layer.cornerRadius = 21
         limitCircle.layer.borderWidth = 4
         limitCircle.layer.borderColor = AppTheme.accentRed.cgColor
         limitCircle.layer.shadowColor = UIColor.black.cgColor
@@ -1486,10 +1631,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             speedUnitLabel.centerXAnchor.constraint(equalTo: speedCircle.centerXAnchor),
             speedUnitLabel.topAnchor.constraint(equalTo: speedNumLabel.bottomAnchor, constant: -2),
 
-            limitCircle.widthAnchor.constraint(equalToConstant: 38),
-            limitCircle.heightAnchor.constraint(equalToConstant: 38),
-            limitCircle.leadingAnchor.constraint(equalTo: speedCircle.trailingAnchor, constant: -18),
-            limitCircle.topAnchor.constraint(equalTo: speedCircle.topAnchor, constant: -6),
+            limitCircle.widthAnchor.constraint(equalToConstant: 42),
+            limitCircle.heightAnchor.constraint(equalToConstant: 42),
+            limitCircle.leadingAnchor.constraint(equalTo: speedCircle.trailingAnchor, constant: -16),
+            limitCircle.topAnchor.constraint(equalTo: speedCircle.topAnchor, constant: -8),
 
             recenterBtn.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             recenterBtn.bottomAnchor.constraint(equalTo: speedCircle.topAnchor, constant: -12),
@@ -1500,6 +1645,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             alertBtn.widthAnchor.constraint(equalToConstant: 54),
             alertBtn.heightAnchor.constraint(equalToConstant: 54)
         ])
+
+        // Prevent AI Camera PiP from ever colliding with recenterBtn on compact screens
+        let pipNoOverlapRecenter = aiCameraPip.bottomAnchor.constraint(lessThanOrEqualTo: recenterBtn.topAnchor, constant: -10)
+        pipNoOverlapRecenter.priority = UILayoutPriority(900)
+        pipNoOverlapRecenter.isActive = true
 
         // GOFA Floating Road Name Pill (safely bounded between limitCircle and alertBtn — zero overlap/squishing)
         applyGlassStyling(to: roadNamePill, cornerRadius: 17)
@@ -2054,11 +2204,82 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         }
 
         let aiRow = makeSwitchRow(title: "AI Camera (Xe & Biển báo)", sw: drawerAiSwitch, tint: AppTheme.accentGreen, isOn: false, action: #selector(toggleAiCamera))
+        let laneMarkRow = makeSwitchRow(title: "Làn đường & Cầu vượt OSM", sw: drawerLaneMarkingsSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showLaneMarkings, action: #selector(toggleLaneMarkingsOverlay))
         let poisRow = makeSwitchRow(title: "Địa điểm bản đồ (POI)", sw: drawerPoisSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showDrivingPOIs, action: #selector(toggleDrivingPois))
         let trafficRow = makeSwitchRow(title: "Mật độ giao thông Apple", sw: drawerTrafficSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showTraffic, action: #selector(toggleTrafficOverlay))
         let liveRow = makeSwitchRow(title: "Dynamic Island", sw: drawerLiveSwitch, tint: AppTheme.accentCyan, isOn: false, action: #selector(toggleLiveActivity))
         let tollsRow = makeSwitchRow(title: "Tránh trạm thu phí", sw: drawerAvoidTollsSwitch, tint: UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 1), isOn: AppTheme.avoidTolls, action: #selector(toggleAvoidTolls))
         let highwaysRow = makeSwitchRow(title: "Tránh đường cao tốc", sw: drawerAvoidHighwaysSwitch, tint: UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 1), isOn: AppTheme.avoidHighways, action: #selector(toggleAvoidHighways))
+
+        // Compact Trip Telemetry Summary Card (Distance, Max Speed, Avg Speed, Drive Time + Reset)
+        let tripCard = UIView()
+        tripCard.translatesAutoresizingMaskIntoConstraints = false
+        tripCard.backgroundColor = AppTheme.subtleBg
+        tripCard.layer.cornerRadius = 14
+        tripCard.layer.borderWidth = 1
+        tripCard.layer.borderColor = AppTheme.border.withAlphaComponent(0.55).cgColor
+
+        let tripHeaderLbl = UILabel()
+        tripHeaderLbl.text = "Hành trình hiện tại"
+        tripHeaderLbl.font = AppleFont.rounded(13, weight: .bold)
+        tripHeaderLbl.textColor = AppTheme.textPrimary
+
+        let tripResetBtn = UIButton(type: .system)
+        tripResetBtn.setTitle("Đặt lại", for: .normal)
+        tripResetBtn.titleLabel?.font = AppleFont.sf(12, weight: .semibold)
+        tripResetBtn.tintColor = AppTheme.accentCyan
+        tripResetBtn.addTarget(self, action: #selector(resetTripStatsTapped), for: .touchUpInside)
+
+        let tripTopRow = UIStackView(arrangedSubviews: [tripHeaderLbl, UIView(), tripResetBtn])
+        tripTopRow.axis = .horizontal
+        tripTopRow.alignment = .center
+
+        func makeTripMetricCell(valueLabel: UILabel, title: String, initialValue: String) -> UIStackView {
+            valueLabel.text = initialValue
+            valueLabel.font = AppleFont.monoDigits(14.5, weight: .bold)
+            valueLabel.textColor = AppTheme.textPrimary
+            valueLabel.adjustsFontSizeToFitWidth = true
+            valueLabel.minimumScaleFactor = 0.78
+
+            let cap = UILabel()
+            cap.text = title
+            cap.font = AppleFont.sf(11, weight: .medium)
+            cap.textColor = AppTheme.textSecondary
+
+            let col = UIStackView(arrangedSubviews: [valueLabel, cap])
+            col.axis = .vertical
+            col.spacing = 1
+            col.alignment = .leading
+            return col
+        }
+
+        let mRow1 = UIStackView(arrangedSubviews: [
+            makeTripMetricCell(valueLabel: tripDistValueLabel, title: "Quãng đường", initialValue: "0.0 km"),
+            makeTripMetricCell(valueLabel: tripDurationValueLabel, title: "Thời gian lái", initialValue: "0 phút")
+        ])
+        mRow1.axis = .horizontal
+        mRow1.distribution = .fillEqually
+        mRow1.spacing = 8
+
+        let mRow2 = UIStackView(arrangedSubviews: [
+            makeTripMetricCell(valueLabel: tripMaxSpeedValueLabel, title: "Tốc độ tối đa", initialValue: "0 km/h"),
+            makeTripMetricCell(valueLabel: tripAvgSpeedValueLabel, title: "Tốc độ TB", initialValue: "0 km/h")
+        ])
+        mRow2.axis = .horizontal
+        mRow2.distribution = .fillEqually
+        mRow2.spacing = 8
+
+        let tripInnerStack = UIStackView(arrangedSubviews: [tripTopRow, mRow1, mRow2])
+        tripInnerStack.translatesAutoresizingMaskIntoConstraints = false
+        tripInnerStack.axis = .vertical
+        tripInnerStack.spacing = 8
+        tripCard.addSubview(tripInnerStack)
+        NSLayoutConstraint.activate([
+            tripInnerStack.topAnchor.constraint(equalTo: tripCard.topAnchor, constant: 10),
+            tripInnerStack.leadingAnchor.constraint(equalTo: tripCard.leadingAnchor, constant: 12),
+            tripInnerStack.trailingAnchor.constraint(equalTo: tripCard.trailingAnchor, constant: -12),
+            tripInnerStack.bottomAnchor.constraint(equalTo: tripCard.bottomAnchor, constant: -10)
+        ])
 
         let camDistTitle = UILabel()
         camDistTitle.text = "Cảnh báo camera trước"
@@ -2109,11 +2330,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         savedPlacesBtn.contentHorizontalAlignment = .leading
         savedPlacesBtn.addTarget(self, action: #selector(openSavedPlacesFromMenu), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [drawerTopBar, brandHeaderRow, savedPlacesBtn, themeTitle, drawerThemeControl, camDistTitle, drawerCamDistControl, vehicleTitle, drawerVehicleBtn, tollsRow, highwaysRow, aiRow, poisRow, trafficRow, liveRow, adasMenuBtn])
+        let stack = UIStackView(arrangedSubviews: [drawerTopBar, brandHeaderRow, drawerGpsLabel, tripCard, savedPlacesBtn, themeTitle, drawerThemeControl, camDistTitle, drawerCamDistControl, vehicleTitle, drawerVehicleBtn, tollsRow, highwaysRow, aiRow, laneMarkRow, poisRow, trafficRow, liveRow, adasMenuBtn])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
         stack.spacing = 12
-        stack.setCustomSpacing(14, after: brandHeaderRow)
+        stack.setCustomSpacing(4, after: brandHeaderRow)
+        stack.setCustomSpacing(12, after: drawerGpsLabel)
+        stack.setCustomSpacing(12, after: tripCard)
         stack.setCustomSpacing(14, after: savedPlacesBtn)
         stack.setCustomSpacing(7, after: themeTitle)
         stack.setCustomSpacing(7, after: camDistTitle)
@@ -2155,15 +2378,24 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let snap = TelemetryStore.shared.snapshot
         let speed = snap.speedKmh ?? 0
         let limit = snap.speedLimitKmh
-
-        speedNumLabel.text = "\(speed)"
-        limitCircle.setTitle("\(limit)", for: .normal)
         let overspeed = speed > limit && speed > 0
-        speedNumLabel.textColor = overspeed ? AppTheme.accentRed : .white
-        speedCircle.layer.borderColor = overspeed
-            ? AppTheme.accentRed.cgColor
-            : UIColor.white.withAlphaComponent(0.18).cgColor
-        speedCircle.layer.borderWidth = overspeed ? 3.5 : 2.0
+
+        if speed != lastDisplayedSpeed {
+            lastDisplayedSpeed = speed
+            speedNumLabel.text = "\(speed)"
+        }
+        if limit != lastDisplayedLimit {
+            lastDisplayedLimit = limit
+            limitCircle.setTitle("\(limit)", for: .normal)
+        }
+        if overspeed != lastDisplayedOverspeed {
+            lastDisplayedOverspeed = overspeed
+            speedNumLabel.textColor = overspeed ? AppTheme.accentRed : .white
+            speedCircle.layer.borderColor = overspeed
+                ? AppTheme.accentRed.cgColor
+                : UIColor.white.withAlphaComponent(0.18).cgColor
+            speedCircle.layer.borderWidth = overspeed ? 3.5 : 2.0
+        }
 
         // Overspeed alert: gentle chime every 6s + Vietnamese voice warning every 16s if > limit + 3
         if overspeed && !isAudioMuted {
@@ -2178,23 +2410,45 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }
         }
 
-        drawerGpsLabel.text = snap.gpsDetail
+        if snap.gpsDetail != lastDisplayedGpsDetail {
+            lastDisplayedGpsDetail = snap.gpsDetail
+            drawerGpsLabel.text = snap.gpsDetail
+        }
 
-        drawerLiveSwitch.isOn = snap.liveActivityRunning
-        drawerAiSwitch.isOn = snap.aiCameraActive
-        styleDrawerVehicleButton()
+        if drawerLiveSwitch.isOn != snap.liveActivityRunning {
+            drawerLiveSwitch.isOn = snap.liveActivityRunning
+        }
+        if drawerAiSwitch.isOn != snap.aiCameraActive {
+            drawerAiSwitch.isOn = snap.aiCameraActive
+        }
+        let vehSummary = VehicleProfileStore.shared.summaryTitle
+        if vehSummary != lastDisplayedVehicleSummary {
+            lastDisplayedVehicleSummary = vehSummary
+            styleDrawerVehicleButton()
+        }
+
+        // Update Drawer Trip Telemetry Card at most once per second while drawer is visible
+        if !drawerBackdrop.isHidden && Date().timeIntervalSince(lastTripRenderTime) >= 1.0 {
+            updateTripSummaryLabels(from: snap)
+        }
 
         if snap.aiCameraActive {
             aiCameraPip.update(with: snap)
         }
 
-        aiCamBtn.backgroundColor = snap.aiCameraActive ? AppTheme.accentGreen : .clear
-        aiCamBtn.tintColor = snap.aiCameraActive ? .white : AppTheme.iconPrimary
+        if lastDisplayedAiActive != snap.aiCameraActive {
+            lastDisplayedAiActive = snap.aiCameraActive
+            aiCamBtn.backgroundColor = snap.aiCameraActive ? AppTheme.accentGreen : .clear
+            aiCamBtn.tintColor = snap.aiCameraActive ? .white : AppTheme.iconPrimary
+        }
 
         // Update GOFA Floating Road Name Pill
         let cleanRoad = snap.currentRoadName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanRoad.isEmpty && !isAdasMode {
-            roadNameLabel.text = cleanRoad
+            if cleanRoad != lastDisplayedRoadName {
+                lastDisplayedRoadName = cleanRoad
+                roadNameLabel.text = cleanRoad
+            }
             if roadNamePill.isHidden {
                 roadNamePill.isHidden = false
                 UIView.animate(withDuration: 0.22) {
@@ -2271,8 +2525,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }
         }
 
-        // Sync OSM road lane markings (solid yellow centerlines + dashed white lane dividers)
-        
+        // Sync OSM road lane markings (solid yellow centerlines + dashed white lane dividers + bridges/tunnels)
+        syncLaneMarkingOverlays(from: snap.osmRoadGeometries, force: false)
 
         // Proximity voice + toast warning for real OSM speed / red-light camera within 300m (throttled every 25s)
         if let camDist = snap.nearbyCameraMeters, camDist <= camThresholdM {
@@ -2393,16 +2647,84 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     // MARK: - Actions
+    private func updateTripSummaryLabels(from snap: TelemetrySnapshot) {
+        lastTripRenderTime = Date()
+        let km = snap.tripDistanceMeters / 1000.0
+        tripDistValueLabel.text = km < 10.0 ? String(format: "%.2f km", km) : String(format: "%.1f km", km)
+        tripMaxSpeedValueLabel.text = "\(snap.tripMaxSpeedKmh) km/h"
+
+        let totalMins = Int((snap.tripMovingSeconds / 60.0).rounded())
+        if totalMins >= 60 {
+            tripDurationValueLabel.text = "\(totalMins / 60)g \(totalMins % 60)p"
+        } else {
+            tripDurationValueLabel.text = "\(totalMins) phút"
+        }
+
+        let avgKmh: Int
+        if snap.tripMovingSeconds >= 5.0 {
+            avgKmh = Int(((snap.tripDistanceMeters / snap.tripMovingSeconds) * 3.6).rounded())
+        } else {
+            avgKmh = 0
+        }
+        tripAvgSpeedValueLabel.text = "\(avgKmh) km/h"
+    }
+
+    @objc private func resetTripStatsTapped() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        TelemetryStore.shared.resetTripStats()
+        updateTripSummaryLabels(from: TelemetryStore.shared.snapshot)
+        showToast("Đã đặt lại thống kê hành trình")
+    }
+
+    @objc private func toggleHudMirrorMode() {
+        guard isAdasMode else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        setHudMirrorMode(!isHudMirrorMode)
+    }
+
+    private func setHudMirrorMode(_ enabled: Bool) {
+        isHudMirrorMode = enabled
+        adasRoadView.isHudMirrorMode = enabled
+        hudMirrorBtn.backgroundColor = enabled ? AppTheme.accentCyan : .clear
+        hudMirrorBtn.tintColor = enabled ? .white : AppTheme.iconPrimary
+
+        let transform = enabled ? CATransform3DMakeScale(-1, 1, 1) : CATransform3DIdentity
+        UIView.animate(withDuration: 0.30, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
+            self.adasRoadView.layer.transform = transform
+            self.speedCircle.layer.transform = transform
+            self.limitCircle.layer.transform = transform
+            self.laneGuidanceCard.layer.transform = transform
+            self.bottomSheet.alpha = enabled ? 0 : 1
+            self.alertBtn.alpha = enabled ? 0 : 1
+            self.aiCameraPip.alpha = enabled ? 0 : (TelemetryStore.shared.snapshot.aiCameraActive ? 1 : 0)
+        }
+        bottomSheet.isUserInteractionEnabled = !enabled
+        alertBtn.isUserInteractionEnabled = !enabled
+        if enabled {
+            adasRoadView.viewportInsets = UIEdgeInsets(top: view.safeAreaInsets.top + 48, left: 0, bottom: view.safeAreaInsets.bottom + 12, right: 0)
+            showToast("Chế độ Chiếu Kính Lái (HUD Mirror) • Đặt ngang taplo")
+        } else {
+            syncAdasViewportInsets()
+        }
+    }
+
     @objc private func toggleAdasMode() {
         isAdasMode.toggle()
         styleAdasToggleButton()
 
-        menuBtn.isHidden = isAdasMode
+        if !isAdasMode && isHudMirrorMode {
+            setHudMirrorMode(false)
+        }
+
+        let showingGuidance = !laneGuidanceCard.isHidden
+        menuBtn.isHidden = isAdasMode || showingGuidance
         adasBackBtn.isHidden = !isAdasMode
         adasToggleBtn.isHidden = true
         toggle3DBtn.isHidden = isAdasMode
         gofa3DDivider?.isHidden = isAdasMode
-        gofaZoomRail.isHidden = isAdasMode
+        hudMirrorBtn.isHidden = !isAdasMode
+        gofaHudMirrorDivider?.isHidden = !isAdasMode
+        syncCompactOrientationControls()
         zoomInBtn.isHidden = isAdasMode
         zoomOutBtn.isHidden = isAdasMode
         recenterBtn.isHidden = isAdasMode
@@ -2411,11 +2733,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             roadNamePill.alpha = 0
             gofaCameraBadge.isHidden = true
             gofaCameraBadge.alpha = 0
-            updatePipPositionForGuidance(animated: false)
+            // Auto-collapse bottom sheet when entering ADAS 3D so Ego Car & highway get maximum viewport
+            if sheetDetent != .collapsed {
+                applySheetDetent(.collapsed, animated: true)
+            }
         }
+        updatePipPositionForGuidance(animated: false)
 
         updateIdleTimerState()
         if isAdasMode {
+            syncAdasViewportInsets()
             adasRoadView.isHidden = false
             adasRoadView.startAnimation()
             UIView.animate(withDuration: 0.25) {
@@ -2428,6 +2755,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }, completion: { _ in
                 self.adasRoadView.isHidden = true
             })
+            refreshTelemetryUI()
         }
     }
 
@@ -2574,25 +2902,40 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private func sheetDetentHeight(for detent: SheetDetent) -> CGFloat {
         let safeBottom = view.safeAreaInsets.bottom
         let safeTop = view.safeAreaInsets.top
-        let totalH = max(view.bounds.height, 667)
+        let totalH = max(view.bounds.height, 360)
+        let isLandscape = view.bounds.width > view.bounds.height
+
+        // Compact Navigation Footer: when actively navigating, searchBar & chipRow are hidden so routeBanner sits sleekly at bottom
+        if isNavigating && !routeBanner.isHidden {
+            let navCompactH = 22 + 2 + (routeBannerHeightConstraint?.constant ?? 104) + max(14, safeBottom + 4)
+            let navExpandedH = min(totalH - safeTop - 16, max(navCompactH + 100, totalH * 0.65))
+            switch detent {
+            case .collapsed, .medium:
+                return min(navCompactH, isLandscape ? totalH * 0.44 : navCompactH)
+            case .expanded:
+                return navExpandedH
+            }
+        }
 
         // Mức 1 (Collapsed): Grabber (22) + gap (2) + Search Bar (46) + balanced bottom bezel fit
-        let bottomFit = max(16, safeBottom - 6)
+        let bottomFit = max(14, safeBottom - 6)
         let collapsedH = 22 + 2 + 46 + bottomFit
 
         // Mức 2 (Medium): Search + (RouteBanner if visible) + Shortcuts + peek of "Gần đây" like Waze
-        let mediumH: CGFloat
+        let rawMediumH: CGFloat
         if !routeBanner.isHidden {
             let rbH = routeBannerHeightConstraint?.constant ?? 104
-            mediumH = 22 + 2 + 46 + 12 + rbH + 12 + 44 + max(24, safeBottom + 4)
+            rawMediumH = 22 + 2 + 46 + 12 + rbH + 12 + 44 + max(20, safeBottom + 4)
         } else if !recentPlaces.isEmpty {
-            mediumH = min(max(300, totalH * 0.42), 360)
+            rawMediumH = min(max(296, totalH * 0.41), 356)
         } else {
-            mediumH = 22 + 2 + 46 + 12 + 44 + 84 + max(16, safeBottom)
+            rawMediumH = 22 + 2 + 46 + 12 + 44 + 78 + max(14, safeBottom)
         }
+        // In Landscape, cap medium height so speedCircle, recenterBtn & alertBtn ALWAYS stay safely onscreen!
+        let mediumH = isLandscape ? min(rawMediumH, max(collapsedH + 34, totalH * 0.42)) : rawMediumH
 
         // Mức 3 (Expanded): Full Waze recent-places drawer up near top safe area
-        let expandedH = max(mediumH + 140, totalH - safeTop - 10)
+        let expandedH = max(mediumH + 80, totalH - safeTop - 10)
 
         switch detent {
         case .collapsed: return collapsedH
@@ -2614,25 +2957,29 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         roadNamePillBottomConstraint?.constant = -(clampedHudH + 18)
 
         let expandProgress = max(0, min(1, (height - mediumH) / max(1, expandedH - mediumH)))
-        let hudAlpha = max(0, 1 - expandProgress * 2.2)
+        let hudAlpha = isHudMirrorMode ? 1 : max(0, 1 - expandProgress * 2.2)
         speedCircle.alpha = hudAlpha
         limitCircle.alpha = hudAlpha
         recenterBtn.alpha = hudAlpha
-        alertBtn.alpha = hudAlpha
+        alertBtn.alpha = isHudMirrorMode ? 0 : hudAlpha
         roadNamePill.alpha = roadNamePill.isHidden ? 0 : hudAlpha
 
         sheetBackdropView.alpha = expandProgress
         sheetBackdropView.isUserInteractionEnabled = expandProgress > 0.15
 
         // Fade routeBanner, chipRow & recents cleanly when tucking down to search-bar-only collapsed state
-        let revealProgress = max(0, min(1, (height - collapsedH) / max(1, mediumH - collapsedH)))
-        recentSectionContainer.alpha = revealProgress
-        chipRow.alpha = revealProgress
-        routeBanner.alpha = routeBanner.isHidden ? 0 : revealProgress
+        let revealProgress = isNavigating ? 1.0 : max(0, min(1, (height - collapsedH) / max(1, mediumH - collapsedH)))
+        recentSectionContainer.alpha = isNavigating ? expandProgress : revealProgress
+        chipRow.alpha = isNavigating ? 0 : revealProgress
+        routeBanner.alpha = routeBanner.isHidden ? 0 : (isNavigating ? 1.0 : revealProgress)
 
-        // Keep map center balanced above the sheet
+        // Keep map center balanced above the sheet & keep ADAS 3D viewport framed cleanly
         mapView.layoutMargins = UIEdgeInsets(top: 12, left: 0, bottom: clampedHudH, right: 0)
         recentTableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: max(20, view.safeAreaInsets.bottom + 14), right: 0)
+        if !isHudMirrorMode {
+            let topBarMaxY = !laneGuidanceCard.isHidden ? max(view.safeAreaInsets.top + 88, laneGuidanceCard.frame.maxY + 8) : (view.safeAreaInsets.top + 56)
+            adasRoadView.viewportInsets = UIEdgeInsets(top: topBarMaxY, left: 0, bottom: clampedHudH + 10, right: 0)
+        }
     }
 
     private func applySheetDetent(_ detent: SheetDetent, animated: Bool) {
@@ -2641,8 +2988,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let targetH = sheetDetentHeight(for: detent)
         bottomSheetHeightConstraint?.constant = targetH
         recentTableView.isScrollEnabled = (detent == .expanded)
-        chipRow.isUserInteractionEnabled = (detent != .collapsed)
-        routeBanner.isUserInteractionEnabled = (detent != .collapsed)
+        chipRow.isUserInteractionEnabled = (detent != .collapsed) && !isNavigating
+        routeBanner.isUserInteractionEnabled = (detent != .collapsed) || isNavigating
         if detent != .expanded && recentTableView.contentOffset.y > 0 {
             recentTableView.setContentOffset(.zero, animated: animated)
         }
@@ -2863,7 +3210,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         cfg.title = activeCount > 0 ? "Tránh (\(activeCount))" : "Tránh"
         cfg.image = UIImage(systemName: "slider.horizontal.3", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold))
         cfg.imagePadding = 4
-        cfg.titleLineBreakMode = .byClipping
+        cfg.titleLineBreakMode = .byTruncatingTail
         cfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 12, weight: .semibold, rounded: true)
         cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
         if activeCount > 0 {
@@ -2947,6 +3294,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
         let inputNode = voiceAudioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 && format.channelCount > 0 else {
+            stopVoiceListening(commitResult: false)
+            showToast("Micro tạm thời chưa sẵn sàng")
+            return
+        }
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             self?.voiceRecognitionReq?.append(buffer)
@@ -3164,16 +3516,17 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         stopInAppNavigation(announce: false)
         activeDestination = nil
         activeRoute = nil
+        candidateRoutes = []
+        selectedRouteIndex = 0
         laneGuidanceCard.isHidden = true
+        nextTurnStrip.isHidden = true
         updatePipPositionForGuidance()
-        if let oldRoute = activeRoutePolyline {
-            mapView.removeOverlay(oldRoute)
-            activeRoutePolyline = nil
-        }
+        clearAllRouteOverlays()
         if let pin = currentDestAnnotation {
             mapView.removeAnnotation(pin)
             currentDestAnnotation = nil
         }
+        rebuildAlternateRoutePills()
         routeBanner.isHidden = true
         applySheetDetent(.medium, animated: true)
     }
@@ -3242,7 +3595,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         routeWazeBtn.configuration = cfg
         routeModeRow.isHidden = isNavigating
         navActionsRow.isHidden = !isNavigating
+        searchBarContainer.isHidden = isNavigating
+        chipRow.isHidden = isNavigating
         rebuildAlternateRoutePills()
+        applySheetDetent(isAdasMode ? .collapsed : .medium, animated: true)
     }
 
     private func updateLiveNavigationProgress(location: CLLocation) {
@@ -3283,9 +3639,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             liveRemainingDistM = distToDest
             let etaMins = max(1, Int((remSec / 60.0).rounded()))
             let etaDate = Date().addingTimeInterval(remSec)
-            let tf = DateFormatter()
-            tf.dateFormat = "HH:mm"
-            let etaClock = tf.string(from: etaDate)
+            let etaClock = Self.etaClockFormatter.string(from: etaDate)
             routeSubLabel.text = String(format: "%d phút • %@ • %.1f km", etaMins, etaClock, distToDest / 1000.0)
 
             // Voice guidance at 300m and 80m thresholds
@@ -3327,10 +3681,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     private func updateTurnCard(instructions: String, distM: Int, nextInstructions: String? = nil) {
-        let mainSymbol = maneuverSymbolName(for: instructions)
-        turnIconView.image = UIImage(systemName: mainSymbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .bold))
+        let parsed = parseTurnIntent(for: instructions)
+        turnIconView.image = UIImage(systemName: parsed.symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .bold))
         turnDistLabel.text = distM >= 1000 ? String(format: "%.1f km", Double(distM) / 1000.0) : "\(distM) m"
-        turnRoadLabel.text = instructions
+        turnRoadLabel.text = localizeNavigationTextToVietnamese(instructions)
+        rebuildLaneArrows(for: parsed.intent, isMoto: currentNavMode == .motorbike)
 
         if let next = nextInstructions, !next.isEmpty {
             let nextSym = maneuverSymbolName(for: next)
@@ -3711,6 +4066,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     @objc private func openDrawer() {
+        updateTripSummaryLabels(from: TelemetryStore.shared.snapshot)
         drawerBackdrop.isHidden = false
         drawerLeadingConstraint?.constant = 0
         UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.88, initialSpringVelocity: 0.4, options: [], animations: {
@@ -3908,6 +4264,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     private func showToast(_ text: String) {
+        // Dismiss any active toast cleanly so multiple alerts never pile on top of each other
+        if let prev = activeToastView {
+            prev.layer.removeAllAnimations()
+            prev.removeFromSuperview()
+            activeToastView = nil
+        }
+
         let pill = UILabel()
         pill.translatesAutoresizingMaskIntoConstraints = false
         pill.text = "   \(text)   "
@@ -3915,30 +4278,44 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         pill.textColor = .white
         pill.textAlignment = .center
         pill.adjustsFontSizeToFitWidth = true
-        pill.minimumScaleFactor = 0.82
+        pill.minimumScaleFactor = 0.80
         pill.backgroundColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.94)
-        pill.layer.cornerRadius = 16
+        pill.layer.cornerRadius = 17
+        pill.layer.borderWidth = 0.8
+        pill.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
         pill.clipsToBounds = true
         pill.alpha = 0
+        pill.transform = CGAffineTransform(translationX: 0, y: -8).scaledBy(x: 0.96, y: 0.96)
         view.addSubview(pill)
+        activeToastView = pill
 
         let drawerOpen = !drawerBackdrop.isHidden
+        let horizontalPad: CGFloat = (!drawerOpen && laneGuidanceCard.isHidden) ? 70 : 18
         var constraints: [NSLayoutConstraint] = [
             pill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            pill.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 18),
-            pill.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -18),
-            pill.heightAnchor.constraint(equalToConstant: 32)
+            pill.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: horizontalPad),
+            pill.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -horizontalPad),
+            pill.heightAnchor.constraint(equalToConstant: 34)
         ]
         if drawerOpen {
             constraints.append(pill.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20))
         } else if !laneGuidanceCard.isHidden {
             constraints.append(pill.topAnchor.constraint(equalTo: laneGuidanceCard.bottomAnchor, constant: 10))
         } else {
-            constraints.append(pill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8))
+            constraints.append(pill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14))
         }
         NSLayoutConstraint.activate(constraints)
-        UIView.animate(withDuration: 0.2, animations: { pill.alpha = 1 }) { _ in
-            UIView.animate(withDuration: 0.25, delay: 1.8, options: [], animations: { pill.alpha = 0 }) { _ in
+        UIView.animate(withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.84, initialSpringVelocity: 0.5, options: [.allowUserInteraction], animations: {
+            pill.alpha = 1
+            pill.transform = .identity
+        }) { _ in
+            UIView.animate(withDuration: 0.24, delay: 1.9, options: [.allowUserInteraction], animations: {
+                pill.alpha = 0
+                pill.transform = CGAffineTransform(translationX: 0, y: -6)
+            }) { [weak self] _ in
+                if self?.activeToastView === pill {
+                    self?.activeToastView = nil
+                }
                 pill.removeFromSuperview()
             }
         }
@@ -3948,6 +4325,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
         if !animated && isNavigating {
             scheduleNavigationAutoRecenter()
+        }
+    }
+
+    func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+        if AppTheme.showLaneMarkings && !isAdasMode {
+            OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(
+                around: mapView.centerCoordinate,
+                cameraDistanceM: mapView.camera.centerCoordinateDistance
+            )
         }
     }
 
@@ -4268,7 +4654,7 @@ final class WazeSearchViewController: UIViewController, UITableViewDataSource, U
             tableView.topAnchor.constraint(equalTo: catStack.bottomAnchor, constant: 10),
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            tableView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
         ])
     }
 
