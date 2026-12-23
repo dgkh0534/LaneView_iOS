@@ -24,6 +24,7 @@ final class AdasRoadView: UIView {
         var targetDepth: CGFloat
         var alpha: CGFloat
         var isActive: Bool
+        var isBraking: Bool
     }
     private var renderVehicles: [Int: RenderVehicle] = [:]
     private var displayCurvature: CGFloat = 0.0
@@ -62,7 +63,7 @@ final class AdasRoadView: UIView {
         guard displayLink == nil else { return }
         lastTimestamp = 0
         let link = CADisplayLink(target: self, selector: #selector(handleFrame(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -101,6 +102,7 @@ final class AdasRoadView: UIView {
                     rv.targetLaneOffset = CGFloat(car.laneOffset)
                     rv.targetDepth = car.normalizedDepth
                     rv.isActive = true
+                    rv.isBraking = car.isBraking
                     renderVehicles[car.id] = rv
                 } else {
                     renderVehicles[car.id] = RenderVehicle(
@@ -111,7 +113,8 @@ final class AdasRoadView: UIView {
                         displayDepth: car.normalizedDepth,
                         targetDepth: car.normalizedDepth,
                         alpha: 0.0,
-                        isActive: true
+                        isActive: true,
+                        isBraking: car.isBraking
                     )
                 }
             }
@@ -605,6 +608,9 @@ final class AdasRoadView: UIView {
                     drawVehicleShadow(ctx: ctx, rect: carRect, alpha: 0.38)
                     draw3DBus(ctx: ctx, rect: carRect)
                 }
+                if car.isBraking {
+                    drawBrakeLightGlow(ctx: ctx, rect: carRect, kind: car.vehicleType)
+                }
                 ctx.restoreGState()
             }
         }
@@ -624,16 +630,41 @@ final class AdasRoadView: UIView {
         if snap.aiCameraActive {
             var alertLabel: String? = nil
             var alertTint = UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
-            if let tl = snap.aiTrafficLightState {
+            if snap.fcwWarning {
+                if let ttc = snap.leadTtcSeconds {
+                    alertLabel = String(format: "Cảnh báo va chạm • %.1fs", ttc)
+                } else {
+                    alertLabel = "Cảnh báo va chạm!"
+                }
+                alertTint = UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 1)
+            } else if snap.pedestrianWarning {
+                alertLabel = "Người đi bộ phía trước!"
+                alertTint = UIColor(red: 234/255, green: 88/255, blue: 12/255, alpha: 1)
+            } else if let fatigueTxt = snap.fatigueWarningText {
+                alertLabel = fatigueTxt
+                alertTint = UIColor(red: 217/255, green: 119/255, blue: 6/255, alpha: 1)
+            } else if let tl = snap.aiTrafficLightState, tl == "Đỏ" {
+                alertLabel = "Đèn đỏ phía trước"
+                alertTint = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+            } else if snap.leadVehicleBraking {
+                alertLabel = "Xe trước đang phanh"
+                alertTint = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+            } else if snap.fvsaLeadDeparted {
+                alertLabel = "Xe trước đã đi"
+                alertTint = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+            } else if let tl = snap.aiTrafficLightState {
                 alertLabel = "Đèn \(tl)"
-                if tl == "Đỏ" { alertTint = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1) }
-                else if tl == "Vàng" { alertTint = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1) }
+                if tl == "Vàng" { alertTint = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1) }
                 else { alertTint = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1) }
             } else if let signTxt = snap.aiSignAlertText {
                 alertLabel = signTxt
-                alertTint = signTxt.contains("STOP")
-                    ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
-                    : UIColor(red: 37/255, green: 99/255, blue: 235/255, alpha: 1)
+                if snap.aiSignAlertCategory == 2 || signTxt.contains("STOP") || signTxt.hasPrefix("Cấm") {
+                    alertTint = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+                } else if snap.aiSignAlertCategory == 1 {
+                    alertTint = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
+                } else {
+                    alertTint = UIColor(red: 37/255, green: 99/255, blue: 235/255, alpha: 1)
+                }
             }
             if let text = alertLabel {
                 let font = UIFont.systemFont(ofSize: 12, weight: .bold)
@@ -653,6 +684,34 @@ final class AdasRoadView: UIView {
                 ctx.restoreGState()
             }
         }
+    }
+
+    /// Vivid twin red brake-light bloom + soft asphalt reflection on braking 3D lead vehicle
+    private func drawBrakeLightGlow(ctx: CGContext, rect: CGRect, kind: DetectedVehicleType) {
+        ctx.saveGState()
+        let w = rect.width
+        let h = rect.height
+        let glowColors: [CGColor] = [
+            UIColor(red: 255/255, green: 45/255, blue: 45/255, alpha: 0.95).cgColor,
+            UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.45).cgColor,
+            UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.0).cgColor
+        ]
+        guard let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glowColors as CFArray, locations: [0.0, 0.45, 1.0]) else {
+            ctx.restoreGState()
+            return
+        }
+        let lampY: CGFloat = (kind == .car) ? (rect.minY + h * 0.68) : (rect.maxY - h * 0.16)
+        let radius = max(7.0, w * 0.22)
+        if kind == .motorbike || kind == .bicycle {
+            let center = CGPoint(x: rect.midX, y: lampY)
+            ctx.drawRadialGradient(grad, startCenter: center, startRadius: 1, endCenter: center, endRadius: radius * 0.9, options: [])
+        } else {
+            let leftPt = CGPoint(x: rect.minX + w * 0.20, y: lampY)
+            let rightPt = CGPoint(x: rect.maxX - w * 0.20, y: lampY)
+            ctx.drawRadialGradient(grad, startCenter: leftPt, startRadius: 1, endCenter: leftPt, endRadius: radius, options: [])
+            ctx.drawRadialGradient(grad, startCenter: rightPt, startRadius: 1, endCenter: rightPt, endRadius: radius, options: [])
+        }
+        ctx.restoreGState()
     }
 
     private func vehicleTagColor(for type: DetectedVehicleType, isDanger: Bool) -> UIColor {

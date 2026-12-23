@@ -624,6 +624,14 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private var lastSpokenStepKey = ""
     private var lastRerouteTime: Date = .distantPast
     private let speechSynthesizer = AVSpeechSynthesizer()
+    private var lastSpokenAdasCueId: Int = 0
+    private var lastAdasSpeechTime: Date = .distantPast
+    // Driver Fatigue Continuous-Driving Timer (2h daytime / 1h30 late-night 22:00-05:00, resets after 10-min rest)
+    private var continuousDriveSeconds: TimeInterval = 0
+    private var lastDriveTickTime: Date? = nil
+    private var stoppedRestSince: Date? = nil
+    private var lastContinuousFatigueAlertAt: Date = .distantPast
+    private var continuousFatigueBannerUntil: Date = .distantPast
 
     // Floating Top Controls
     private let menuBtn = UIButton(type: .system)
@@ -2283,6 +2291,79 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                         AudioServicesPlaySystemSound(1054)
                         speakVietnamese("Phía trước \(camDist) mét có camera tốc độ, tối đa \(limit) ki lô mét trên giờ")
                     }
+                }
+            }
+        }
+
+        // Driver Fatigue Continuous-Driving Monitor (runs even when ADAS camera is off)
+        do {
+            let nowFatigue = Date()
+            let curSpd = snap.speedKmh ?? 0
+            if let prevTick = lastDriveTickTime {
+                let dtDrive = min(5.0, max(0.0, nowFatigue.timeIntervalSince(prevTick)))
+                if curSpd >= 10 {
+                    continuousDriveSeconds += dtDrive
+                    stoppedRestSince = nil
+                } else if curSpd <= 2 {
+                    if stoppedRestSince == nil {
+                        stoppedRestSince = nowFatigue
+                    } else if nowFatigue.timeIntervalSince(stoppedRestSince!) >= 600.0 {
+                        // Driver rested >= 10 minutes -> reset fatigue clock
+                        continuousDriveSeconds = 0
+                        stoppedRestSince = nil
+                    }
+                }
+            }
+            lastDriveTickTime = nowFatigue
+
+            let hour = Calendar.current.component(.hour, from: nowFatigue)
+            let isLateNight = (hour >= 22 || hour < 5)
+            let fatigueLimitSec: TimeInterval = isLateNight ? 5400.0 : 7200.0 // 1h30 at night, 2h daytime
+            if continuousDriveSeconds >= fatigueLimitSec && nowFatigue.timeIntervalSince(lastContinuousFatigueAlertAt) >= 1800.0 {
+                lastContinuousFatigueAlertAt = nowFatigue
+                continuousFatigueBannerUntil = nowFatigue.addingTimeInterval(10.0)
+                let mins = Int(continuousDriveSeconds / 60.0)
+                let labelStr = isLateNight ? "Đã lái đêm \(mins) phút • Nghỉ ngơi!" : "Đã lái liên tục 2 giờ • Nghỉ ngơi!"
+                TelemetryStore.shared.update { s in
+                    s.fatigueWarningText = labelStr
+                    s.continuousDriveMinutes = mins
+                }
+                showToast(labelStr)
+                if !isAudioMuted {
+                    AudioServicesPlaySystemSound(1052)
+                    let speechMsg = isLateNight
+                        ? "Bạn đã lái xe ban đêm hơn 1 tiếng 30 phút, hãy tìm chỗ dừng nghỉ ngơi cho tỉnh táo"
+                        : "Bạn đã lái xe liên tục 2 tiếng, hãy tìm chỗ dừng nghỉ ngơi cho an toàn"
+                    speakVietnamese(speechMsg)
+                }
+            } else if continuousFatigueBannerUntil != .distantPast && nowFatigue > continuousFatigueBannerUntil {
+                continuousFatigueBannerUntil = .distantPast
+                TelemetryStore.shared.update { s in
+                    if let curTxt = s.fatigueWarningText, curTxt.hasPrefix("Đã lái") {
+                        s.fatigueWarningText = nil
+                    }
+                }
+            }
+        }
+
+        // Smart Vietnamese ADAS Voice Coach (priority-queued, respects mute switch, never fights turn-by-turn)
+        if snap.aiCameraActive, snap.aiVoiceCueId > lastSpokenAdasCueId, let cue = snap.aiVoiceCue {
+            lastSpokenAdasCueId = snap.aiVoiceCueId
+            if !isAudioMuted {
+                let nowVoice = Date()
+                if snap.aiVoicePriority >= 3 {
+                    lastAdasSpeechTime = nowVoice
+                    AudioServicesPlaySystemSound(1052)
+                    speakVietnamese(cue)
+                } else if snap.aiVoicePriority == 2 && nowVoice.timeIntervalSince(lastAdasSpeechTime) >= 2.2 {
+                    lastAdasSpeechTime = nowVoice
+                    AudioServicesPlaySystemSound(1054)
+                    if !speechSynthesizer.isSpeaking {
+                        speakVietnamese(cue)
+                    }
+                } else if snap.aiVoicePriority == 1 && !speechSynthesizer.isSpeaking && nowVoice.timeIntervalSince(lastAdasSpeechTime) >= 3.0 {
+                    lastAdasSpeechTime = nowVoice
+                    speakVietnamese(cue)
                 }
             }
         }

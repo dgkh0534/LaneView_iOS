@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "2.1.0"
-    CURRENT_PROJECT_VERSION: "38"
+    MARKETING_VERSION: "2.5.0"
+    CURRENT_PROJECT_VERSION: "43"
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
@@ -70,6 +70,7 @@ targets:
         embed: true
       - sdk: CarPlay.framework
       - sdk: CoreLocation.framework
+      - sdk: CoreMotion.framework
       - sdk: MapKit.framework
       - sdk: ActivityKit.framework
       - sdk: AVFoundation.framework

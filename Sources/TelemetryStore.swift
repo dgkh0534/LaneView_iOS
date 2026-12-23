@@ -37,6 +37,8 @@ struct DetectedVehicle: Equatable {
     let visionBox: CGRect
     /// Classified vehicle type (Xe con, Xe máy, Xe tải, Xe khách, Xe đạp)
     let vehicleType: DetectedVehicleType
+    /// True when rear brake lights are illuminated on this lead vehicle
+    let isBraking: Bool
 }
 
 struct OsmCameraNode: Codable, Equatable {
@@ -88,6 +90,20 @@ struct TelemetrySnapshot {
     var aiStatusText: String = "AI Camera tắt"
     var detectedVehicles: [DetectedVehicle] = []
     var fcwWarning: Bool = false
+    var leadVehicleBraking: Bool = false
+    /// Live Time-To-Collision (seconds) when rapidly closing on lead vehicle
+    var leadTtcSeconds: Double? = nil
+    /// Front Vehicle Start Alert (FVSA): true briefly when lead car pulls away while ego is stopped
+    var fvsaLeadDeparted: Bool = false
+    /// Vulnerable Road User (VRU): pedestrian detected directly in forward ego corridor
+    var pedestrianWarning: Bool = false
+    /// Driver Fatigue & Attention Monitor alert text (continuous driving >= 2h or repeated weaving LDW)
+    var fatigueWarningText: String? = nil
+    var continuousDriveMinutes: Int = 0
+    /// Priority-queued Vietnamese ADAS voice cue for PhoneViewController speech synthesizer
+    var aiVoiceCue: String? = nil
+    var aiVoiceCueId: Int = 0
+    var aiVoicePriority: Int = 0
     var aiHorizonY: CGFloat = 0.52
     var aiCameraCalibrated: Bool = false
     var aiCalibrationProgress: Double = 0.0
@@ -99,6 +115,8 @@ struct TelemetrySnapshot {
     var aiTrafficLightState: String? = nil
     /// Recognized VN traffic sign alert (e.g. "Khu đông dân cư", "Hết KĐDC", "STOP")
     var aiSignAlertText: String? = nil
+    /// 0 = info/mandatory (blue), 1 = warning (amber), 2 = prohibition/stop (red)
+    var aiSignAlertCategory: Int = 0
     var liveActivityRunning: Bool = false
     var navVehicleMode: NavigationVehicleMode = .car
 }
