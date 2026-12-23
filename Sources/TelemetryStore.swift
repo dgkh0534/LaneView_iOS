@@ -29,6 +29,8 @@ struct DetectedVehicle: Equatable {
     let id: Int
     /// -1 = left lane, 0 = center (ego) lane, +1 = right lane
     let laneOffset: Int
+    /// Continuous lateral lane position in lane-widths (e.g. -1.0 left, 0.0 center, +1.0 right)
+    let continuousLaneOffset: CGFloat
     /// 0.0 = very close (bottom), 1.0 = far (horizon)
     let normalizedDepth: CGFloat
     /// Estimated distance in meters
@@ -39,6 +41,51 @@ struct DetectedVehicle: Equatable {
     let vehicleType: DetectedVehicleType
     /// True when rear brake lights are illuminated on this lead vehicle
     let isBraking: Bool
+}
+
+enum VnSignVisualKind: Equatable {
+    case speedLimit(Int)
+    case stop
+    case noEntry
+    case noOvertaking
+    case noLeftTurn
+    case noRightTurn
+    case noUTurn
+    case noCars
+    case noMoto
+    case noTruck
+    case noStopping
+    case noParking
+    case noHorn
+    case pedestrianWarning
+    case childrenWarning
+    case curveWarning
+    case trafficLightAhead
+    case roadWork
+    case speedBump
+    case urbanStart
+    case urbanEnd
+    case endSpeedLimit
+    case endAllProhibition
+    case roundabout
+    case cameraZone
+    case genericWarning
+    case genericProhibition
+    case genericInfo
+}
+
+struct DetectedTrafficSign: Equatable {
+    let id: String
+    let kind: VnSignVisualKind
+    let label: String
+    /// 0 = info/mandatory (blue), 1 = warning (amber), 2 = prohibition/stop (red)
+    let category: Int
+    /// -1 = left roadside, +1 = right roadside
+    let side: Int
+    /// 0.0 = close, 1.0 = far
+    let normalizedDepth: CGFloat
+    /// Normalized Vision bounding box (origin bottom-left 0..1)
+    let visionBox: CGRect
 }
 
 struct OsmCameraNode: Codable, Equatable {
@@ -89,6 +136,8 @@ struct TelemetrySnapshot {
     var aiCameraActive: Bool = false
     var aiStatusText: String = "AI Camera tắt"
     var detectedVehicles: [DetectedVehicle] = []
+    var detectedSigns: [DetectedTrafficSign] = []
+    var neuralDepthActive: Bool = false
     var fcwWarning: Bool = false
     var leadVehicleBraking: Bool = false
     /// Live Time-To-Collision (seconds) when rapidly closing on lead vehicle

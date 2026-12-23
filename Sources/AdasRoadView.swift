@@ -57,6 +57,19 @@ final class AdasRoadView: UIView {
         var isBraking: Bool
     }
     private var renderVehicles: [Int: RenderVehicle] = [:]
+
+    /// Smooth 60fps interpolated 3D roadside Vietnamese traffic sign state
+    private struct RenderSign {
+        let id: String
+        var kind: VnSignVisualKind
+        var label: String
+        var side: Int
+        var displayDepth: CGFloat
+        var targetDepth: CGFloat
+        var alpha: CGFloat
+        var isActive: Bool
+    }
+    private var renderSigns: [String: RenderSign] = [:]
     private var displayCurvature: CGFloat = 0.0
 
     override init(frame: CGRect) {
@@ -153,13 +166,13 @@ final class AdasRoadView: UIView {
             needsRedraw = true
         }
 
-        // Sync & smoothly interpolate AI vehicles at 60fps (fade-in, glide, fade-out)
+        // Sync & smoothly interpolate AI vehicles at 60fps (fade-in, glide across continuous lanes, fade-out)
         if snap.aiCameraActive {
             let activeIds = Set(snap.detectedVehicles.map { $0.id })
             for car in snap.detectedVehicles {
                 if var rv = renderVehicles[car.id] {
                     rv.vehicleType = car.vehicleType
-                    rv.targetLaneOffset = CGFloat(car.laneOffset)
+                    rv.targetLaneOffset = car.continuousLaneOffset
                     rv.targetDepth = car.normalizedDepth
                     rv.isActive = true
                     rv.isBraking = car.isBraking
@@ -168,8 +181,8 @@ final class AdasRoadView: UIView {
                     renderVehicles[car.id] = RenderVehicle(
                         id: car.id,
                         vehicleType: car.vehicleType,
-                        displayLaneOffset: CGFloat(car.laneOffset),
-                        targetLaneOffset: CGFloat(car.laneOffset),
+                        displayLaneOffset: car.continuousLaneOffset,
+                        targetLaneOffset: car.continuousLaneOffset,
                         displayDepth: car.normalizedDepth,
                         targetDepth: car.normalizedDepth,
                         alpha: 0.0,
@@ -183,9 +196,41 @@ final class AdasRoadView: UIView {
                     renderVehicles[key]?.isActive = false
                 }
             }
+
+            // Sync 3D roadside Vietnamese traffic signs
+            let activeSignIds = Set(snap.detectedSigns.map { $0.id })
+            for s in snap.detectedSigns {
+                if var rs = renderSigns[s.id] {
+                    rs.kind = s.kind
+                    rs.label = s.label
+                    rs.side = s.side
+                    rs.targetDepth = s.normalizedDepth
+                    rs.isActive = true
+                    renderSigns[s.id] = rs
+                } else {
+                    renderSigns[s.id] = RenderSign(
+                        id: s.id,
+                        kind: s.kind,
+                        label: s.label,
+                        side: s.side,
+                        displayDepth: s.normalizedDepth,
+                        targetDepth: s.normalizedDepth,
+                        alpha: 0.0,
+                        isActive: true
+                    )
+                }
+            }
+            for key in Array(renderSigns.keys) {
+                if !activeSignIds.contains(key) {
+                    renderSigns[key]?.isActive = false
+                }
+            }
         } else {
             for key in Array(renderVehicles.keys) {
                 renderVehicles[key]?.isActive = false
+            }
+            for key in Array(renderSigns.keys) {
+                renderSigns[key]?.isActive = false
             }
         }
 
@@ -225,6 +270,29 @@ final class AdasRoadView: UIView {
         }
         for id in toRemove {
             renderVehicles.removeValue(forKey: id)
+            needsRedraw = true
+        }
+
+        var signsToRemove: [String] = []
+        for (id, var rs) in renderSigns {
+            let prevDepth = rs.displayDepth
+            let prevAlpha = rs.alpha
+            rs.displayDepth += (rs.targetDepth - rs.displayDepth) * posLerp
+            if rs.isActive {
+                rs.alpha = min(1.0, rs.alpha + fadeInStep)
+            } else {
+                rs.alpha = max(0.0, rs.alpha - fadeOutStep)
+                if rs.alpha <= 0.01 {
+                    signsToRemove.append(id)
+                }
+            }
+            if abs(rs.displayDepth - prevDepth) > 0.001 || abs(rs.alpha - prevAlpha) > 0.002 {
+                needsRedraw = true
+            }
+            renderSigns[id] = rs
+        }
+        for id in signsToRemove {
+            renderSigns.removeValue(forKey: id)
             needsRedraw = true
         }
 
@@ -639,7 +707,7 @@ final class AdasRoadView: UIView {
             let sortedCars = renderVehicles.values.sorted { $0.displayDepth > $1.displayDepth }
             for car in sortedCars {
                 let continuousLane = CGFloat(egoLaneIndex) + car.displayLaneOffset
-                guard continuousLane >= -0.35 && continuousLane <= CGFloat(laneCount) - 0.65 else { continue }
+                guard continuousLane >= -0.90 && continuousLane <= CGFloat(laneCount) - 0.10 else { continue }
                 guard car.alpha > 0.02 else { continue }
 
                 let t = max(minLeadT, min(maxLeadT, maxLeadT - car.displayDepth * (maxLeadT - minLeadT)))
@@ -752,6 +820,35 @@ final class AdasRoadView: UIView {
 
         if let egoImg = egoCarImage {
             egoImg.draw(in: egoRect)
+        }
+
+        // 10B. 3D Overhead Traffic Light Gantry (appears above horizon when Red/Yellow/Green detected)
+        if snap.aiCameraActive, let tlState = snap.aiTrafficLightState {
+            let gantryX = laneX(index: CGFloat(laneCount) * 0.5, at: 0.04)
+            let gantryY = max(topInset + 56, horizonY - 10)
+            draw3DTrafficLightGantry(ctx: ctx, center: CGPoint(x: gantryX, y: gantryY), state: tlState, isLandscape: isLandscape)
+        }
+
+        // 10C. 3D Roadside Vietnamese QCVN 41:2019 Traffic Signs (planted on left/right shoulders)
+        if !renderSigns.isEmpty {
+            let leftSigns = renderSigns.values.filter { $0.side < 0 && $0.alpha > 0.02 }.sorted { $0.displayDepth > $1.displayDepth }
+            let rightSigns = renderSigns.values.filter { $0.side >= 0 && $0.alpha > 0.02 }.sorted { $0.displayDepth > $1.displayDepth }
+            for group in [leftSigns, rightSigns] {
+                var stackedCount = 0
+                for s in group.prefix(3) {
+                    let signT = max(0.14, min(0.46, maxLeadT - s.displayDepth * (maxLeadT - 0.12) + CGFloat(stackedCount) * 0.075))
+                    let shoulderSlot: CGFloat = s.side < 0 ? -0.22 : (CGFloat(laneCount) + 0.22)
+                    let baseX = max(28, min(w - 28, laneX(index: shoulderSlot, at: signT)))
+                    let groundY = horizonY + roadSpanY * signT
+                    let signSize = max(28, min(46, singleLaneWidth(at: signT) * 0.44))
+                    let verticalOffset = CGFloat(stackedCount) * (signSize * 1.12)
+                    ctx.saveGState()
+                    ctx.setAlpha(s.alpha)
+                    draw3DRoadsideSign(ctx: ctx, basePoint: CGPoint(x: baseX, y: groundY), signSize: signSize, verticalStackOffset: verticalOffset, kind: s.kind)
+                    ctx.restoreGState()
+                    stackedCount += 1
+                }
+            }
         }
 
         // 11. Compact AI Traffic Light / Vietnam Sign Alert Pill (bounded cleanly between top controls & horizon)
@@ -1037,6 +1134,262 @@ final class AdasRoadView: UIView {
         ctx.addPath(UIBezierPath(roundedRect: CGRect(x: bodyRect.minX + 4, y: bodyRect.maxY - h * 0.14, width: tlW, height: tlH), cornerRadius: 1.5).cgPath)
         ctx.addPath(UIBezierPath(roundedRect: CGRect(x: bodyRect.maxX - 4 - tlW, y: bodyRect.maxY - h * 0.14, width: tlW, height: tlH), cornerRadius: 1.5).cgPath)
         ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    /// 3D Overhead Traffic Light Housing + Glowing Active Signal Bloom
+    private func draw3DTrafficLightGantry(ctx: CGContext, center: CGPoint, state: String, isLandscape: Bool) {
+        ctx.saveGState()
+        let boxW: CGFloat = isLandscape ? 60 : 68
+        let boxH: CGFloat = isLandscape ? 22 : 26
+        let housingRect = CGRect(x: center.x - boxW * 0.5, y: center.y - boxH * 0.5, width: boxW, height: boxH)
+
+        // Subtle overhead pole arms
+        ctx.setStrokeColor(UIColor(red: 71/255, green: 85/255, blue: 105/255, alpha: 0.72).cgColor)
+        ctx.setLineWidth(2.4)
+        ctx.move(to: CGPoint(x: housingRect.minX - 24, y: center.y))
+        ctx.addLine(to: CGPoint(x: housingRect.maxX + 24, y: center.y))
+        ctx.strokePath()
+
+        // Dark housing body
+        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.96).cgColor)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.28).cgColor)
+        ctx.setLineWidth(1.2)
+        let housingPath = UIBezierPath(roundedRect: housingRect, cornerRadius: 6)
+        ctx.addPath(housingPath.cgPath)
+        ctx.drawPath(using: .fillStroke)
+
+        let lensR: CGFloat = (boxH - 8) * 0.5
+        let xs: [CGFloat] = [housingRect.minX + boxW * 0.22, housingRect.midX, housingRect.maxX - boxW * 0.22]
+        let defs: [(match: String, on: UIColor, off: UIColor)] = [
+            ("Đỏ", UIColor(red: 255/255, green: 45/255, blue: 45/255, alpha: 1), UIColor(red: 70/255, green: 24/255, blue: 24/255, alpha: 1)),
+            ("Vàng", UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 1), UIColor(red: 74/255, green: 58/255, blue: 16/255, alpha: 1)),
+            ("Xanh", UIColor(red: 34/255, green: 197/255, blue: 94/255, alpha: 1), UIColor(red: 20/255, green: 60/255, blue: 34/255, alpha: 1))
+        ]
+
+        for i in 0..<3 {
+            let pt = CGPoint(x: xs[i], y: center.y)
+            let isLit = (state == defs[i].match)
+            if isLit {
+                let glowCols: [CGColor] = [defs[i].on.withAlphaComponent(0.85).cgColor, defs[i].on.withAlphaComponent(0.0).cgColor]
+                if let g = CGGradient(colorsSpace: rgbColorSpace, colors: glowCols as CFArray, locations: [0, 1]) {
+                    ctx.drawRadialGradient(g, startCenter: pt, startRadius: 1, endCenter: pt, endRadius: lensR * 2.5, options: [])
+                }
+            }
+            ctx.setFillColor((isLit ? defs[i].on : defs[i].off).cgColor)
+            ctx.fillEllipse(in: CGRect(x: pt.x - lensR, y: pt.y - lensR, width: lensR * 2, height: lensR * 2))
+        }
+        ctx.restoreGState()
+    }
+
+    /// 3D Roadside Vietnamese QCVN 41:2019 Sign Artwork mounted on a metallic pole
+    private func draw3DRoadsideSign(ctx: CGContext, basePoint: CGPoint, signSize: CGFloat, verticalStackOffset: CGFloat, kind: VnSignVisualKind) {
+        ctx.saveGState()
+        let poleH = signSize * 1.45 + verticalStackOffset
+        let signCenter = CGPoint(x: basePoint.x, y: basePoint.y - poleH)
+
+        // Metallic pole + ground shadow
+        if verticalStackOffset < 1 {
+            ctx.setFillColor(UIColor.black.withAlphaComponent(0.28).cgColor)
+            ctx.fillEllipse(in: CGRect(x: basePoint.x - 8, y: basePoint.y - 3, width: 16, height: 6))
+            ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.90).cgColor)
+            ctx.setLineWidth(3.0)
+            ctx.move(to: basePoint)
+            ctx.addLine(to: CGPoint(x: signCenter.x, y: signCenter.y))
+            ctx.strokePath()
+        }
+
+        let r = signSize * 0.5
+        let rect = CGRect(x: signCenter.x - r, y: signCenter.y - r, width: signSize, height: signSize)
+        let redColor = UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 1)
+        let blueColor = UIColor(red: 29/255, green: 78/255, blue: 216/255, alpha: 1)
+        let yellowColor = UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 1)
+
+        func drawRedCircleSign(symbol: (() -> Void)? = nil) {
+            ctx.setFillColor(UIColor.white.cgColor)
+            ctx.fillEllipse(in: rect)
+            ctx.setStrokeColor(redColor.cgColor)
+            ctx.setLineWidth(max(3.0, signSize * 0.13))
+            ctx.strokeEllipse(in: rect.insetBy(dx: signSize * 0.065, dy: signSize * 0.065))
+            symbol?()
+        }
+
+        func drawSlash() {
+            ctx.setStrokeColor(redColor.cgColor)
+            ctx.setLineWidth(max(2.6, signSize * 0.11))
+            ctx.move(to: CGPoint(x: rect.minX + signSize * 0.24, y: rect.minY + signSize * 0.24))
+            ctx.addLine(to: CGPoint(x: rect.maxX - signSize * 0.24, y: rect.maxY - signSize * 0.24))
+            ctx.strokePath()
+        }
+
+        func drawWarningTriangle(glyph: String) {
+            let tri = UIBezierPath()
+            tri.move(to: CGPoint(x: signCenter.x, y: rect.minY + 1))
+            tri.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.maxY - 2))
+            tri.addLine(to: CGPoint(x: rect.minX + 1, y: rect.maxY - 2))
+            tri.close()
+            ctx.setFillColor(yellowColor.cgColor)
+            ctx.setStrokeColor(redColor.cgColor)
+            ctx.setLineWidth(max(2.6, signSize * 0.11))
+            ctx.setLineJoin(.round)
+            ctx.addPath(tri.cgPath)
+            ctx.drawPath(using: .fillStroke)
+            let f = UIFont.systemFont(ofSize: max(10, signSize * 0.42), weight: .heavy)
+            let a: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: UIColor.black]
+            let s = (glyph as NSString).size(withAttributes: a)
+            (glyph as NSString).draw(at: CGPoint(x: signCenter.x - s.width * 0.5, y: rect.maxY - s.height - signSize * 0.12), withAttributes: a)
+        }
+
+        func drawUrbanRect(isEnd: Bool) {
+            let box = CGRect(x: signCenter.x - r * 1.15, y: signCenter.y - r * 0.72, width: signSize * 1.15, height: signSize * 0.72)
+            ctx.setFillColor(blueColor.cgColor)
+            ctx.setStrokeColor(UIColor.white.cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 3).cgPath)
+            ctx.drawPath(using: .fillStroke)
+            // White city skyline silhouette
+            ctx.setFillColor(UIColor.white.cgColor)
+            let baseY = box.maxY - 3
+            ctx.fill(CGRect(x: box.minX + 4, y: baseY - 6, width: 6, height: 6))
+            ctx.fill(CGRect(x: box.minX + 11, y: baseY - 12, width: 7, height: 12))
+            ctx.fill(CGRect(x: box.minX + 19, y: baseY - 8, width: 6, height: 8))
+            ctx.fill(CGRect(x: box.minX + 26, y: baseY - 10, width: 8, height: 10))
+            if isEnd {
+                ctx.setStrokeColor(redColor.cgColor)
+                ctx.setLineWidth(3.0)
+                ctx.move(to: CGPoint(x: box.minX + 3, y: box.maxY - 3))
+                ctx.addLine(to: CGPoint(x: box.maxX - 3, y: box.minY + 3))
+                ctx.strokePath()
+            }
+        }
+
+        switch kind {
+        case .speedLimit(let v):
+            drawRedCircleSign {
+                let txt = "\(v)" as NSString
+                let font = UIFont.monospacedDigitSystemFont(ofSize: max(10, signSize * (v >= 100 ? 0.34 : 0.41)), weight: .heavy)
+                let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.black]
+                let sz = txt.size(withAttributes: attrs)
+                txt.draw(at: CGPoint(x: signCenter.x - sz.width * 0.5, y: signCenter.y - sz.height * 0.5), withAttributes: attrs)
+            }
+        case .stop:
+            let oct = UIBezierPath()
+            for i in 0..<8 {
+                let ang = CGFloat(i) * (.pi / 4.0) + (.pi / 8.0)
+                let p = CGPoint(x: signCenter.x + cos(ang) * r, y: signCenter.y + sin(ang) * r)
+                if i == 0 { oct.move(to: p) } else { oct.addLine(to: p) }
+            }
+            oct.close()
+            ctx.setFillColor(redColor.cgColor)
+            ctx.setStrokeColor(UIColor.white.cgColor)
+            ctx.setLineWidth(2.0)
+            ctx.addPath(oct.cgPath)
+            ctx.drawPath(using: .fillStroke)
+            let txt = "STOP" as NSString
+            let f = UIFont.systemFont(ofSize: max(7.5, signSize * 0.25), weight: .black)
+            let a: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: UIColor.white]
+            let s = txt.size(withAttributes: a)
+            txt.draw(at: CGPoint(x: signCenter.x - s.width * 0.5, y: signCenter.y - s.height * 0.5), withAttributes: a)
+        case .noEntry:
+            ctx.setFillColor(redColor.cgColor)
+            ctx.fillEllipse(in: rect)
+            ctx.setFillColor(UIColor.white.cgColor)
+            ctx.fill(CGRect(x: rect.minX + signSize * 0.16, y: signCenter.y - signSize * 0.11, width: signSize * 0.68, height: signSize * 0.22))
+        case .noOvertaking:
+            drawRedCircleSign {
+                ctx.setFillColor(redColor.cgColor)
+                ctx.fill(CGRect(x: rect.minX + signSize * 0.22, y: signCenter.y - signSize * 0.12, width: signSize * 0.22, height: signSize * 0.24))
+                ctx.setFillColor(UIColor.black.cgColor)
+                ctx.fill(CGRect(x: signCenter.x + signSize * 0.06, y: signCenter.y - signSize * 0.12, width: signSize * 0.22, height: signSize * 0.24))
+            }
+        case .noLeftTurn:
+            drawRedCircleSign {
+                let txt = "↰" as NSString
+                let f = UIFont.systemFont(ofSize: max(12, signSize * 0.52), weight: .bold)
+                let a: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: UIColor.black]
+                let s = txt.size(withAttributes: a)
+                txt.draw(at: CGPoint(x: signCenter.x - s.width * 0.5, y: signCenter.y - s.height * 0.5), withAttributes: a)
+                drawSlash()
+            }
+        case .noRightTurn:
+            drawRedCircleSign {
+                let txt = "↱" as NSString
+                let f = UIFont.systemFont(ofSize: max(12, signSize * 0.52), weight: .bold)
+                let a: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: UIColor.black]
+                let s = txt.size(withAttributes: a)
+                txt.draw(at: CGPoint(x: signCenter.x - s.width * 0.5, y: signCenter.y - s.height * 0.5), withAttributes: a)
+                drawSlash()
+            }
+        case .noUTurn:
+            drawRedCircleSign {
+                let txt = "↶" as NSString
+                let f = UIFont.systemFont(ofSize: max(12, signSize * 0.52), weight: .bold)
+                let a: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: UIColor.black]
+                let s = txt.size(withAttributes: a)
+                txt.draw(at: CGPoint(x: signCenter.x - s.width * 0.5, y: signCenter.y - s.height * 0.5), withAttributes: a)
+                drawSlash()
+            }
+        case .noCars, .noMoto, .noTruck, .noHorn, .genericProhibition:
+            drawRedCircleSign { drawSlash() }
+        case .noStopping:
+            ctx.setFillColor(blueColor.cgColor)
+            ctx.fillEllipse(in: rect)
+            ctx.setStrokeColor(redColor.cgColor)
+            ctx.setLineWidth(max(3.0, signSize * 0.13))
+            ctx.strokeEllipse(in: rect.insetBy(dx: signSize * 0.065, dy: signSize * 0.065))
+            drawSlash()
+            ctx.move(to: CGPoint(x: rect.maxX - signSize * 0.24, y: rect.minY + signSize * 0.24))
+            ctx.addLine(to: CGPoint(x: rect.minX + signSize * 0.24, y: rect.maxY - signSize * 0.24))
+            ctx.strokePath()
+        case .noParking:
+            ctx.setFillColor(blueColor.cgColor)
+            ctx.fillEllipse(in: rect)
+            ctx.setStrokeColor(redColor.cgColor)
+            ctx.setLineWidth(max(3.0, signSize * 0.13))
+            ctx.strokeEllipse(in: rect.insetBy(dx: signSize * 0.065, dy: signSize * 0.065))
+            drawSlash()
+        case .pedestrianWarning:
+            drawWarningTriangle(glyph: "!" )
+        case .childrenWarning:
+            drawWarningTriangle(glyph: "!" )
+        case .curveWarning:
+            drawWarningTriangle(glyph: "↱")
+        case .trafficLightAhead:
+            drawWarningTriangle(glyph: "!")
+        case .roadWork:
+            drawWarningTriangle(glyph: "!")
+        case .speedBump:
+            drawWarningTriangle(glyph: "!")
+        case .genericWarning:
+            drawWarningTriangle(glyph: "!")
+        case .urbanStart:
+            drawUrbanRect(isEnd: false)
+        case .urbanEnd:
+            drawUrbanRect(isEnd: true)
+        case .endSpeedLimit, .endAllProhibition:
+            ctx.setFillColor(UIColor.white.cgColor)
+            ctx.fillEllipse(in: rect)
+            ctx.setStrokeColor(UIColor.darkGray.cgColor)
+            ctx.setLineWidth(2.0)
+            ctx.strokeEllipse(in: rect.insetBy(dx: 1, dy: 1))
+            ctx.setStrokeColor(UIColor.black.cgColor)
+            ctx.setLineWidth(3.0)
+            ctx.move(to: CGPoint(x: rect.minX + signSize * 0.22, y: rect.maxY - signSize * 0.22))
+            ctx.addLine(to: CGPoint(x: rect.maxX - signSize * 0.22, y: rect.minY + signSize * 0.22))
+            ctx.strokePath()
+        case .roundabout, .cameraZone, .genericInfo:
+            ctx.setFillColor(blueColor.cgColor)
+            ctx.setStrokeColor(UIColor.white.cgColor)
+            ctx.setLineWidth(1.8)
+            ctx.fillEllipse(in: rect)
+            ctx.strokeEllipse(in: rect.insetBy(dx: 1, dy: 1))
+            let glyph = (kind == .cameraZone) ? "C" : ((kind == .roundabout) ? "⟳" : "i")
+            let f = UIFont.systemFont(ofSize: max(11, signSize * 0.44), weight: .heavy)
+            let a: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: UIColor.white]
+            let s = (glyph as NSString).size(withAttributes: a)
+            (glyph as NSString).draw(at: CGPoint(x: signCenter.x - s.width * 0.5, y: signCenter.y - s.height * 0.5), withAttributes: a)
+        }
+
         ctx.restoreGState()
     }
 }

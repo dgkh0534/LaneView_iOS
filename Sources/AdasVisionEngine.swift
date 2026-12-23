@@ -469,7 +469,196 @@ final class AutoCameraCalibrator {
     }
 }
 
-/// On-device Apple Neural Engine ADAS Vision Suite for LaneView Pro (v2.1.0 — iPhone 16 Pro / A18 Pro).
+/// Pure-Swift IEEE 754 Float16 bit decoder (no Accelerate/SIMD version quirks on older toolchains).
+private func float16BitsToFloat(_ bits: UInt16) -> Float {
+    let sign = (bits & 0x8000) >> 15
+    let exp = (bits & 0x7C00) >> 10
+    let mant = bits & 0x03FF
+    var result: Float
+    if exp == 0 {
+        result = mant == 0 ? 0.0 : Float(mant) * pow(2.0, -24.0)
+    } else if exp == 31 {
+        result = mant == 0 ? Float.infinity : Float.nan
+    } else {
+        result = (1.0 + Float(mant) / 1024.0) * pow(2.0, Float(Int(exp) - 15))
+    }
+    return sign == 1 ? -result : result
+}
+
+/// Self-Calibrating Neural Monocular Depth Fuser (Depth Anything V2 Small CoreML).
+/// Converts relative inverse-depth (disparity) maps into calibrated metric distances using
+/// trusted pinhole+ground-plane vehicle anchors, drastically improving accuracy on partial/cut-in boxes.
+private final class MonocularDepthFuser {
+    private var width: Int = 0
+    private var height: Int = 0
+    private var disparityGrid: [Float] = [] // row-major top-down normalized inverse-depth
+    private var anchorProducts: [Double] = [] // metricDistanceM * disparity
+    private(set) var scaleK: Double? = nil
+
+    var hasValidMap: Bool { !disparityGrid.isEmpty && width > 16 && height > 16 }
+    var isCalibrated: Bool { scaleK != nil }
+
+    func reset() {
+        disparityGrid.removeAll()
+        width = 0
+        height = 0
+        anchorProducts.removeAll()
+        scaleK = nil
+    }
+
+    func update(from observation: VNObservation) {
+        if let pbObs = observation as? VNPixelBufferObservation {
+            extract(from: pbObs.pixelBuffer)
+        } else if let fvObs = observation as? VNCoreMLFeatureValueObservation {
+            if let pb = fvObs.featureValue.imageBufferValue {
+                extract(from: pb)
+            } else if let arr = fvObs.featureValue.multiArrayValue {
+                extract(from: arr)
+            }
+        }
+    }
+
+    private func extract(from pb: CVPixelBuffer) {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+        let srcW = CVPixelBufferGetWidth(pb)
+        let srcH = CVPixelBufferGetHeight(pb)
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        guard srcW >= 32, srcH >= 32 else { return }
+
+        let targetW = 64
+        let targetH = 48
+        var grid = [Float](repeating: 0, count: targetW * targetH)
+        for ty in 0..<targetH {
+            let sy = min(srcH - 1, (ty * srcH) / targetH)
+            let rowPtr = base.advanced(by: sy * bpr)
+            for tx in 0..<targetW {
+                let sx = min(srcW - 1, (tx * srcW) / targetW)
+                let val: Float
+                switch fmt {
+                case kCVPixelFormatType_OneComponent32Float:
+                    val = rowPtr.assumingMemoryBound(to: Float.self)[sx]
+                case kCVPixelFormatType_OneComponent16Half:
+                    let bits = rowPtr.assumingMemoryBound(to: UInt16.self)[sx]
+                    val = float16BitsToFloat(bits)
+                case kCVPixelFormatType_OneComponent8:
+                    val = Float(rowPtr.assumingMemoryBound(to: UInt8.self)[sx]) / 255.0
+                default:
+                    // Fallback BGRA/ARGB grayscale luminance
+                    val = Float(rowPtr.assumingMemoryBound(to: UInt8.self)[sx * 4]) / 255.0
+                }
+                grid[ty * targetW + tx] = val.isFinite && val > 0 ? val : 0
+            }
+        }
+        self.width = targetW
+        self.height = targetH
+        self.disparityGrid = grid
+    }
+
+    private func extract(from arr: MLMultiArray) {
+        let shape = arr.shape.map { $0.intValue }
+        let srcH: Int
+        let srcW: Int
+        let hStride: Int
+        let wStride: Int
+        let strides = arr.strides.map { $0.intValue }
+        if shape.count == 2 {
+            srcH = shape[0]; srcW = shape[1]; hStride = strides[0]; wStride = strides[1]
+        } else if shape.count == 3 {
+            srcH = shape[1]; srcW = shape[2]; hStride = strides[1]; wStride = strides[2]
+        } else if shape.count == 4 {
+            srcH = shape[2]; srcW = shape[3]; hStride = strides[2]; wStride = strides[3]
+        } else {
+            return
+        }
+        guard srcW >= 32, srcH >= 32 else { return }
+
+        let targetW = 64
+        let targetH = 48
+        var grid = [Float](repeating: 0, count: targetW * targetH)
+        let isF32 = (arr.dataType == .float32)
+        let isF16 = (arr.dataType == .float16)
+        let f32Ptr = isF32 ? arr.dataPointer.assumingMemoryBound(to: Float32.self) : nil
+        let f16Ptr = isF16 ? arr.dataPointer.assumingMemoryBound(to: UInt16.self) : nil
+
+        for ty in 0..<targetH {
+            let sy = min(srcH - 1, (ty * srcH) / targetH)
+            for tx in 0..<targetW {
+                let sx = min(srcW - 1, (tx * srcW) / targetW)
+                let off = sy * hStride + sx * wStride
+                let val: Float
+                if let p = f32Ptr {
+                    val = p[off]
+                } else if let p = f16Ptr {
+                    val = float16BitsToFloat(p[off])
+                } else {
+                    val = arr[off].floatValue
+                }
+                grid[ty * targetW + tx] = val.isFinite && val > 0 ? val : 0
+            }
+        }
+        self.width = targetW
+        self.height = targetH
+        self.disparityGrid = grid
+    }
+
+    /// Samples a 5×5 grid inside the central 40% of a Vision box (origin bottom-left) and returns median disparity.
+    func sampleDisparity(in normBox: CGRect) -> Double? {
+        guard hasValidMap else { return nil }
+        let cx = normBox.midX
+        let cyTop = 1.0 - normBox.midY
+        let halfW = max(0.008, normBox.width * 0.20)
+        let halfH = max(0.008, normBox.height * 0.20)
+        var vals: [Double] = []
+        vals.reserveCapacity(25)
+        for iy in -2...2 {
+            let fy = max(0.0, min(0.999, cyTop + (CGFloat(iy) / 2.0) * halfH))
+            let gy = Int(fy * CGFloat(height))
+            for ix in -2...2 {
+                let fx = max(0.0, min(0.999, cx + (CGFloat(ix) / 2.0) * halfW))
+                let gx = Int(fx * CGFloat(width))
+                let v = Double(disparityGrid[gy * width + gx])
+                if v > 0.001 {
+                    vals.append(v)
+                }
+            }
+        }
+        guard vals.count >= 5 else { return nil }
+        vals.sort()
+        return vals[vals.count / 2]
+    }
+
+    func observeMetricAnchor(disparity: Double, metricDistanceM: Double) {
+        guard disparity > 0.005, metricDistanceM >= 3.0, metricDistanceM <= 75.0 else { return }
+        let product = metricDistanceM * disparity
+        guard product.isFinite, product > 0.01 else { return }
+        anchorProducts.append(product)
+        if anchorProducts.count > 24 {
+            anchorProducts.removeFirst()
+        }
+        if anchorProducts.count >= 5 {
+            var sorted = anchorProducts
+            sorted.sort()
+            let med = sorted[sorted.count / 2]
+            if let cur = scaleK {
+                scaleK = cur * 0.85 + med * 0.15
+            } else {
+                scaleK = med
+            }
+        }
+    }
+
+    func estimatedDistanceMeters(forDisparity d: Double) -> Double? {
+        guard let k = scaleK, d > 0.005 else { return nil }
+        let dist = k / d
+        guard dist.isFinite else { return nil }
+        return max(2.0, min(90.0, dist))
+    }
+}
+
+/// On-device Apple Neural Engine ADAS Vision Suite for LaneView Pro (v2.7.0 — iPhone 16 Pro / A18 Pro).
 /// - YOLO11s CoreML FP16+NMS: Multi-class Vehicles (`car`, `motorbike`, `truck`, `bus`, `bicycle`),
 ///   Traffic Lights (`Đỏ`, `Vàng`, `Xanh`), and `STOP` signs.
 /// - Two-Stage ByteTrack + 8-state 2D Kalman Filter: High-confidence + low-confidence occlusion recovery.
@@ -491,10 +680,12 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var lastFrameTimestamp: CFTimeInterval = 0
     private var lastSignTimestamp: CFTimeInterval = 0
     private var lastVnSignTimestamp: CFTimeInterval = 0
+    private var lastDepthTimestamp: CFTimeInterval = 0
     private var lastLaneTimestamp: CFTimeInterval = 0
 
     private let calibrator = AutoCameraCalibrator()
     private let laneDetector = LaneGeometryDetector()
+    private let depthFuser = MonocularDepthFuser()
     private weak var activeCaptureDevice: AVCaptureDevice?
     private weak var videoDataOutput: AVCaptureVideoDataOutput?
     private var currentVideoRotationAngle: CGFloat = 90
@@ -503,6 +694,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var coreMLModel: VNCoreMLModel?
     private var loadedVehicleModelName: String = "Vision"
     private var vnSignCoreMLModel: VNCoreMLModel?
+    private var depthCoreMLModel: VNCoreMLModel?
 
     // CoreMotion IMU Sensor Fusion (20Hz, ~0% battery)
     private let motionManager = CMMotionManager()
@@ -536,6 +728,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var estimatedMeters: Double
         var displayedMeters: Int
         var laneOffset: Int
+        var continuousLaneOffset: CGFloat
         var hits: Int
         var missed: Int
         var isBraking: Bool
@@ -546,6 +739,18 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
     private var trackedVehicles: [ByteTrackedVehicle] = []
     private var nextTrackId: Int = 1
+
+    private struct RawSignDetection {
+        let key: String
+        let kind: VnSignVisualKind
+        let label: String
+        let category: Int
+        let speedLimit: Int?
+        let trafficLightColor: String?
+        let box: CGRect
+        let confidence: Float
+    }
+    private var trackedSigns: [String: (sign: DetectedTrafficSign, hits: Int, lastSeen: Date)] = [:]
 
     // FCW, Traffic Light & VN Speed/Urban Sign temporal state
     private var smoothedCenterWidth: CGFloat = 0
@@ -589,7 +794,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var lastSpokenSignLimit: Int? = nil
     private var lastSpokenSignText: String? = nil
 
-    private let validVnLimits: Set<Int> = [30, 40, 50, 60, 70, 80, 90, 100, 120]
+    private let validVnLimits: Set<Int> = [20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
 
     private let carClassTokens: Set<String> = [
         "car", "automobile", "sedan", "suv", "van", "minivan", "taxi", "cab", "pickup",
@@ -644,6 +849,21 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 if let ml = try? MLModel(contentsOf: url, configuration: cfg),
                    let vn = try? VNCoreMLModel(for: ml) {
                     vnSignCoreMLModel = vn
+                    break
+                }
+            }
+        }
+        let depthCandidates = [
+            "DepthAnythingV2", "DepthAnythingV2SmallF16INT8", "DepthAnythingV2SmallF16",
+            "DepthAnythingV2SmallF32INT8", "depth_anything_v2"
+        ]
+        for name in depthCandidates {
+            if let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") {
+                let cfg = MLModelConfiguration()
+                cfg.computeUnits = .cpuAndNeuralEngine
+                if let ml = try? MLModel(contentsOf: url, configuration: cfg),
+                   let vn = try? VNCoreMLModel(for: ml) {
+                    depthCoreMLModel = vn
                     break
                 }
             }
@@ -736,6 +956,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             self.isRunning = false
             self.inferenceQueue.async {
                 self.trackedVehicles.removeAll()
+                self.trackedSigns.removeAll()
+                self.depthFuser.reset()
                 self.smoothedCenterWidth = 0
                 self.prevCenterWidth = 0
                 self.activeTrafficLight = nil
@@ -757,6 +979,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 $0.aiCameraActive = false
                 $0.aiStatusText = "AI Camera tắt"
                 $0.detectedVehicles = []
+                $0.detectedSigns = []
+                $0.neuralDepthActive = false
                 $0.fcwWarning = false
                 $0.leadVehicleBraking = false
                 $0.leadTtcSeconds = nil
@@ -853,7 +1077,12 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     private func configureSession() {
         captureSession.beginConfiguration()
-        captureSession.sessionPreset = .hd1280x720
+        // Use Full HD 1080p so small roadside traffic signs & OCR digits remain razor-sharp
+        if captureSession.canSetSessionPreset(.hd1920x1080) {
+            captureSession.sessionPreset = .hd1920x1080
+        } else {
+            captureSession.sessionPreset = .hd1280x720
+        }
 
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
               let input = try? AVCaptureDeviceInput(device: device),
@@ -960,9 +1189,13 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
 
         let hasVnSignModel = (vnSignCoreMLModel != nil)
-        let vnSignInterval: CFTimeInterval = (thermalState == .serious) ? 0.75 : 0.38
+        let vnSignInterval: CFTimeInterval = (thermalState == .serious) ? 0.75 : 0.36
         let runVnSignModel = hasVnSignModel && (thermalState != .critical) && ((now - lastVnSignTimestamp) >= vnSignInterval)
         if runVnSignModel { lastVnSignTimestamp = now }
+
+        let hasDepthModel = (depthCoreMLModel != nil)
+        let runDepthModel = hasDepthModel && (thermalState == .nominal || thermalState == .fair) && ((now - lastDepthTimestamp) >= 0.32)
+        if runDepthModel { lastDepthTimestamp = now }
 
         let signInterval: CFTimeInterval = (thermalState == .serious) ? 0.85 : 0.50
         let runSignOcr = (!hasVnSignModel) && (thermalState != .critical) && ((now - lastSignTimestamp) >= signInterval)
@@ -977,9 +1210,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var detectedTrafficLightBox: CGRect? = nil
         var detectedStopSign = false
         var detectedPedestrianHazard = false
-        var detectedVnSignAlert: String? = nil
-        var detectedVnSignCategory: Int = 0
-        var detectedVnSignConfidence: Float = 0
+        var rawSignDetections: [RawSignDetection] = []
+        var vnModelLightColor: String? = nil
 
         // 1A. CoreML YOLO26s / YOLO11s (Supports both NMS-wrapped VNRecognizedObjectObservation & End-to-End [1,N,6] tensors)
         if let mlModel = coreMLModel {
@@ -1011,21 +1243,34 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             stage1Requests.append(salReq)
         }
 
-        // 2A. Dedicated Vietnam QCVN 41:2019 Traffic Sign CoreML Model (~2.6 fps on Apple Neural Engine)
-        if runVnSignModel, let signModel = vnSignCoreMLModel {
-            let signReq = VNCoreMLRequest(model: signModel) { req, _ in
-                if let objs = req.results as? [VNRecognizedObjectObservation] {
-                    let parsed = self.extractVietnamTrafficSigns(objs)
-                    if let spd = parsed.speedLimit {
-                        recognizedLimit = spd
-                    }
-                    detectedVnSignAlert = parsed.alertText
-                    detectedVnSignCategory = parsed.category
-                    detectedVnSignConfidence = parsed.confidence
+        // 1D. Apple Depth Anything V2 Small CoreML (Neural Monocular Disparity, ~3 Hz when cool)
+        if runDepthModel, let depthModel = depthCoreMLModel {
+            let dReq = VNCoreMLRequest(model: depthModel) { req, _ in
+                if let firstObs = req.results?.first {
+                    self.depthFuser.update(from: firstObs)
                 }
             }
-            signReq.imageCropAndScaleOption = .scaleFill
-            stage1Requests.append(signReq)
+            dReq.imageCropAndScaleOption = .scaleFill
+            stage1Requests.append(dReq)
+        }
+
+        // 2A. SAHI-Lite 2-Tile Upper-Roadside Vietnam QCVN 41:2019 Sign Scanner (Right + Left/Center)
+        if runVnSignModel, let signModel = vnSignCoreMLModel {
+            let signTiles: [CGRect] = [
+                CGRect(x: 0.42, y: 0.28, width: 0.58, height: 0.70), // Right roadside primary
+                CGRect(x: 0.00, y: 0.28, width: 0.58, height: 0.70)  // Left median & overhead
+            ]
+            for tileROI in signTiles {
+                let signReq = VNCoreMLRequest(model: signModel) { req, _ in
+                    if let objs = req.results as? [VNRecognizedObjectObservation] {
+                        let parsed = self.extractVietnamTrafficSigns(objs, tileROI: tileROI)
+                        rawSignDetections.append(contentsOf: parsed)
+                    }
+                }
+                signReq.regionOfInterest = tileROI
+                signReq.imageCropAndScaleOption = .scaleFill
+                stage1Requests.append(signReq)
+            }
         }
 
         // 2B. Fallback Vision OCR for Vietnam Speed Signs (only when dedicated VnTrafficSign model is absent)
@@ -1046,6 +1291,69 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             try handler.perform(stage1Requests)
         } catch {
             return
+        }
+
+        // 2C. Deduplicate overlapping tile sign detections & run 1080p Crop-OCR verification on speed-limit signs
+        var mergedSigns: [RawSignDetection] = []
+        if !rawSignDetections.isEmpty {
+            let sortedSigns = rawSignDetections.sorted { $0.confidence > $1.confidence }
+            for cand in sortedSigns {
+                if let tl = cand.trafficLightColor {
+                    if vnModelLightColor == nil || cand.confidence >= 0.55 {
+                        vnModelLightColor = tl
+                    }
+                    continue
+                }
+                if mergedSigns.contains(where: { boxIoU($0.box, cand.box) >= 0.40 }) {
+                    continue
+                }
+                mergedSigns.append(cand)
+            }
+
+            // High-Res 1080p Crop-OCR verifies digits inside detected P.127 speed signs (prevents 50/60/80 confusion!)
+            var bestSpeed: (val: Int, conf: Float)? = nil
+            for idx in mergedSigns.indices {
+                var s = mergedSigns[idx]
+                if case .speedLimit(let yoloLimit) = s.kind {
+                    var finalLimit = yoloLimit
+                    if let ocrDigits = verifySpeedSignDigitsViaCropOCR(in: s.box, handler: handler) {
+                        finalLimit = ocrDigits
+                    }
+                    s = RawSignDetection(
+                        key: "speed_\(finalLimit)",
+                        kind: .speedLimit(finalLimit),
+                        label: "Tốc độ tối đa \(finalLimit) km/h",
+                        category: 2,
+                        speedLimit: finalLimit,
+                        trafficLightColor: nil,
+                        box: s.box,
+                        confidence: s.confidence
+                    )
+                    mergedSigns[idx] = s
+                    if bestSpeed == nil || s.confidence > bestSpeed!.conf {
+                        bestSpeed = (finalLimit, s.confidence)
+                    }
+                }
+            }
+            if let spd = bestSpeed {
+                recognizedLimit = spd.val
+            }
+        }
+
+        let detectedVnSignAlert: String?
+        let detectedVnSignCategory: Int
+        let detectedVnSignConfidence: Float
+        if let topAlertSign = mergedSigns
+            .filter({ $0.speedLimit == nil })
+            .sorted(by: { a, b in a.category != b.category ? a.category > b.category : a.confidence > b.confidence })
+            .first {
+            detectedVnSignAlert = topAlertSign.label
+            detectedVnSignCategory = topAlertSign.category
+            detectedVnSignConfidence = topAlertSign.confidence
+        } else {
+            detectedVnSignAlert = nil
+            detectedVnSignCategory = 0
+            detectedVnSignConfidence = 0
         }
 
         // 1B. Native Vision Fallback (when CoreML absent)
@@ -1170,23 +1478,74 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         let pedWarn = (pedestrianHits >= 2)
 
-        // 4. Traffic Light Color Classification + VN Urban Zone Sign (R.420 / R.421) + STOP Sign
+        // 4. Traffic Light Color Classification (fuses YOLO26 + VnTrafficSign Red/Green Light classes)
+        let fusedLightState: String?
         if let tlBox = detectedTrafficLightBox,
            let tlState = classifyTrafficLightColor(in: tlBox, pixelBuffer: pixelBuffer) {
-            if tlState == candidateTrafficLight && nowDate.timeIntervalSince(lastTrafficLightTime) <= 1.6 {
+            fusedLightState = tlState
+        } else {
+            fusedLightState = vnModelLightColor
+        }
+        if let tlState = fusedLightState {
+            if tlState == candidateTrafficLight && nowDate.timeIntervalSince(lastTrafficLightTime) <= 1.8 {
                 trafficLightCount += 1
             } else {
                 candidateTrafficLight = tlState
                 trafficLightCount = 1
             }
             lastTrafficLightTime = nowDate
-            if trafficLightCount >= 2 {
+            if trafficLightCount >= 2 || vnModelLightColor != nil {
                 activeTrafficLight = tlState
             }
-        } else if nowDate.timeIntervalSince(lastTrafficLightTime) > 1.8 {
+        } else if nowDate.timeIntervalSince(lastTrafficLightTime) > 2.2 {
             activeTrafficLight = nil
             trafficLightCount = 0
         }
+
+        // 4B. Temporal Sign Tracking for 3D Roadside Rendering (AdasRoadView) & PiP Overlays
+        if runVnSignModel {
+            for s in mergedSigns {
+                let side = s.box.midX >= 0.50 ? 1 : -1
+                let normDepth = max(0.14, min(0.84, 1.0 - CGFloat(s.box.height) * 5.2))
+                let signObj = DetectedTrafficSign(
+                    id: s.key,
+                    kind: s.kind,
+                    label: s.label,
+                    category: s.category,
+                    side: side,
+                    normalizedDepth: normDepth,
+                    visionBox: s.box
+                )
+                if var existing = trackedSigns[s.key] {
+                    existing.sign = signObj
+                    existing.hits = min(10, existing.hits + 1)
+                    existing.lastSeen = nowDate
+                    trackedSigns[s.key] = existing
+                } else {
+                    trackedSigns[s.key] = (signObj, s.confidence >= 0.72 ? 2 : 1, nowDate)
+                }
+            }
+        } else if detectedStopSign {
+            let stopObj = DetectedTrafficSign(
+                id: "stop",
+                kind: .stop,
+                label: "Biển STOP",
+                category: 2,
+                side: 1,
+                normalizedDepth: 0.35,
+                visionBox: CGRect(x: 0.72, y: 0.58, width: 0.12, height: 0.12)
+            )
+            trackedSigns["stop"] = (stopObj, 2, nowDate)
+        }
+        trackedSigns = trackedSigns.filter { nowDate.timeIntervalSince($0.value.lastSeen) <= 4.5 }
+        let activeRoadsideSigns: [DetectedTrafficSign] = trackedSigns.values
+            .filter { $0.hits >= 2 }
+            .sorted { a, b in
+                if a.sign.category != b.sign.category { return a.sign.category > b.sign.category }
+                return a.lastSeen > b.lastSeen
+            }
+            .prefix(3)
+            .map { $0.sign }
 
         if let vnAlert = detectedVnSignAlert {
             if vnAlert == candidateVnSignAlert && nowDate.timeIntervalSince(lastVnSignAlertTime) <= 2.6 {
@@ -1298,8 +1657,12 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             nextVoiceCueId += 1
         }
 
+        let neuralDepthReady = self.depthFuser.isCalibrated
+
         TelemetryStore.shared.update { snap in
             snap.detectedVehicles = stableVehicles
+            snap.detectedSigns = activeRoadsideSigns
+            snap.neuralDepthActive = neuralDepthReady
             snap.fcwWarning = fcw
             snap.leadVehicleBraking = leadBraking
             snap.leadTtcSeconds = leadTtcSec
@@ -1660,7 +2023,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return bestKind
     }
 
-    // MARK: - Stage 1C: Self-Calibrating Pinhole + Ground-Plane Distance Fusion
+    // MARK: - Stage 1C: Self-Calibrating Pinhole + Ground-Plane + Neural Depth Fusion
     private func estimateCalibratedDistanceMeters(
         box: CGRect,
         kind: DetectedVehicleType,
@@ -1671,7 +2034,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let (fNormX, fNormY) = calibrator.focalLengths(frameW: frameW, frameH: frameH)
         let widthDistM = (kind.realWidthMeters * fNormX) / max(0.025, Double(box.width))
 
-        var rawCamDistM = widthDistM
+        var geomDistM = widthDistM
         let compensatedHorizonY = max(0.28, min(0.74, calibrator.horizonY + imuPitchRad * fNormY * 0.55))
         let belowHorizon = compensatedHorizonY - Double(box.minY)
         if belowHorizon >= 0.016 && belowHorizon <= 0.48 {
@@ -1680,7 +2043,21 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 let groundWeight: Double = calibrator.isCalibrated
                     ? ((kind == .motorbike || kind == .bicycle) ? 0.42 : 0.30)
                     : 0.18
-                rawCamDistM = widthDistM * (1.0 - groundWeight) + groundDistM * groundWeight
+                geomDistM = widthDistM * (1.0 - groundWeight) + groundDistM * groundWeight
+            }
+        }
+
+        var rawCamDistM = geomDistM
+        let touchesEdge = (box.minX < 0.03 || box.maxX > 0.97)
+        if let disp = depthFuser.sampleDisparity(in: box) {
+            if !touchesEdge && box.width >= 0.06 && box.width <= 0.52 {
+                depthFuser.observeMetricAnchor(disparity: disp, metricDistanceM: geomDistM)
+            }
+            if let neuralDistM = depthFuser.estimatedDistanceMeters(forDisparity: disp) {
+                if neuralDistM >= geomDistM * 0.45 && neuralDistM <= geomDistM * 2.20 {
+                    let neuralW: Double = touchesEdge ? 0.68 : 0.42
+                    rawCamDistM = geomDistM * (1.0 - neuralW) + neuralDistM * neuralW
+                }
             }
         }
 
@@ -1778,7 +2155,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             guard trackedVehicles.count < 14 else { break }
             let estMeters = estimateCalibratedDistanceMeters(box: det.box, kind: det.kind, frameW: frameW, frameH: frameH, imuPitchRad: imuPitchRad)
             let normDepth = max(0.06, min(0.86, CGFloat(estMeters) / 72.0))
-            let lane = laneOffsetWithHysteresis(
+            let laneResult = laneOffsetWithHysteresis(
                 midX: det.box.midX,
                 estimatedBumperMeters: estMeters,
                 frameW: frameW,
@@ -1795,7 +2172,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 normalizedDepth: normDepth,
                 estimatedMeters: estMeters,
                 displayedMeters: max(2, min(90, Int(estMeters.rounded()))),
-                laneOffset: lane,
+                laneOffset: laneResult.discreteLane,
+                continuousLaneOffset: laneResult.continuousLane,
                 hits: 1,
                 missed: 0,
                 isBraking: false,
@@ -1852,6 +2230,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 DetectedVehicle(
                     id: tr.id,
                     laneOffset: tr.laneOffset,
+                    continuousLaneOffset: tr.continuousLaneOffset,
                     normalizedDepth: tr.normalizedDepth,
                     estimatedMeters: tr.displayedMeters,
                     visionBox: tr.kalman.rect,
@@ -1904,7 +2283,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             tr.displayedMeters = max(2, min(90, Int(tr.estimatedMeters.rounded())))
         }
         tr.normalizedDepth = tr.normalizedDepth * CGFloat(1.0 - distAlpha) + normDepth * CGFloat(distAlpha)
-        tr.laneOffset = laneOffsetWithHysteresis(
+        let laneResult = laneOffsetWithHysteresis(
             midX: smoothedBox.midX,
             estimatedBumperMeters: tr.estimatedMeters,
             frameW: frameW,
@@ -1912,6 +2291,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             previousLane: tr.laneOffset,
             lateralVelocityX: tr.kalman.vcx
         )
+        tr.laneOffset = laneResult.discreteLane
+        tr.continuousLaneOffset = tr.continuousLaneOffset * 0.72 + laneResult.continuousLane * 0.28
         tr.hits = min(60, tr.hits + 1)
         tr.missed = 0
 
@@ -1940,9 +2321,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         trackedVehicles[trackIndex] = tr
     }
 
-    /// Ego-lane corridor classifier with curve compensation + proactive cut-in detection.
-    /// Returns `0` ONLY when the vehicle is inside our forward ego lane (±1.60m) OR actively
-    /// merging/cutting into our lane (±1.95m with inward lateral velocity toward center).
+    /// Ego-lane & multi-lane corridor classifier with curve compensation + continuous lateral coordinate.
+    /// Returns both discrete lane (`-1`, `0`, `+1`) for FCW/braking logic and smooth `continuousLane` (in lane-widths).
     private func laneOffsetWithHysteresis(
         midX: CGFloat,
         estimatedBumperMeters: Double,
@@ -1950,7 +2330,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         frameH: Double,
         previousLane: Int?,
         lateralVelocityX: Double = 0.0
-    ) -> Int {
+    ) -> (discreteLane: Int, continuousLane: CGFloat) {
         let (fNormX, _) = calibrator.focalLengths(frameW: frameW, frameH: frameH)
         let camDistM = estimatedBumperMeters + VehicleProfileStore.shared.cameraToBumperMeters
 
@@ -1959,6 +2339,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let correctedMidX = Double(midX) - curveShiftX
 
         let lateralM = ((correctedMidX - 0.5) * camDistM) / max(0.35, fNormX)
+        let continuousLane = CGFloat(max(-1.65, min(1.65, lateralM / 3.35)))
 
         // Check if vehicle is actively cutting in toward our lane centerline
         let isCuttingInFromLeft = (lateralM < 0 && lateralVelocityX > 0.004)
@@ -1966,13 +2347,15 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let egoHalfWidth: Double = (isCuttingInFromLeft || isCuttingInFromRight) ? 1.92 : 1.60
         let exitHalfWidth: Double = 2.00 // hysteresis before releasing an ego-lane vehicle
 
+        let discrete: Int
         if previousLane == 0 {
-            if abs(lateralM) <= exitHalfWidth { return 0 }
-            return lateralM < 0 ? -1 : 1
+            if abs(lateralM) <= exitHalfWidth { discrete = 0 }
+            else { discrete = lateralM < 0 ? -1 : 1 }
         } else {
-            if abs(lateralM) <= egoHalfWidth { return 0 }
-            return lateralM < 0 ? -1 : 1
+            if abs(lateralM) <= egoHalfWidth { discrete = 0 }
+            else { discrete = lateralM < 0 ? -1 : 1 }
         }
+        return (discrete, continuousLane)
     }
 
     private func boxIoU(_ a: CGRect, _ b: CGRect) -> CGFloat {
@@ -1984,19 +2367,23 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return interArea / unionArea
     }
 
-    /// Ego-lane-only filter: ignores side-lane traffic and emits only the closest 1–2 vehicles
-    /// in our driving lane (or immediately when a side vehicle cuts into our lane).
+    /// Multi-lane vehicle filter: keeps up to 2 closest vehicles per lane (-1 left, 0 ego, +1 right), max 6 total,
+    /// deduplicating overlapping vehicles closer than 6m inside the *same* lane.
     private func deduplicateByLane(_ items: [DetectedVehicle]) -> [DetectedVehicle] {
-        let egoOnly = items
-            .filter { $0.laneOffset == 0 }
-            .sorted { $0.estimatedMeters < $1.estimatedMeters }
         var kept: [DetectedVehicle] = []
-        for v in egoOnly {
-            if kept.count < 2 && !kept.contains(where: { abs($0.estimatedMeters - v.estimatedMeters) < 8 }) {
-                kept.append(v)
+        for lane in [0, -1, 1] {
+            let laneItems = items
+                .filter { $0.laneOffset == lane }
+                .sorted { $0.estimatedMeters < $1.estimatedMeters }
+            var laneKept: [DetectedVehicle] = []
+            for v in laneItems {
+                if laneKept.count < 2 && !laneKept.contains(where: { abs($0.estimatedMeters - v.estimatedMeters) < 6 }) {
+                    laneKept.append(v)
+                }
             }
+            kept.append(contentsOf: laneKept)
         }
-        return kept
+        return kept.sorted { $0.estimatedMeters < $1.estimatedMeters }
     }
 
     // MARK: - Lead-Vehicle Rear Brake Light Detector (ROI-only, red-car-safe adaptive contrast)
@@ -2082,188 +2469,320 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return (leftLit && rightLit) || (chmslLit && (leftLit || rightLit))
     }
 
-    // MARK: - Stage 2A: Dedicated Vietnam QCVN 41:2019 Traffic Sign CoreML Parser
-    private func extractVietnamTrafficSigns(_ observations: [VNRecognizedObjectObservation]) -> (
-        speedLimit: Int?,
-        alertText: String?,
-        category: Int,
-        confidence: Float
-    ) {
-        var bestSpeed: (val: Int, conf: Float)? = nil
-        var bestAlert: (text: String, cat: Int, conf: Float)? = nil
-
+    // MARK: - Stage 2A: Dedicated Vietnam QCVN 41:2019 Traffic Sign CoreML Parser (All 82 Classes + SAHI-Lite Tile Mapping)
+    private func extractVietnamTrafficSigns(_ observations: [VNRecognizedObjectObservation], tileROI: CGRect) -> [RawSignDetection] {
+        var detections: [RawSignDetection] = []
         for obs in observations {
-            guard obs.confidence >= 0.45, let rawLabel = obs.labels.first?.identifier else { continue }
-            let b = obs.boundingBox
+            guard obs.confidence >= 0.40, let rawLabel = obs.labels.first?.identifier else { continue }
+            let localBox = obs.boundingBox
+            // Map tile-normalized box back into full-frame Vision normalized [0..1] coordinates
+            let fullBox = CGRect(
+                x: tileROI.origin.x + localBox.origin.x * tileROI.width,
+                y: tileROI.origin.y + localBox.origin.y * tileROI.height,
+                width: localBox.width * tileROI.width,
+                height: localBox.height * tileROI.height
+            )
             // Ignore tiny background specks or bottom hood reflections
-            guard b.width >= 0.018 && b.height >= 0.018 && b.midY >= 0.25 else { continue }
+            guard fullBox.width >= 0.015 && fullBox.height >= 0.015 && fullBox.midY >= 0.25 else { continue }
 
             let mapped = mapVietnamSignLabel(rawLabel)
-            if let spd = mapped.speedLimit {
-                if bestSpeed == nil || obs.confidence > bestSpeed!.conf {
-                    bestSpeed = (spd, obs.confidence)
-                }
+            if let tlColor = mapped.trafficLightColor {
+                detections.append(RawSignDetection(
+                    key: "tl_\(tlColor)",
+                    kind: .trafficLightAhead,
+                    label: "Đèn \(tlColor)",
+                    category: tlColor == "Đỏ" ? 2 : 0,
+                    speedLimit: nil,
+                    trafficLightColor: tlColor,
+                    box: fullBox,
+                    confidence: obs.confidence
+                ))
+                continue
             }
-            if let txt = mapped.label {
-                // Prioritize prohibition (2) > warning (1) > mandatory/info (0), then confidence
-                if let cur = bestAlert {
-                    if mapped.category > cur.cat || (mapped.category == cur.cat && obs.confidence > cur.conf) {
-                        bestAlert = (txt, mapped.category, obs.confidence)
-                    }
-                } else {
-                    bestAlert = (txt, mapped.category, obs.confidence)
+            if let spd = mapped.speedLimit {
+                detections.append(RawSignDetection(
+                    key: "speed_\(spd)",
+                    kind: .speedLimit(spd),
+                    label: "Tốc độ tối đa \(spd) km/h",
+                    category: 2,
+                    speedLimit: spd,
+                    trafficLightColor: nil,
+                    box: fullBox,
+                    confidence: obs.confidence
+                ))
+            } else if let txt = mapped.label, let vKind = mapped.visualKind {
+                detections.append(RawSignDetection(
+                    key: txt.lowercased().replacingOccurrences(of: " ", with: "_"),
+                    kind: vKind,
+                    label: txt,
+                    category: mapped.category,
+                    speedLimit: nil,
+                    trafficLightColor: nil,
+                    box: fullBox,
+                    confidence: obs.confidence
+                ))
+            }
+        }
+        return detections
+    }
+
+    /// Fast tight OCR verification on a detected P.127 speed-limit sign crop at full 1080p resolution.
+    /// Prevents YOLO class confusion between visually similar digits (e.g., 50 vs 60 vs 80 km/h).
+    private func verifySpeedSignDigitsViaCropOCR(in signBox: CGRect, handler: VNImageRequestHandler) -> Int? {
+        guard signBox.width >= 0.022 && signBox.height >= 0.022 else { return nil }
+        let roi = paddedROI(for: signBox)
+        var verified: Int? = nil
+        let ocr = VNRecognizeTextRequest { req, _ in
+            guard let obs = req.results as? [VNRecognizedTextObservation] else { return }
+            for o in obs {
+                guard let cand = o.topCandidates(1).first, cand.confidence >= 0.45 else { continue }
+                let digits = cand.string.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+                if (digits.count == 2 || digits.count == 3),
+                   let num = Int(digits),
+                   self.validVnLimits.contains(num) {
+                    verified = num
+                    return
                 }
             }
         }
-        return (bestSpeed?.val, bestAlert?.text, bestAlert?.cat ?? 0, bestAlert?.conf ?? 0)
+        ocr.recognitionLevel = .accurate
+        ocr.usesLanguageCorrection = false
+        ocr.regionOfInterest = roi
+        try? handler.perform([ocr])
+        return verified
     }
 
-    /// Universal parser for QCVN 41:2019 codes (P.127, W.224, R.420...), Vietnamese & English class labels.
+    /// Universal parser covering ALL 82 classes of `star092304/traffic-sign-detection-vietnam-yolo` (`data.yaml`)
+    /// plus standard QCVN 41:2019 codes (`P.127`, `W.224`, `R.420`, ...) and Vietnamese/English names.
     /// Category: 2 = Prohibition/STOP (Red), 1 = Warning (Amber), 0 = Mandatory/Indication (Blue).
-    private func mapVietnamSignLabel(_ raw: String) -> (speedLimit: Int?, label: String?, category: Int) {
+    private func mapVietnamSignLabel(_ raw: String) -> (
+        speedLimit: Int?,
+        label: String?,
+        category: Int,
+        visualKind: VnSignVisualKind?,
+        trafficLightColor: String?
+    ) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return (nil, nil, 0) }
+        guard !trimmed.isEmpty else { return (nil, nil, 0, nil, nil) }
         let lower = trimmed.lowercased()
         let norm = lower
             .replacingOccurrences(of: "_", with: " ")
             .replacingOccurrences(of: "-", with: " ")
             .replacingOccurrences(of: "*", with: " ")
+            .replacingOccurrences(of: "&", with: " and ")
 
-        // 1. End of speed limit (DP.134)
-        if norm.contains("dp.134") || norm.contains("dp134") || norm.contains("end speed") || norm.contains("het gioi han toc do") || norm.contains("hết giới hạn tốc độ") {
-            return (nil, "Hết giới hạn tốc độ", 0)
+        // 0. Traffic Light classes inside VnTrafficSign dataset (classes 54, 55)
+        if norm == "red light" || norm.contains("den do") || norm.contains("đèn đỏ") {
+            return (nil, "Đèn Đỏ", 2, .trafficLightAhead, "Đỏ")
+        }
+        if norm == "green light" || norm.contains("den xanh") || norm.contains("đèn xanh") {
+            return (nil, "Đèn Xanh", 0, .trafficLightAhead, "Xanh")
         }
 
-        // 2. Speed Limit signs (P.127*50, speed_limit_60, max_speed_80, Tốc độ tối đa 50...)
-        let isSpeedToken = norm.contains("p.127") || norm.contains("p127") || norm.contains("speed") || norm.contains("toc do") || norm.contains("tốc độ") || norm.contains("limit") || norm.contains("km/h") || norm.contains("max")
+        // 1. Check END signs FIRST so "End of 50km/h speed limit" (class 78) isn't misread as "50 km/h"!
+        if norm.contains("dp.134") || norm.contains("dp134") || norm.contains("end of") && norm.contains("speed") || norm.contains("end speed") || norm.contains("het gioi han toc do") || norm.contains("hết giới hạn tốc độ") {
+            return (nil, "Hết giới hạn tốc độ", 0, .endSpeedLimit, nil)
+        }
+        if norm.contains("dp.135") || norm.contains("dp135") || norm.contains("end of all prohibition") || norm.contains("hết mọi lệnh cấm") {
+            return (nil, "Hết mọi lệnh cấm", 0, .endAllProhibition, nil)
+        }
+        if norm.contains("dp.133") || norm.contains("dp133") || norm.contains("end overtaking") || norm.contains("hết cấm vượt") {
+            return (nil, "Hết cấm vượt", 0, .endAllProhibition, nil)
+        }
+
+        // 2. Speed Limit signs (classes 2, 12, 39, 40, 41, 57..63 + P.127*XX)
+        let isSpeedToken = norm.contains("p.127") || norm.contains("p127") || norm.contains("speed limit") || norm.contains("toc do") || norm.contains("tốc độ") || norm.contains("max speed") || norm.contains("km/h") || norm.contains("km h")
         if isSpeedToken {
             let digitParts = norm.components(separatedBy: CharacterSet.decimalDigits.inverted).filter { !$0.isEmpty }
-            for part in digitParts.reversed() {
+            for part in digitParts {
                 if let num = Int(part), validVnLimits.contains(num) {
-                    return (num, nil, 2)
+                    return (num, "Tốc độ tối đa \(num) km/h", 2, .speedLimit(num), nil)
                 }
             }
         }
 
         // 3. Prohibition & STOP signs (Category 2 - Red)
         if norm.contains("r.122") || norm.contains("r122") || norm == "stop" || norm.contains("stop sign") || norm.contains("dừng lại") {
-            return (nil, "Biển STOP", 2)
+            return (nil, "Biển STOP", 2, .stop, nil)
         }
         if norm.contains("p.102") || norm.contains("p102") || norm.contains("no entry") || norm.contains("ngược chiều") || norm.contains("nguoc chieu") {
-            return (nil, "Cấm đi ngược chiều", 2)
+            return (nil, "Cấm đi ngược chiều", 2, .noEntry, nil)
         }
         if norm.contains("p.125") || norm.contains("p125") || norm.contains("no overtaking") || norm.contains("cấm vượt") || norm.contains("cam vuot") {
-            return (nil, "Cấm vượt", 2)
+            return (nil, "Cấm vượt", 2, .noOvertaking, nil)
         }
         if norm.contains("p.126") || norm.contains("p126") {
-            return (nil, "Cấm xe tải vượt", 2)
+            return (nil, "Cấm xe tải vượt", 2, .noOvertaking, nil)
+        }
+        if norm.contains("no u turn and") && norm.contains("left") {
+            return (nil, norm.contains("car") ? "Cấm ô tô quay đầu & rẽ trái" : "Cấm quay đầu & rẽ trái", 2, .noUTurn, nil)
+        }
+        if norm.contains("no u turn and") && norm.contains("right") {
+            return (nil, "Cấm quay đầu & rẽ phải", 2, .noUTurn, nil)
+        }
+        if norm.contains("no left or right") {
+            return (nil, "Cấm rẽ trái & phải", 2, .noLeftTurn, nil)
+        }
+        if norm.contains("no straight and right") {
+            return (nil, "Cấm đi thẳng & rẽ phải", 2, .noRightTurn, nil)
+        }
+        if norm.contains("no motobike left") || norm.contains("no motorbike left") {
+            return (nil, "Cấm xe máy rẽ trái", 2, .noMoto, nil)
+        }
+        if norm.contains("no left turn for cars") {
+            return (nil, "Cấm ô tô rẽ trái", 2, .noLeftTurn, nil)
         }
         if norm.contains("p.123a") || norm.contains("p123a") || norm.contains("no left") || norm.contains("cấm rẽ trái") || norm.contains("cam re trai") {
-            return (nil, "Cấm rẽ trái", 2)
+            return (nil, "Cấm rẽ trái", 2, .noLeftTurn, nil)
         }
         if norm.contains("p.123b") || norm.contains("p123b") || norm.contains("no right") || norm.contains("cấm rẽ phải") || norm.contains("cam re phai") {
-            return (nil, "Cấm rẽ phải", 2)
+            return (nil, "Cấm rẽ phải", 2, .noRightTurn, nil)
         }
-        if norm.contains("p.124") || norm.contains("p124") || norm.contains("no u turn") || norm.contains("u-turn") || norm.contains("quay đầu") || norm.contains("quay dau") {
-            return (nil, "Cấm quay đầu", 2)
+        if norm.contains("p.124") || norm.contains("p124") || norm.contains("no u turn") || norm.contains("u turn") && norm.contains("no") || norm.contains("quay đầu") || norm.contains("quay dau") {
+            return (nil, norm.contains("car") ? "Cấm ô tô quay đầu" : "Cấm quay đầu", 2, .noUTurn, nil)
         }
-        if norm.contains("p.103") || norm.contains("p103") || norm.contains("no car") || norm.contains("cấm ô tô") || norm.contains("cam o to") {
-            return (nil, "Cấm ô tô", 2)
-        }
-        if norm.contains("p.104") || norm.contains("p104") || norm.contains("no motor") || norm.contains("cấm xe máy") {
-            return (nil, "Cấm xe máy", 2)
+        if norm.contains("no trucks and bus") || norm.contains("p.107") || norm.contains("p107") {
+            return (nil, "Cấm xe tải & xe khách", 2, .noTruck, nil)
         }
         if norm.contains("p.106") || norm.contains("p106") || norm.contains("no truck") || norm.contains("cấm xe tải") {
-            return (nil, "Cấm xe tải", 2)
+            return (nil, "Cấm xe tải", 2, .noTruck, nil)
         }
-        if norm.contains("p.107") || norm.contains("p107") {
-            return (nil, "Cấm xe khách & tải", 2)
+        if norm.contains("no bus") {
+            return (nil, "Cấm xe khách", 2, .noTruck, nil)
+        }
+        if norm.contains("p.103") || norm.contains("p103") || norm.contains("no car") || norm.contains("cấm ô tô") || norm.contains("cam o to") {
+            return (nil, "Cấm ô tô", 2, .noCars, nil)
+        }
+        if norm.contains("no two or three") {
+            return (nil, "Cấm xe 2-3 bánh", 2, .noMoto, nil)
+        }
+        if norm.contains("p.104") || norm.contains("p104") || norm.contains("no moto") || norm.contains("no motor") || norm.contains("cấm xe máy") {
+            return (nil, "Cấm xe máy", 2, .noMoto, nil)
         }
         if norm.contains("p.130") || norm.contains("p130") || norm.contains("no stopping") || norm.contains("cấm dừng") {
-            return (nil, "Cấm dừng & đỗ xe", 2)
+            return (nil, "Cấm dừng & đỗ xe", 2, .noStopping, nil)
+        }
+        if norm.contains("no parking on odd") {
+            return (nil, "Cấm đỗ ngày lẻ", 2, .noParking, nil)
+        }
+        if norm.contains("no parking on even") {
+            return (nil, "Cấm đỗ ngày chẵn", 2, .noParking, nil)
         }
         if norm.contains("p.131") || norm.contains("p131") || norm.contains("no parking") || norm.contains("cấm đỗ") {
-            return (nil, "Cấm đỗ xe", 2)
+            return (nil, "Cấm đỗ xe", 2, .noParking, nil)
         }
         if norm.contains("p.128") || norm.contains("p128") || norm.contains("no horn") || norm.contains("cấm bóp còi") {
-            return (nil, "Cấm bóp còi", 2)
+            return (nil, "Cấm bóp còi", 2, .noHorn, nil)
+        }
+        if norm.contains("height limit") || norm.contains("low clearance") {
+            return (nil, "Giới hạn chiều cao", 2, .genericProhibition, nil)
         }
 
         // 4. Warning signs (Category 1 - Amber)
-        if norm.contains("w.224") || norm.contains("w224") || norm.contains("pedestrian") || norm.contains("người đi bộ") {
-            return (nil, "Người đi bộ cắt ngang", 1)
+        if norm.contains("w.224") || norm.contains("w224") || norm.contains("pedestrian crossing") || norm.contains("pedestrian lane") || norm.contains("người đi bộ") {
+            return (nil, "Người đi bộ cắt ngang", 1, .pedestrianWarning, nil)
         }
         if norm.contains("w.225") || norm.contains("w225") || norm.contains("children") || norm.contains("school") || norm.contains("trẻ em") {
-            return (nil, "Chú ý trẻ em", 1)
+            return (nil, "Chú ý trẻ em", 1, .childrenWarning, nil)
         }
-        if norm.contains("w.201") || norm.contains("w201") || norm.contains("w.202") || norm.contains("w202") || norm.contains("curve") || norm.contains("ngoặt") {
-            return (nil, "Chỗ ngoặt nguy hiểm", 1)
+        if norm.contains("double curve") || norm.contains("sharp left") || norm.contains("sharp right") || norm.contains("w.201") || norm.contains("w201") || norm.contains("w.202") || norm.contains("w202") || norm.contains("curve") || norm.contains("ngoặt") {
+            return (nil, "Chỗ ngoặt nguy hiểm", 1, .curveWarning, nil)
+        }
+        if norm.contains("narrow bridge") {
+            return (nil, "Cầu hẹp", 1, .genericWarning, nil)
         }
         if norm.contains("w.203") || norm.contains("w203") || norm.contains("narrow") || norm.contains("thu hẹp") {
-            return (nil, "Đường thu hẹp", 1)
+            return (nil, "Đường thu hẹp", 1, .genericWarning, nil)
         }
-        if norm.contains("w.205") || norm.contains("w205") || norm.contains("w.207") || norm.contains("w207") || norm.contains("intersection") || norm.contains("giao nhau") {
-            return (nil, "Đường giao nhau", 1)
+        if norm.contains("intersection with a priority") || norm.contains("w.208") || norm.contains("w208") || norm.contains("yield") || norm.contains("nhường đường") {
+            return (nil, "Giao đường ưu tiên", 1, .genericWarning, nil)
         }
-        if norm.contains("w.208") || norm.contains("w208") || norm.contains("yield") || norm.contains("nhường đường") {
-            return (nil, "Giao đường ưu tiên", 1)
+        if norm.contains("intersection") || norm.contains("w.205") || norm.contains("w205") || norm.contains("w.207") || norm.contains("w207") || norm.contains("giao nhau") {
+            return (nil, "Đường giao nhau", 1, .genericWarning, nil)
         }
-        if norm.contains("w.209") || norm.contains("w209") || norm.contains("traffic signal") || norm.contains("tín hiệu đèn") {
-            return (nil, "Phía trước có đèn giao thông", 1)
+        if norm.contains("traffic light ahead") || norm.contains("w.209") || norm.contains("w209") || norm.contains("traffic signal") || norm.contains("tín hiệu đèn") {
+            return (nil, "Phía trước có đèn giao thông", 1, .trafficLightAhead, nil)
         }
-        if norm.contains("w.210") || norm.contains("w210") || norm.contains("w.211") || norm.contains("railway") || norm.contains("đường sắt") {
-            return (nil, "Giao đường sắt", 1)
+        if norm.contains("level crossing") || norm.contains("w.210") || norm.contains("w210") || norm.contains("w.211") || norm.contains("railway") || norm.contains("đường sắt") {
+            return (nil, "Giao đường sắt", 1, .genericWarning, nil)
         }
-        if norm.contains("w.227") || norm.contains("w227") || norm.contains("construction") || norm.contains("road work") || norm.contains("công trường") {
-            return (nil, "Công trường phía trước", 1)
+        if norm.contains("road work") || norm.contains("w.227") || norm.contains("w227") || norm.contains("construction") || norm.contains("công trường") {
+            return (nil, "Công trường phía trước", 1, .roadWork, nil)
         }
-        if norm.contains("w.221") || norm.contains("w221") || norm.contains("bump") || norm.contains("gồ giảm tốc") || norm.contains("không bằng phẳng") {
-            return (nil, "Đường gồ ghề / Gờ giảm tốc", 1)
+        if norm.contains("speed bump") || norm.contains("uneven road") || norm.contains("w.221") || norm.contains("w221") || norm.contains("bump") || norm.contains("gồ giảm tốc") || norm.contains("không bằng phẳng") {
+            return (nil, "Gờ giảm tốc / Đường gồ ghề", 1, .speedBump, nil)
         }
-        if norm.contains("w.219") || norm.contains("w.220") || norm.contains("slope") || norm.contains("steep") || norm.contains("dốc") {
-            return (nil, "Đường dốc nguy hiểm", 1)
+        if norm.contains("steep") || norm.contains("w.219") || norm.contains("w.220") || norm.contains("slope") || norm.contains("dốc") {
+            return (nil, "Đường dốc nguy hiểm", 1, .genericWarning, nil)
         }
-        if norm.contains("w.245") || norm.contains("w245") || norm.contains("slow") || norm.contains("đi chậm") {
-            return (nil, "Đi chậm", 1)
+        if norm.contains("slippery") {
+            return (nil, "Đường trơn trượt", 1, .genericWarning, nil)
+        }
+        if norm.contains("obstacle") {
+            return (nil, "Chướng ngại vật phía trước", 1, .genericWarning, nil)
+        }
+        if norm.contains("accident area") {
+            return (nil, "Đoạn đường hay xảy ra tai nạn", 1, .genericWarning, nil)
+        }
+        if norm.contains("danger") {
+            return (nil, "Nguy hiểm khác", 1, .genericWarning, nil)
+        }
+        if norm.contains("w.245") || norm.contains("w245") || norm.contains("slow down") || norm.contains("đi chậm") {
+            return (nil, "Đi chậm", 1, .genericWarning, nil)
         }
 
-        // 5. Mandatory & Indication signs (Category 0 - Blue)
-        if norm.contains("r.420") || norm.contains("r420") || norm.contains("khu đông dân cư") || norm.contains("urban") {
+        // 5. Mandatory & Indication signs (Category 0 - Blue) — including exact dataset names!
+        if norm.contains("sparsely populated") || norm.contains("r.421") || norm.contains("r421") || norm.contains("hết khu đông dân cư") {
+            return (nil, "Hết khu đông dân cư", 0, .urbanEnd, nil)
+        }
+        if norm.contains("residential area") || norm.contains("r.420") || norm.contains("r420") || norm.contains("khu đông dân cư") || norm.contains("urban") {
             if norm.contains("hết") || norm.contains("end") || norm.contains("421") {
-                return (nil, "Hết khu đông dân cư", 0)
+                return (nil, "Hết khu đông dân cư", 0, .urbanEnd, nil)
             }
-            return (nil, "Khu đông dân cư", 0)
+            return (nil, "Khu đông dân cư", 0, .urbanStart, nil)
         }
-        if norm.contains("r.421") || norm.contains("r421") || norm.contains("hết khu đông dân cư") {
-            return (nil, "Hết khu đông dân cư", 0)
-        }
-        if norm.contains("dp.133") || norm.contains("dp133") || norm.contains("end overtaking") || norm.contains("hết cấm vượt") {
-            return (nil, "Hết cấm vượt", 0)
-        }
-        if norm.contains("dp.135") || norm.contains("dp135") || norm.contains("hết mọi lệnh cấm") {
-            return (nil, "Hết mọi lệnh cấm", 0)
+        if norm.contains("surveillance camera") {
+            return (nil, "Đường có camera giám sát", 0, .cameraZone, nil)
         }
         if norm.contains("r.303") || norm.contains("r303") || norm.contains("roundabout") || norm.contains("vòng xuyến") {
-            return (nil, "Vòng xuyến phía trước", 0)
+            return (nil, "Vòng xuyến phía trước", 0, .roundabout, nil)
         }
         if norm.contains("r.407") || norm.contains("r407") || norm.contains("one way") || norm.contains("một chiều") {
-            return (nil, "Đường một chiều", 0)
+            return (nil, "Đường một chiều", 0, .genericInfo, nil)
         }
-        if norm.contains("r.301") || norm.contains("r301") || norm.contains("keep right") || norm.contains("r.302") {
-            return (nil, "Hướng đi phải theo", 0)
+        if norm.contains("u turn area") {
+            return (nil, "Nơi quay đầu xe", 0, .genericInfo, nil)
+        }
+        if norm.contains("dual carriageway") {
+            return (nil, "Đường đôi", 0, .genericInfo, nil)
+        }
+        if norm.contains("lane allocation") {
+            return (nil, "Phân làn đường", 0, .genericInfo, nil)
+        }
+        if norm.contains("turn right only") || norm.contains("turn right") || norm.contains("turn left") || norm.contains("keep left") || norm.contains("r.301") || norm.contains("r301") || norm.contains("r.302") {
+            return (nil, "Hướng đi phải theo", 0, .genericInfo, nil)
+        }
+        if norm == "parking" {
+            return (nil, "Nơi đỗ xe", 0, .genericInfo, nil)
+        }
+        if norm.contains("bus stop") {
+            return (nil, "Trạm xe buýt", 0, .genericInfo, nil)
+        }
+        if norm.contains("hospital") {
+            return (nil, "Bệnh viện phía trước", 0, .genericInfo, nil)
         }
         if norm.contains("i.423") || norm.contains("i423") {
-            return (nil, "Đường người đi bộ", 0)
+            return (nil, "Đường người đi bộ", 0, .pedestrianWarning, nil)
         }
 
-        // Fallback: infer category from QCVN prefix if human-readable Vietnamese/English text exists
+        // Fallback: infer category from QCVN prefix
         if lower.hasPrefix("p.") || lower.hasPrefix("cấm") {
-            return (nil, trimmed.count <= 28 ? trimmed : "Biển cấm phía trước", 2)
+            return (nil, trimmed.count <= 28 ? trimmed : "Biển cấm phía trước", 2, .genericProhibition, nil)
         }
         if lower.hasPrefix("w.") || lower.hasPrefix("cảnh báo") {
-            return (nil, trimmed.count <= 28 ? trimmed : "Cảnh báo phía trước", 1)
+            return (nil, trimmed.count <= 28 ? trimmed : "Cảnh báo phía trước", 1, .genericWarning, nil)
         }
-        return (nil, nil, 0)
+        return (nil, nil, 0, nil, nil)
     }
 
     // MARK: - Traffic Light Color & Vietnam QCVN 41:2019 Sign Detectors

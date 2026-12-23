@@ -1,4 +1,4 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ v2.6.1 YOLO26s)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v2.7.0 YOLO26s + DepthV2)
 
 on:
   workflow_dispatch:
@@ -32,12 +32,12 @@ jobs:
           rm -rf ./* ./.[!.]* 2>/dev/null || true
           git clone --branch main --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
 
-      - name: Restore Cached CoreML Models (YOLO26s + VnTrafficSign)
+      - name: Restore Cached CoreML Models (YOLO26s + VnTrafficSign + DepthAnythingV2)
         id: coreml-cache
         uses: actions/cache@v4
         with:
           path: compiled_models
-          key: coreml-yolo26s-vnsign-v2
+          key: coreml-yolo26s-vnsign-depth-v3
 
       - name: Setup Python 3.11 for CoreML Export
         if: steps.coreml-cache.outputs.cache-hit != 'true'
@@ -185,6 +185,38 @@ jobs:
               fi
             fi
           done
+
+          # 3. Apple Official Depth Anything V2 Small (FP16+INT8) for Neural Metric Depth Fusion
+          python3 - << 'PY'
+          import os, signal
+          class DownloadTimeout(Exception):
+              pass
+          def handler(signum, frame):
+              raise DownloadTimeout("DepthAnythingV2 download exceeded 180s")
+          signal.signal(signal.SIGALRM, handler)
+          try:
+              from huggingface_hub import snapshot_download
+              print("Downloading Apple coreml-depth-anything-v2-small (DepthAnythingV2SmallF16INT8.mlpackage)...")
+              signal.alarm(180)
+              snapshot_download(
+                  repo_id="apple/coreml-depth-anything-v2-small",
+                  allow_patterns=["DepthAnythingV2SmallF16INT8.mlpackage/*"],
+                  local_dir="depth_weights"
+              )
+              signal.alarm(0)
+              print("SUCCESS downloaded DepthAnythingV2SmallF16INT8.mlpackage")
+          except Exception as e:
+              signal.alarm(0)
+              print(f"DepthAnythingV2 download skipped (non-fatal): {e}")
+          PY
+
+          if [ -d "depth_weights/DepthAnythingV2SmallF16INT8.mlpackage" ]; then
+            xcrun coremlcompiler compile "depth_weights/DepthAnythingV2SmallF16INT8.mlpackage" compiled_models/
+            if [ -d "compiled_models/DepthAnythingV2SmallF16INT8.mlmodelc" ]; then
+              mv "compiled_models/DepthAnythingV2SmallF16INT8.mlmodelc" compiled_models/DepthAnythingV2.mlmodelc
+              echo "SUCCESS: Compiled DepthAnythingV2.mlmodelc (Apple Neural Engine)"
+            fi
+          fi
           set -e
 
           if [ ! -d "compiled_models/YOLO26s.mlmodelc" ] && [ ! -d "compiled_models/YOLO26n.mlmodelc" ] && [ ! -d "compiled_models/YOLO11s.mlmodelc" ] && [ ! -d "compiled_models/YOLOv8n.mlmodelc" ]; then
@@ -225,32 +257,37 @@ jobs:
             cp -R "compiled_models/VnTrafficSign.mlmodelc" "build/Build/Products/Release-iphoneos/LaneViewPro.app/VnTrafficSign.mlmodelc"
           fi
 
+          if [ -d "compiled_models/DepthAnythingV2.mlmodelc" ]; then
+            echo "Embedding DepthAnythingV2.mlmodelc into LaneViewPro.app..."
+            cp -R "compiled_models/DepthAnythingV2.mlmodelc" "build/Build/Products/Release-iphoneos/LaneViewPro.app/DepthAnythingV2.mlmodelc"
+          fi
+
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry LaneView-iPhone16Pro-v2.6.1-Sideload.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v2.7.0-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry LaneView-iPhone16Pro-v2.6.1-CarPlayCert.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v2.7.0-CarPlayCert.ipa Payload
 
-          ls -lh LaneView-iPhone16Pro-v2.6.1-*.ipa
+          ls -lh LaneView-iPhone16Pro-v2.7.0-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v2.6.1-IPAs
-          path: LaneView-iPhone16Pro-v2.6.1-*.ipa
+          name: LaneView-iPhone16Pro-v2.7.0-IPAs
+          path: LaneView-iPhone16Pro-v2.7.0-*.ipa
           retention-days: 30
 
       - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.6.1-iphone16pro
-          name: "LaneView iPhone 16 Pro v2.6.1 - YOLO26s + 60fps ProMotion + HUD Mirror + UI Fixes"
+          tag_name: v2.7.0-iphone16pro
+          name: "LaneView iPhone 16 Pro v2.7.0 - Multi-Lane 3D + 82 VN Signs + SAHI/OCR + Depth Anything V2"
           files: |
-            LaneView-iPhone16Pro-v2.6.1-Sideload.ipa
-            LaneView-iPhone16Pro-v2.6.1-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v2.7.0-Sideload.ipa
+            LaneView-iPhone16Pro-v2.7.0-CarPlayCert.ipa
           draft: false
           prerelease: false
 

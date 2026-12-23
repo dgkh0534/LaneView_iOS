@@ -12,7 +12,10 @@ final class AiCameraPipView: UIView {
     private let overlayContainerLayer = CALayer()
     private var boxLayers: [CAShapeLayer] = []
     private var badgeLayers: [CATextLayer] = []
+    private var signBoxLayers: [CAShapeLayer] = []
+    private var signBadgeLayers: [CATextLayer] = []
     private let maxVisibleVehicles = 6
+    private let maxVisibleSigns = 3
 
     private let statusBg = UIView()
     private let statusDot = UIView()
@@ -68,6 +71,26 @@ final class AiCameraPipView: UIView {
             tl.isHidden = true
             overlayContainerLayer.addSublayer(tl)
             badgeLayers.append(tl)
+        }
+        for _ in 0..<maxVisibleSigns {
+            let bl = CAShapeLayer()
+            bl.fillColor = UIColor.clear.cgColor
+            bl.lineWidth = 1.6
+            bl.isHidden = true
+            overlayContainerLayer.addSublayer(bl)
+            signBoxLayers.append(bl)
+
+            let tl = CATextLayer()
+            tl.contentsScale = UIScreen.main.scale
+            tl.fontSize = 8.0
+            tl.font = UIFont.systemFont(ofSize: 8.0, weight: .bold)
+            tl.alignmentMode = .center
+            tl.foregroundColor = UIColor.white.cgColor
+            tl.cornerRadius = 4
+            tl.masksToBounds = true
+            tl.isHidden = true
+            overlayContainerLayer.addSublayer(tl)
+            signBadgeLayers.append(tl)
         }
 
         statusBg.translatesAutoresizingMaskIntoConstraints = false
@@ -151,6 +174,9 @@ final class AiCameraPipView: UIView {
         horizonLayer.frame = bounds
         overlayContainerLayer.frame = bounds
         for bl in boxLayers {
+            bl.frame = bounds
+        }
+        for bl in signBoxLayers {
             bl.frame = bounds
         }
     }
@@ -253,6 +279,44 @@ final class AiCameraPipView: UIView {
                 badge.backgroundColor = isDanger
                     ? UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 0.92).cgColor
                     : boxColor.withAlphaComponent(0.86).cgColor
+                badge.isHidden = false
+            } else {
+                bl.isHidden = true
+                badge.isHidden = true
+            }
+        }
+
+        let signs = Array(snapshot.detectedSigns.prefix(maxVisibleSigns))
+        for idx in 0..<maxVisibleSigns {
+            let bl = signBoxLayers[idx]
+            let badge = signBadgeLayers[idx]
+            if idx < signs.count {
+                let s = signs[idx]
+                let signColor: UIColor = s.category == 2
+                    ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.96)
+                    : (s.category == 1
+                        ? UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.96)
+                        : UIColor(red: 37/255, green: 99/255, blue: 235/255, alpha: 0.96))
+                let rect = mappedLayerRect(for: s.visionBox)
+                bl.strokeColor = signColor.cgColor
+                bl.path = UIBezierPath(roundedRect: rect, cornerRadius: 3).cgPath
+                bl.isHidden = false
+
+                let shortText: String
+                if case .speedLimit(let v) = s.kind {
+                    shortText = "\(v) km/h"
+                } else if s.kind == .stop {
+                    shortText = "STOP"
+                } else {
+                    shortText = s.label.count > 14 ? String(s.label.prefix(13)) + "…" : s.label
+                }
+                badge.string = shortText
+                let bw: CGFloat = min(bounds.width - 6, max(38, CGFloat(shortText.count) * 4.8 + 8))
+                let bh: CGFloat = 12
+                let bx = max(2, min(bounds.width - bw - 2, rect.midX - bw * 0.5))
+                let by = max(2, rect.minY - bh - 2)
+                badge.frame = CGRect(x: bx, y: by, width: bw, height: bh)
+                badge.backgroundColor = signColor.withAlphaComponent(0.90).cgColor
                 badge.isHidden = false
             } else {
                 bl.isHidden = true
