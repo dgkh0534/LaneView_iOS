@@ -2,6 +2,18 @@ name: Build LaneView iPhone 16 Pro (iOS 18+ v2.6.1 YOLO26s)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner label (try intel if ARM pool is busy)'
+        required: false
+        type: choice
+        default: 'macos-latest'
+        options:
+          - macos-latest
+          - macos-26
+          - macos-26-intel
+          - macos-15-intel
+          - macos-15
   push:
     branches: [ main, master ]
 
@@ -10,7 +22,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 35
     steps:
       - name: Clone repo (SHA-256 compatible)
