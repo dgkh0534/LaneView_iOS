@@ -1,4 +1,4 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ v2.5.0)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v2.6.0 YOLO26s)
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Clone repo (SHA-256 compatible)
         env:
@@ -20,7 +20,15 @@ jobs:
           rm -rf ./* ./.[!.]* 2>/dev/null || true
           git clone --branch main --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
 
+      - name: Restore Cached CoreML Models (YOLO26s + VnTrafficSign)
+        id: coreml-cache
+        uses: actions/cache@v4
+        with:
+          path: compiled_models
+          key: coreml-yolo26s-vnsign-v1
+
       - name: Setup Python 3.11 for CoreML Export
+        if: steps.coreml-cache.outputs.cache-hit != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -28,38 +36,54 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Prepare & Compile Dual CoreML Models (YOLO11m Vehicles + VnTrafficSign QCVN 41:2019)
+      - name: Prepare & Compile Dual CoreML Models (YOLO26s -> YOLO26n -> YOLO11s + VnTrafficSign)
+        if: steps.coreml-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p compiled_models
           set +e
           python3 -m venv .yolo_venv
           source .yolo_venv/bin/activate
           pip install --quiet --upgrade pip
-          pip install --quiet "numpy==1.26.4" "torch==2.5.1" "torchvision==0.20.1" "coremltools==8.1" "ultralytics==8.3.50" "huggingface_hub>=0.25.0"
+          pip install --quiet "ultralytics[export-coreml]" "huggingface_hub>=0.25.0"
 
-          # 1. Primary High-Precision Vehicle + Pedestrian + Traffic Light Detector (YOLO11m -> YOLO11s -> YOLOv8s -> YOLOv8n)
+          # 1. Primary SOTA Vehicle + Pedestrian + Traffic Light Detector (YOLO26s -> YOLO26n -> YOLO11s -> YOLOv8n)
           python3 - << 'PY'
+          import signal
           from ultralytics import YOLO
-          for name in ["yolo11m.pt", "yolo11s.pt", "yolov8s.pt", "yolov8n.pt"]:
+
+          class ExportTimeout(Exception):
+              pass
+
+          def handler(signum, frame):
+              raise ExportTimeout("Model export exceeded 300s")
+
+          signal.signal(signal.SIGALRM, handler)
+
+          for name in ["yolo26s.pt", "yolo26n.pt", "yolo11s.pt", "yolov8n.pt"]:
               try:
                   print(f"Exporting {name} to CoreML FP16+NMS...")
+                  signal.alarm(300)
                   model = YOLO(name)
                   model.export(format="coreml", nms=True, half=True, imgsz=640)
+                  signal.alarm(0)
+                  print(f"SUCCESS exported {name}")
                   break
               except Exception as e:
+                  signal.alarm(0)
                   print(f"Failed {name}: {e}")
           PY
-          for pkg in yolo11m.mlpackage yolo11s.mlpackage yolov8s.mlpackage yolov8n.mlpackage; do
+
+          for pkg in yolo26s.mlpackage yolo26n.mlpackage yolo11s.mlpackage yolov8n.mlpackage; do
             if [ -d "$pkg" ]; then
               xcrun coremlcompiler compile "$pkg" compiled_models/
               base="${pkg%.mlpackage}"
               if [ -d "compiled_models/${base}.mlmodelc" ]; then
-                if [ "$base" = "yolo11m" ]; then
-                  mv "compiled_models/${base}.mlmodelc" compiled_models/YOLO11m.mlmodelc
+                if [ "$base" = "yolo26s" ]; then
+                  mv "compiled_models/${base}.mlmodelc" compiled_models/YOLO26s.mlmodelc
+                elif [ "$base" = "yolo26n" ]; then
+                  mv "compiled_models/${base}.mlmodelc" compiled_models/YOLO26n.mlmodelc
                 elif [ "$base" = "yolo11s" ]; then
                   mv "compiled_models/${base}.mlmodelc" compiled_models/YOLO11s.mlmodelc
-                elif [ "$base" = "yolov8s" ]; then
-                  mv "compiled_models/${base}.mlmodelc" compiled_models/YOLOv8s.mlmodelc
                 else
                   mv "compiled_models/${base}.mlmodelc" compiled_models/YOLOv8n.mlmodelc
                 fi
@@ -69,40 +93,56 @@ jobs:
             fi
           done
 
-          # 2. Dedicated Vietnam Traffic Sign Detector (QCVN 41:2019, 82-class YOLO11s -> 52-class YOLOv8n fallback)
+          # 2. Dedicated Vietnam Traffic Sign Detector (QCVN 41:2019 — 82-class YOLO11s or 52-class YOLOv8n fallback)
           python3 - << 'PY'
-          import os, urllib.request
+          import os, signal, urllib.request
           from ultralytics import YOLO
 
+          class ExportTimeout(Exception):
+              pass
+
+          def handler(signum, frame):
+              raise ExportTimeout("VN Sign export exceeded 240s")
+
+          signal.signal(signal.SIGALRM, handler)
           weight_path = None
           try:
               from huggingface_hub import hf_hub_download
               print("Downloading Vietnam Traffic Sign YOLO11s (82 classes, QCVN 41:2019)...")
+              signal.alarm(120)
               weight_path = hf_hub_download(
                   repo_id="star092304/traffic-sign-detection-vietnam-yolo",
                   filename="best.pt",
                   local_dir="vn_sign_weights"
               )
+              signal.alarm(0)
           except Exception as e:
+              signal.alarm(0)
               print(f"HF download failed ({e}), trying GitHub Release YOLOv8n VNST fallback...")
               try:
                   os.makedirs("vn_sign_weights", exist_ok=True)
                   fallback_path = "vn_sign_weights/yolov8n_vnst.pt"
+                  signal.alarm(90)
                   urllib.request.urlretrieve(
                       "https://github.com/LeNgocThienY/vietnam-traffic-sign-recognition/releases/download/v2.0/yolov8n_vnst.pt",
                       fallback_path
                   )
+                  signal.alarm(0)
                   if os.path.exists(fallback_path) and os.path.getsize(fallback_path) > 1_000_000:
                       weight_path = fallback_path
               except Exception as e2:
+                  signal.alarm(0)
                   print(f"Fallback VN sign download failed: {e2}")
 
           if weight_path and os.path.exists(weight_path):
               try:
                   print(f"Exporting {weight_path} to CoreML FP16+NMS...")
+                  signal.alarm(240)
                   m = YOLO(weight_path)
                   m.export(format="coreml", nms=True, half=True, imgsz=640)
+                  signal.alarm(0)
               except Exception as e:
+                  signal.alarm(0)
                   print(f"VN sign CoreML export failed: {e}")
           PY
 
@@ -119,7 +159,7 @@ jobs:
           done
           set -e
 
-          if [ ! -d "compiled_models/YOLO11m.mlmodelc" ] && [ ! -d "compiled_models/YOLO11s.mlmodelc" ] && [ ! -d "compiled_models/YOLOv8s.mlmodelc" ] && [ ! -d "compiled_models/YOLOv8n.mlmodelc" ]; then
+          if [ ! -d "compiled_models/YOLO26s.mlmodelc" ] && [ ! -d "compiled_models/YOLO26n.mlmodelc" ] && [ ! -d "compiled_models/YOLO11s.mlmodelc" ] && [ ! -d "compiled_models/YOLOv8n.mlmodelc" ]; then
             echo "Primary export unavailable; downloading Apple official YOLOv3TinyInt8LUT.mlmodel..."
             curl -fsSL "https://ml-assets.apple.com/coreml/models/Image/ObjectDetection/YOLOv3Tiny/YOLOv3TinyInt8LUT.mlmodel" -o VehicleDetector.mlmodel
             xcrun coremlcompiler compile VehicleDetector.mlmodel compiled_models/
@@ -144,7 +184,7 @@ jobs:
 
       - name: Bundle Dual CoreML Models & Package Sideload / CarPlay-Cert IPAs
         run: |
-          for m in YOLO11m.mlmodelc YOLO11s.mlmodelc YOLOv8s.mlmodelc YOLOv8n.mlmodelc VehicleDetector.mlmodelc; do
+          for m in YOLO26s.mlmodelc YOLO26n.mlmodelc YOLO11m.mlmodelc YOLO11s.mlmodelc YOLOv8s.mlmodelc YOLOv8n.mlmodelc VehicleDetector.mlmodelc; do
             if [ -d "compiled_models/$m" ]; then
               echo "Embedding $m into LaneViewPro.app..."
               cp -R "compiled_models/$m" "build/Build/Products/Release-iphoneos/LaneViewPro.app/$m"
@@ -159,30 +199,30 @@ jobs:
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry LaneView-iPhone16Pro-v2.5.0-Sideload.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v2.6.0-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry LaneView-iPhone16Pro-v2.5.0-CarPlayCert.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v2.6.0-CarPlayCert.ipa Payload
 
-          ls -lh LaneView-iPhone16Pro-v2.5.0-*.ipa
+          ls -lh LaneView-iPhone16Pro-v2.6.0-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v2.5.0-IPAs
-          path: LaneView-iPhone16Pro-v2.5.0-*.ipa
+          name: LaneView-iPhone16Pro-v2.6.0-IPAs
+          path: LaneView-iPhone16Pro-v2.6.0-*.ipa
           retention-days: 30
 
       - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.5.0-iphone16pro
-          name: "LaneView iPhone 16 Pro v2.5.0 - Driver Fatigue & Attention Monitor + Cognitive ADAS Brain"
+          tag_name: v2.6.0-iphone16pro
+          name: "LaneView iPhone 16 Pro v2.6.0 - YOLO26s SOTA + VnTrafficSign + Cognitive ADAS Brain"
           files: |
-            LaneView-iPhone16Pro-v2.5.0-Sideload.ipa
-            LaneView-iPhone16Pro-v2.5.0-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v2.6.0-Sideload.ipa
+            LaneView-iPhone16Pro-v2.6.0-CarPlayCert.ipa
           draft: false
           prerelease: false
 

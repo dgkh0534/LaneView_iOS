@@ -609,6 +609,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     private func loadOptionalCoreMLModel() {
         let candidateNames = [
+            "YOLO26s", "yolo26s", "YOLO26n", "yolo26n",
             "YOLO11m", "yolo11m", "YOLO11s", "yolo11s", "YOLOv8s", "yolov8s",
             "YOLO11n", "yolo11n", "YOLOv8n", "yolov8n", "VehicleDetector"
         ]
