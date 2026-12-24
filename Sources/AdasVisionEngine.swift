@@ -941,7 +941,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    /// Universal entry point for future external dashcam / Wi-Fi RTSP / USB-C UVC video feeds.
+    /// Universal entry point for external dashcam / Wi-Fi Jieli / Viidure / RTSP video feeds (thermal-gated!).
     func processExternalFrame(
         _ pixelBuffer: CVPixelBuffer,
         sourceId: String,
@@ -949,7 +949,26 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         timestamp: CFTimeInterval = CACurrentMediaTime()
     ) {
         inferenceQueue.async { [weak self] in
-            guard let self = self, !self.isProcessingFrame else { return }
+            guard let self = self, self.isRunning, !self.isProcessingFrame else { return }
+            let thermal = ProcessInfo.processInfo.thermalState
+            let egoSpeedKmh = TelemetryStore.shared.snapshot.speedKmh ?? 0
+            let cool = AppTheme.coolThermalMode
+            let minInterval: CFTimeInterval
+            switch thermal {
+            case .critical: minInterval = 0.55
+            case .serious: minInterval = 0.33
+            default:
+                if egoSpeedKmh <= 3 {
+                    minInterval = 0.40
+                } else if thermal == .fair {
+                    minInterval = cool ? 0.24 : 0.19
+                } else {
+                    minInterval = cool ? 0.18 : 0.145
+                }
+            }
+            if timestamp - self.lastFrameTimestamp < minInterval { return }
+            self.lastFrameTimestamp = timestamp
+
             if self.calibrator.sourceId != sourceId {
                 self.calibrator.configure(
                     sourceId: sourceId,
@@ -962,6 +981,32 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     func start(completion: ((Bool) -> Void)? = nil) {
+        if AppTheme.useWifiDashcam {
+            sessionQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.loadOptionalCoreMLModelIfNeeded()
+                if self.captureSession.isRunning {
+                    self.captureSession.stopRunning()
+                }
+                self.isRunning = true
+                self.startImuFusion()
+                TelemetryStore.shared.update {
+                    $0.aiCameraActive = true
+                    $0.isDashcamFeedActive = true
+                    $0.aiHorizonY = CGFloat(self.calibrator.horizonY)
+                    $0.aiCameraCalibrated = self.calibrator.isCalibrated
+                    $0.aiCalibrationProgress = self.calibrator.progress
+                    $0.aiStatusText = "Đang kết nối Dashcam…"
+                }
+                DashcamStreamEngine.shared.startAutoConnect(
+                    host: AppTheme.dashcamHost,
+                    customUrl: AppTheme.dashcamCustomUrl
+                )
+                DispatchQueue.main.async { completion?(true) }
+            }
+            return
+        }
+
         let auth = AVCaptureDevice.authorizationStatus(for: .video)
         switch auth {
         case .authorized:
@@ -988,6 +1033,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     }
 
     func stop() {
+        DashcamStreamEngine.shared.stop()
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             if self.captureSession.isRunning {
@@ -1048,6 +1094,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 $0.aiZoomFactor = 1.0
                 $0.isNightVisionActive = false
                 $0.thermalStatusLabel = nil
+                $0.isDashcamFeedActive = false
+                $0.dashcamProtocolLabel = nil
                 $0.fcwWarning = false
                 $0.leadVehicleBraking = false
                 $0.leadTtcSeconds = nil
@@ -2769,6 +2817,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     // MARK: - Auto Optical Zoom (Expressway Speed-Adaptive) & Adaptive Day/Night Vision (v2.8.0)
     private func updateOpticalZoomIfNeeded(egoSpeedKmh: Int, now: CFTimeInterval) {
+        guard !AppTheme.useWifiDashcam, activeCaptureDevice != nil else { return }
         guard (now - lastZoomUpdateTime) >= 1.5 else { return }
         lastZoomUpdateTime = now
 

@@ -56,6 +56,9 @@ enum AppTheme {
     private static let camAlertMetersKey = "lv172_cam_alert_m"
     private static let autoOpticalZoomKey = "lv280_auto_optical_zoom"
     private static let coolThermalModeKey = "lv281_cool_thermal_mode"
+    private static let useWifiDashcamKey = "lv290_use_wifi_dashcam"
+    private static let dashcamHostKey = "lv290_dashcam_host"
+    private static let dashcamCustomUrlKey = "lv290_dashcam_custom_url"
 
     static var mode: AppThemeMode {
         get { AppThemeMode(rawValue: UserDefaults.standard.integer(forKey: modeKey)) ?? .auto }
@@ -115,6 +118,24 @@ enum AppTheme {
             return UserDefaults.standard.bool(forKey: coolThermalModeKey)
         }
         set { UserDefaults.standard.set(newValue, forKey: coolThermalModeKey) }
+    }
+
+    static var useWifiDashcam: Bool {
+        get { UserDefaults.standard.bool(forKey: useWifiDashcamKey) }
+        set { UserDefaults.standard.set(newValue, forKey: useWifiDashcamKey) }
+    }
+
+    static var dashcamHost: String {
+        get {
+            let s = UserDefaults.standard.string(forKey: dashcamHostKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return s.isEmpty ? "192.168.1.1" : s
+        }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: dashcamHostKey) }
+    }
+
+    static var dashcamCustomUrl: String {
+        get { UserDefaults.standard.string(forKey: dashcamCustomUrlKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: dashcamCustomUrlKey) }
     }
 
     static func dynamic(light: UIColor, dark: UIColor) -> UIColor {

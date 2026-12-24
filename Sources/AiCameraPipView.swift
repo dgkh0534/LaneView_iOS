@@ -8,7 +8,9 @@ import AVFoundation
 final class AiCameraPipView: UIView {
 
     private let previewLayer = AVCaptureVideoPreviewLayer()
+    private let dashcamVideoLayer = CALayer()
     private let horizonLayer = CAShapeLayer()
+    private var dashcamFrameObserver: NSObjectProtocol?
     private let overlayContainerLayer = CALayer()
     private var boxLayers: [CAShapeLayer] = []
     private var badgeLayers: [CATextLayer] = []
@@ -43,6 +45,11 @@ final class AiCameraPipView: UIView {
         previewLayer.session = AdasVisionEngine.shared.captureSession
         previewLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(previewLayer)
+
+        dashcamVideoLayer.contentsGravity = .resizeAspectFill
+        dashcamVideoLayer.masksToBounds = true
+        dashcamVideoLayer.isHidden = true
+        layer.addSublayer(dashcamVideoLayer)
 
         horizonLayer.fillColor = UIColor.clear.cgColor
         horizonLayer.strokeColor = UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 0.55).cgColor
@@ -133,6 +140,34 @@ final class AiCameraPipView: UIView {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTapResize))
         tap.require(toFail: longPress)
         addGestureRecognizer(tap)
+
+        dashcamFrameObserver = NotificationCenter.default.addObserver(
+            forName: DashcamStreamEngine.frameDidUpdateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshDashcamFrameLayer()
+        }
+    }
+
+    deinit {
+        if let obs = dashcamFrameObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func refreshDashcamFrameLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if AppTheme.useWifiDashcam, let img = DashcamStreamEngine.shared.latestPreviewImage, let cg = img.cgImage {
+            dashcamVideoLayer.contents = cg
+            dashcamVideoLayer.isHidden = false
+            isLandscapeFeed = (img.size.width >= img.size.height)
+        } else {
+            dashcamVideoLayer.contents = nil
+            dashcamVideoLayer.isHidden = true
+        }
+        CATransaction.commit()
     }
 
     @objc private func handleTapResize() {
@@ -171,6 +206,7 @@ final class AiCameraPipView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         previewLayer.frame = bounds
+        dashcamVideoLayer.frame = bounds
         horizonLayer.frame = bounds
         overlayContainerLayer.frame = bounds
         for bl in boxLayers {

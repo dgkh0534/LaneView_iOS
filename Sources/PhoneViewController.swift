@@ -205,6 +205,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let drawerTrafficSwitch = UISwitch()
     private let drawerLiveSwitch = UISwitch()
     private let drawerVehicleBtn = UIButton(type: .system)
+    private let drawerDashcamBtn = UIButton(type: .system)
     private let drawerThemeControl = UISegmentedControl(items: ["Tự động", "Sáng", "Tối"])
     private let tripDistValueLabel = UILabel()
     private let tripMaxSpeedValueLabel = UILabel()
@@ -1640,6 +1641,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         styleDrawerVehicleButton()
         drawerVehicleBtn.addTarget(self, action: #selector(openVehiclePicker), for: .touchUpInside)
 
+        styleDrawerDashcamButton()
+        drawerDashcamBtn.addTarget(self, action: #selector(openDashcamSetupFromMenu), for: .touchUpInside)
+
         func makeSwitchRow(title: String, sw: UISwitch, tint: UIColor, isOn: Bool, action: Selector) -> UIStackView {
             let row = UIStackView()
             row.axis = .horizontal
@@ -1789,7 +1793,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         savedPlacesBtn.contentHorizontalAlignment = .leading
         savedPlacesBtn.addTarget(self, action: #selector(openSavedPlacesFromMenu), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [drawerTopBar, brandHeaderRow, drawerGpsLabel, tripCard, savedPlacesBtn, themeTitle, drawerThemeControl, camDistTitle, drawerCamDistControl, vehicleTitle, drawerVehicleBtn, tollsRow, highwaysRow, aiRow, autoZoomRow, coolModeRow, laneMarkRow, poisRow, trafficRow, liveRow, adasMenuBtn])
+        let stack = UIStackView(arrangedSubviews: [drawerTopBar, brandHeaderRow, drawerGpsLabel, tripCard, savedPlacesBtn, themeTitle, drawerThemeControl, camDistTitle, drawerCamDistControl, vehicleTitle, drawerVehicleBtn, tollsRow, highwaysRow, aiRow, autoZoomRow, coolModeRow, drawerDashcamBtn, laneMarkRow, poisRow, trafficRow, liveRow, adasMenuBtn])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
         stack.spacing = 12
@@ -2721,6 +2725,60 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     @objc private func openSavedPlacesFromMenu() {
         closeDrawer()
         openSavedPlacesSheet()
+    }
+
+    private func styleDrawerDashcamButton() {
+        var cfg = UIButton.Configuration.filled()
+        cfg.title = "Camera hành trình Wi-Fi"
+        cfg.subtitle = AppTheme.useWifiDashcam
+            ? "Đang dùng: Dashcam (\(AppTheme.dashcamHost))"
+            : "Đang dùng: Camera sau iPhone"
+        cfg.image = UIImage(systemName: "video.badge.waveform.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold))
+        cfg.imagePadding = 10
+        cfg.baseBackgroundColor = AppTheme.useWifiDashcam ? AppTheme.accentGreen.withAlphaComponent(0.16) : AppTheme.subtleBg
+        cfg.baseForegroundColor = AppTheme.useWifiDashcam ? AppTheme.accentGreen : AppTheme.textPrimary
+        cfg.cornerStyle = .large
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+        cfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 14, weight: .semibold, rounded: false)
+        cfg.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = AppleFont.sf(11.5, weight: .regular)
+            out.foregroundColor = AppTheme.textSecondary
+            return out
+        }
+        drawerDashcamBtn.configuration = cfg
+        drawerDashcamBtn.contentHorizontalAlignment = .leading
+    }
+
+    @objc private func openDashcamSetupFromMenu() {
+        closeDrawer()
+        let vc = DashcamSetupViewController()
+        vc.onSourceChanged = { [weak self] in
+            guard let self = self else { return }
+            self.styleDrawerDashcamButton()
+            if AppTheme.useWifiDashcam {
+                if !TelemetryStore.shared.snapshot.aiCameraActive {
+                    AdasVisionEngine.shared.start { [weak self] ok in
+                        guard let self = self, ok else { return }
+                        self.updateIdleTimerState()
+                        self.updatePipPositionForGuidance(animated: false)
+                        self.aiCameraPip.isHidden = false
+                        UIView.animate(withDuration: 0.25) { self.aiCameraPip.alpha = 1 }
+                    }
+                }
+            } else if TelemetryStore.shared.snapshot.aiCameraActive && TelemetryStore.shared.snapshot.isDashcamFeedActive {
+                AdasVisionEngine.shared.stop()
+                AdasVisionEngine.shared.start { [weak self] ok in
+                    guard let self = self else { return }
+                    if ok {
+                        self.aiCameraPip.isHidden = false
+                        UIView.animate(withDuration: 0.25) { self.aiCameraPip.alpha = 1 }
+                    }
+                }
+            }
+        }
+        let nav = UINavigationController(rootViewController: vc)
+        present(nav, animated: true)
     }
 
     @objc private func cycleSpeedLimitTapped() {

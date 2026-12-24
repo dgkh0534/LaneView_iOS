@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "2.8.1"
-    CURRENT_PROJECT_VERSION: "50"
+    MARKETING_VERSION: "2.9.0"
+    CURRENT_PROJECT_VERSION: "51"
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
@@ -40,6 +40,10 @@ targets:
         NSMicrophoneUsageDescription: Sử dụng Micro để tìm điểm đến bằng giọng nói tiếng Việt khi đang lái xe.
         NSSpeechRecognitionUsageDescription: Nhận diện giọng nói tiếng Việt để tìm nhanh địa điểm và tuyến đường.
         NSCameraUsageDescription: Sử dụng camera sau chạy AI Vision local để nhận diện xe phía trước và đọc biển báo tốc độ Việt Nam.
+        NSLocalNetworkUsageDescription: Kết nối Wi-Fi cục bộ tới Camera hành trình (JASSO / Viidure / RTSP) để nhận luồng video trực tiếp cho AI ADAS.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
         NSLocationWhenInUseUsageDescription: Sử dụng GPS để định vị, tìm điểm đến và hiển thị tốc độ trực tiếp.
         NSLocationAlwaysAndWhenInUseUsageDescription: Sử dụng GPS nền để duy trì tốc độ trực tiếp trên CarPlay và Dynamic Island.
         UISupportedInterfaceOrientations:
@@ -78,6 +82,10 @@ targets:
       - sdk: CoreML.framework
       - sdk: AudioToolbox.framework
       - sdk: Speech.framework
+      - sdk: Network.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
 
   LaneViewLiveWidget:
     type: app-extension
