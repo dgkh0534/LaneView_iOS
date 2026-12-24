@@ -77,6 +77,9 @@ final class AdasRoadView: UIView {
     private var displayEgoBrakeGlow: CGFloat = 0.0
     private var displayPitchOffset: CGFloat = 0.0
     private var essFlashPhase: CGFloat = 0.0
+    private var ambientPhase: CGFloat = 0.0
+    private var cruiseWavePhase: CGFloat = 0.0
+    private var ambientTickAccum: CFTimeInterval = 0.0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -171,6 +174,19 @@ final class AdasRoadView: UIView {
             let speedFactor = max(0.35, speedKmh / 24.0)
             scrollPhase = (scrollPhase + CGFloat(dt) * speedFactor).truncatingRemainder(dividingBy: 1.0)
             needsRedraw = true
+        }
+
+        ambientPhase = (ambientPhase + CGFloat(dt) * 1.05).truncatingRemainder(dividingBy: .pi * 200.0)
+        cruiseWavePhase = (cruiseWavePhase + CGFloat(dt) * (speedKmh > 0.5 ? max(0.45, speedKmh / 42.0) : 0.28)).truncatingRemainder(dividingBy: 1.0)
+        if speedKmh <= 0.5 && !isHudMirrorMode {
+            ambientTickAccum += dt
+            let interval: CFTimeInterval = AppTheme.coolThermalMode ? 0.10 : 0.065
+            if ambientTickAccum >= interval {
+                ambientTickAccum = 0
+                needsRedraw = true
+            }
+        } else {
+            ambientTickAccum = 0
         }
 
         let hasActiveHazard = snap.fcwWarning || snap.pedestrianWarning || snap.leadVehicleBraking || (snap.aiCameraActive && snap.ldwDirection != 0)
@@ -422,6 +438,17 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
+        if !isHudMirrorMode {
+            drawSkyAtmosphere(
+                ctx: ctx,
+                width: w,
+                horizonY: horizonY,
+                centerX: w * 0.5,
+                isNightGlow: isNightGlow,
+                highBeamAlpha: displayHighBeamAlpha
+            )
+        }
+
         // 2. Ground / Shoulder Backdrop
         ctx.saveGState()
         let groundColors: [CGColor] = isHudMirrorMode
@@ -525,7 +552,60 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 5. Outer Solid Road Edge Lines (curved) + LDW Departure Glow
+        // 4B. Animated Forward Cruise / Radar Energy Chevrons along Ego Lane
+        let visibleBottomTPreview = max(0.45, min(0.96, (visibleBottomY - horizonY) / roadSpanY))
+        let egoTPreview: CGFloat = max(0.38, min(0.76, visibleBottomTPreview * (isLandscape ? 0.72 : 0.76)))
+        let maxLeadTPreview: CGFloat = max(0.18, egoTPreview - (isLandscape ? 0.19 : 0.16))
+        let minLeadTPreview: CGFloat = 0.08
+        let leadCheck = snap.aiCameraActive ? snap.detectedVehicles.first(where: { $0.laneOffset == 0 }) : nil
+        let safeCheckM = SafeDistanceCalc.minSafeDistanceM(for: speedKmh > 0 ? speedKmh : snap.speedLimitKmh) ?? 35
+        let previewTooClose = (leadCheck != nil) && ((leadCheck?.estimatedMeters ?? 999) < safeCheckM) && (speedKmh >= 15)
+        let chevronMaxT = hasLeadLineT ? max(minLeadTPreview + 0.04, maxLeadTPreview - displayLeadLineT * (maxLeadTPreview - minLeadTPreview) + 0.04) : egoTPreview - 0.05
+        let chevronColor: UIColor = (snap.fcwWarning || snap.egoBrakingActive)
+            ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+            : (previewTooClose
+                ? UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
+                : (isMotorbike
+                    ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+                    : UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)))
+        let chevronStartT = max(0.16, egoTPreview - 0.07)
+        let chevronEndT = max(0.06, min(chevronStartT - 0.08, hasLeadLineT ? (maxLeadTPreview - displayLeadLineT * (maxLeadTPreview - minLeadTPreview) + 0.03) : 0.12))
+        if chevronStartT > chevronEndT + 0.05 && chevronMaxT > 0.08 {
+            drawCruiseRadarChevrons(
+                ctx: ctx,
+                horizonY: horizonY,
+                roadSpanY: roadSpanY,
+                egoLaneIndex: egoLaneIndex,
+                startT: chevronStartT,
+                endT: chevronEndT,
+                tint: chevronColor,
+                laneX: laneX
+            )
+        }
+
+        // 5. 3D Outer Road Shoulder Curbs + Solid Edge Lines (curved) + LDW Departure Glow
+        ctx.saveGState()
+        let curbColor = isDark
+            ? UIColor(red: 36/255, green: 47/255, blue: 66/255, alpha: 0.85)
+            : UIColor(red: 168/255, green: 179/255, blue: 193/255, alpha: 0.90)
+        for (c0, c1) in [(CGFloat(-0.055), CGFloat(0.0)), (CGFloat(laneCount), CGFloat(laneCount) + 0.055)] {
+            let curbPath = UIBezierPath()
+            curbPath.move(to: CGPoint(x: laneX(index: c0, at: 0), y: horizonY))
+            for s in 0...curveSteps {
+                let t = CGFloat(s) / CGFloat(curveSteps)
+                curbPath.addLine(to: CGPoint(x: laneX(index: c1, at: t), y: horizonY + (h - horizonY) * t))
+            }
+            for s in stride(from: curveSteps, through: 0, by: -1) {
+                let t = CGFloat(s) / CGFloat(curveSteps)
+                curbPath.addLine(to: CGPoint(x: laneX(index: c0, at: t), y: horizonY + (h - horizonY) * t))
+            }
+            curbPath.close()
+            ctx.setFillColor(curbColor.cgColor)
+            ctx.addPath(curbPath.cgPath)
+            ctx.fillPath()
+        }
+        ctx.restoreGState()
+
         ctx.saveGState()
         let edgeColor = isDark
             ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.65)
@@ -556,8 +636,10 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 6. Animated Perspective Dashed Lane Dividers
+        // 6. Animated Perspective Dashed Lane Dividers (dynamically brightened inside active headlight zone)
         ctx.saveGState()
+        let beamMinT: CGFloat = displayHighBeamAlpha > 0.15 ? 0.08 : (displayLowBeamAlpha > 0.15 ? 0.40 : 1.1)
+        let beamBoost: CGFloat = displayHighBeamAlpha > 0.15 ? (0.20 * displayHighBeamAlpha) : (0.14 * displayLowBeamAlpha)
         let dashCount = 10
         for laneIdx in 1..<laneCount {
             for i in 0..<dashCount {
@@ -573,7 +655,8 @@ final class AdasRoadView: UIView {
                 let x1 = laneX(index: CGFloat(laneIdx), at: t1)
 
                 let lineW = max(1.2, 1.2 + t1 * 3.2)
-                let alpha = min(0.92, 0.22 + t1 * 0.74)
+                let litBonus: CGFloat = (t1 >= beamMinT && t1 <= 0.80) ? beamBoost : 0.0
+                let alpha = min(0.98, 0.22 + t1 * 0.74 + litBonus)
                 ctx.setStrokeColor(UIColor.white.withAlphaComponent(alpha).cgColor)
                 ctx.setLineWidth(lineW)
                 ctx.setLineCap(.round)
@@ -619,16 +702,39 @@ final class AdasRoadView: UIView {
                 let postH = 4.0 + t * 20.0
                 let postW = max(1.6, 1.4 + t * 3.6)
                 let alpha = min(0.85, 0.18 + t * 0.68)
+                let isLitByBeams = (t >= beamMinT && t <= 0.78)
                 ctx.setFillColor((isNightGlow ? UIColor(red: 71/255, green: 85/255, blue: 105/255, alpha: alpha) : UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: alpha)).cgColor)
                 ctx.fill(CGRect(x: bx - postW * 0.5, y: by - postH, width: postW, height: postH))
+                let refAlpha = min(1.0, alpha + 0.12 + (isLitByBeams ? 0.24 : 0.0))
                 let refColor = (sideSlot < 0)
-                    ? UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: min(1.0, alpha + 0.12))
-                    : UIColor(red: 248/255, green: 250/255, blue: 252/255, alpha: min(1.0, alpha + 0.12))
+                    ? UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: refAlpha)
+                    : UIColor(red: 248/255, green: 250/255, blue: 252/255, alpha: refAlpha)
                 ctx.setFillColor(refColor.cgColor)
-                ctx.fill(CGRect(x: bx - postW * 0.5, y: by - postH + postH * 0.12, width: postW, height: max(1.5, postH * 0.24)))
+                let refY = by - postH + postH * 0.12
+                let refH = max(1.5, postH * 0.24)
+                ctx.fill(CGRect(x: bx - postW * 0.5, y: refY, width: postW, height: refH))
+                if isLitByBeams && isNightGlow {
+                    let glintCols: [CGColor] = [refColor.withAlphaComponent(0.55).cgColor, refColor.withAlphaComponent(0.0).cgColor]
+                    if let gg = CGGradient(colorsSpace: rgbColorSpace, colors: glintCols as CFArray, locations: [0, 1]) {
+                        let gp = CGPoint(x: bx, y: refY + refH * 0.5)
+                        ctx.drawRadialGradient(gg, startCenter: gp, startRadius: 0.5, endCenter: gp, endRadius: 5.5 + t * 5.0, options: [])
+                    }
+                }
             }
         }
         ctx.restoreGState()
+
+        // 6D. Scrolling Highway Streetlights with warm amber asphalt light pools (Night/Dark mode)
+        if isNightGlow && !isHudMirrorMode {
+            drawHighwayStreetlights(
+                ctx: ctx,
+                canvasWidth: w,
+                horizonY: horizonY,
+                roadSpanY: roadSpanY,
+                laneCount: laneCount,
+                laneX: laneX
+            )
+        }
 
         // 7. Atmospheric Distant Ridge / Skyline + Luminous Horizon Mist
         if !isHudMirrorMode {
@@ -652,6 +758,23 @@ final class AdasRoadView: UIView {
             )
             ctx.addPath(ridgePath.cgPath)
             ctx.fillPath()
+            if isNightGlow {
+                let skylineLights: [(CGFloat, CGFloat, Bool)] = [
+                    (0.06, 6, true), (0.09, 11, false), (0.12, 5, true),
+                    (0.22, 13, true), (0.25, 8, false), (0.28, 16, true),
+                    (0.35, 7, false), (0.45, 9, true), (0.48, 5, false),
+                    (0.62, 11, true), (0.66, 7, false), (0.79, 14, true),
+                    (0.83, 8, false), (0.91, 9, true)
+                ]
+                for (fx, fh, warm) in skylineLights {
+                    let flicker = 0.45 + 0.30 * sin(ambientPhase * 0.7 + fx * 31.0)
+                    let col = warm
+                        ? UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: flicker)
+                        : UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: flicker * 0.85)
+                    ctx.setFillColor(col.cgColor)
+                    ctx.fill(CGRect(x: w * fx, y: horizonY - fh * (isLandscape ? 0.8 : 1.0), width: 2.0, height: 1.8))
+                }
+            }
             ctx.setStrokeColor(
                 (isNightGlow
                     ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.35)
@@ -910,8 +1033,26 @@ final class AdasRoadView: UIView {
             leadSkyInfo = (marker.meters, lineColor, snap.leadTtcSeconds, marker.alpha)
         }
 
-        // 10. Studio 3D Ego Sedan Sprite (True aspect ratio, compact inside lane)
+        // 10. Studio 3D Ego Sedan Sprite (Ambient underbody aura + true aspect ratio, compact inside lane)
         let egoRect = CGRect(x: egoCenterX - egoW * 0.5, y: egoY - egoH * 0.5, width: egoW, height: egoH)
+        if !isHudMirrorMode {
+            ctx.saveGState()
+            let isBrkAura = displayEgoBrakeGlow > 0.10
+            let breath = 0.16 + 0.08 * (0.5 + 0.5 * sin(ambientPhase * 1.4))
+            let auraBase = isBrkAura
+                ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.36 * displayEgoBrakeGlow)
+                : (isDanger
+                    ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: breath + 0.10)
+                    : UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: isNightGlow ? (breath + 0.06) : (breath * 0.72)))
+            let auraCols: [CGColor] = [auraBase.cgColor, auraBase.withAlphaComponent(0.0).cgColor]
+            if let ag = CGGradient(colorsSpace: rgbColorSpace, colors: auraCols as CFArray, locations: [0, 1]) {
+                ctx.setBlendMode(.screen)
+                ctx.translateBy(x: egoCenterX, y: egoY + egoH * 0.06)
+                ctx.scaleBy(x: max(0.05, (egoW * 0.92) / 100.0), y: max(0.05, (egoH * 0.62) / 100.0))
+                ctx.drawRadialGradient(ag, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
+            }
+            ctx.restoreGState()
+        }
         ctx.saveGState()
         ctx.setFillColor(UIColor.black.withAlphaComponent(0.42).cgColor)
         ctx.fillEllipse(in: CGRect(x: egoRect.minX + egoW * 0.12, y: egoRect.maxY - egoH * 0.14, width: egoW * 0.76, height: egoH * 0.16))
@@ -1077,23 +1218,190 @@ final class AdasRoadView: UIView {
             ctx.stroke(rect.insetBy(dx: 5, dy: 5))
             ctx.restoreGState()
         }
+    }
 
-        // 13. Luxury Bottom Cockpit Status Pill (Pha/Cốt/Auto + GPS Brake / Road Name)
-        if !isHudMirrorMode {
-            drawCockpitStatusPill(
-                ctx: ctx,
-                canvasWidth: w,
-                canvasHeight: h,
-                safeBottom: safeAreaInsets.bottom,
-                snap: snap,
-                laneCount: laneCount,
-                roadName: rawRoadName,
-                hasMinSpeed: snap.minSpeedLimitKmh != nil
-            )
+    /// Sky liveliness: twinkling starfield + horizon glow at night, or gentle drifting clouds by day
+    private func drawSkyAtmosphere(
+        ctx: CGContext,
+        width w: CGFloat,
+        horizonY: CGFloat,
+        centerX: CGFloat,
+        isNightGlow: Bool,
+        highBeamAlpha: CGFloat
+    ) {
+        ctx.saveGState()
+        if isNightGlow {
+            // Soft luminous horizon glow behind the vanishing point
+            let auraAlpha = min(0.32, 0.18 + highBeamAlpha * 0.09)
+            let auraCols: [CGColor] = [
+                UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: auraAlpha).cgColor,
+                UIColor(red: 30/255, green: 58/255, blue: 138/255, alpha: auraAlpha * 0.45).cgColor,
+                UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.0).cgColor
+            ]
+            if let hg = CGGradient(colorsSpace: rgbColorSpace, colors: auraCols as CFArray, locations: [0, 0.48, 1]) {
+                let r = max(160, w * 0.44)
+                ctx.drawRadialGradient(hg, startCenter: CGPoint(x: centerX, y: horizonY), startRadius: 4, endCenter: CGPoint(x: centerX, y: horizonY), endRadius: r, options: [])
+            }
+
+            // 24 deterministic twinkling stars above the skyline ridge
+            let stars: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                (0.07, 0.18, 1.3, 0.2), (0.14, 0.34, 1.0, 1.4), (0.19, 0.12, 1.5, 2.7),
+                (0.26, 0.45, 1.1, 0.9), (0.31, 0.22, 1.4, 3.8), (0.37, 0.56, 0.9, 2.1),
+                (0.42, 0.15, 1.2, 4.5), (0.48, 0.38, 1.0, 0.5), (0.53, 0.24, 1.6, 3.1),
+                (0.58, 0.51, 1.0, 1.9), (0.64, 0.16, 1.3, 5.2), (0.69, 0.39, 1.1, 2.6),
+                (0.75, 0.20, 1.4, 0.8), (0.81, 0.48, 1.0, 4.1), (0.87, 0.14, 1.5, 1.7),
+                (0.92, 0.35, 1.1, 3.4), (0.11, 0.62, 0.9, 2.9), (0.23, 0.68, 1.0, 0.4),
+                (0.39, 0.72, 0.8, 4.9), (0.55, 0.66, 0.9, 1.1), (0.72, 0.64, 1.0, 3.6),
+                (0.84, 0.71, 0.9, 2.3), (0.95, 0.59, 1.0, 5.7), (0.04, 0.47, 1.1, 4.0)
+            ]
+            for (fx, fy, rad, seed) in stars {
+                let twinkle = 0.25 + 0.62 * (0.5 + 0.5 * sin(ambientPhase * (0.9 + seed * 0.08) + seed))
+                ctx.setFillColor(UIColor(red: 226/255, green: 238/255, blue: 255/255, alpha: twinkle).cgColor)
+                let sx = w * fx
+                let sy = max(8, horizonY * fy)
+                ctx.fillEllipse(in: CGRect(x: sx - rad, y: sy - rad, width: rad * 2, height: rad * 2))
+            }
+        } else {
+            // Subtle sunlit horizon haze + 3 drifting translucent clouds by day
+            let sunCols: [CGColor] = [
+                UIColor(red: 255/255, green: 251/255, blue: 235/255, alpha: 0.45).cgColor,
+                UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.0).cgColor
+            ]
+            if let sg = CGGradient(colorsSpace: rgbColorSpace, colors: sunCols as CFArray, locations: [0, 1]) {
+                let r = max(140, w * 0.42)
+                ctx.drawRadialGradient(sg, startCenter: CGPoint(x: centerX, y: horizonY), startRadius: 4, endCenter: CGPoint(x: centerX, y: horizonY), endRadius: r, options: [])
+            }
+            let drift = (ambientPhase * 4.5).truncatingRemainder(dividingBy: w + 180)
+            let clouds: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                (0.18, 0.30, 56, 12), (0.62, 0.22, 68, 14), (0.86, 0.44, 48, 10)
+            ]
+            for (fx, fy, cw, ch) in clouds {
+                let cx = ((w * fx + drift).truncatingRemainder(dividingBy: w + 180)) - 90
+                let cy = max(18, horizonY * fy)
+                ctx.setFillColor(UIColor.white.withAlphaComponent(0.32).cgColor)
+                ctx.fillEllipse(in: CGRect(x: cx - cw * 0.5, y: cy - ch * 0.5, width: cw, height: ch))
+                ctx.fillEllipse(in: CGRect(x: cx - cw * 0.25, y: cy - ch * 0.85, width: cw * 0.55, height: ch * 1.1))
+            }
+        }
+        ctx.restoreGState()
+    }
+
+    /// Subtle translucent forward cruise/radar pulse chevrons gliding upward inside the ego lane
+    private func drawCruiseRadarChevrons(
+        ctx: CGContext,
+        horizonY: CGFloat,
+        roadSpanY: CGFloat,
+        egoLaneIndex: Int,
+        startT: CGFloat,
+        endT: CGFloat,
+        tint: UIColor,
+        laneX: (CGFloat, CGFloat) -> CGFloat
+    ) {
+        ctx.saveGState()
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        let span = max(0.05, startT - endT)
+        let count = 3
+        for i in 0..<count {
+            let progress = (cruiseWavePhase + CGFloat(i) / CGFloat(count)).truncatingRemainder(dividingBy: 1.0)
+            let t = startT - progress * span
+            let tipT = max(0.04, t - 0.030 * (0.5 + t * 0.7))
+            let yBase = horizonY + roadSpanY * t
+            let yTip = horizonY + roadSpanY * tipT
+            let leftX = laneX(CGFloat(egoLaneIndex) + 0.24, t)
+            let rightX = laneX(CGFloat(egoLaneIndex + 1) - 0.24, t)
+            let midX = laneX(CGFloat(egoLaneIndex) + 0.50, tipT)
+
+            let fadeIn = min(1.0, progress / 0.20)
+            let fadeOut = min(1.0, (1.0 - progress) / 0.30)
+            let alpha = 0.28 * fadeIn * fadeOut
+            guard alpha > 0.02 else { continue }
+
+            ctx.setStrokeColor(tint.withAlphaComponent(alpha).cgColor)
+            ctx.setLineWidth(max(1.4, 1.2 + t * 2.2))
+            ctx.move(to: CGPoint(x: leftX, y: yBase))
+            ctx.addLine(to: CGPoint(x: midX, y: yTip))
+            ctx.addLine(to: CGPoint(x: rightX, y: yBase))
+            ctx.strokePath()
+        }
+        ctx.restoreGState()
+    }
+
+    /// Scrolling curved highway streetlights casting warm amber light pools onto outer asphalt edges (Night)
+    private func drawHighwayStreetlights(
+        ctx: CGContext,
+        canvasWidth w: CGFloat,
+        horizonY: CGFloat,
+        roadSpanY: CGFloat,
+        laneCount: Int,
+        laneX: (CGFloat, CGFloat) -> CGFloat
+    ) {
+        let poleCount = 4
+        for i in 0..<poleCount {
+            let raw = (CGFloat(i) + scrollPhase).truncatingRemainder(dividingBy: CGFloat(poleCount)) / CGFloat(poleCount)
+            let t = raw * raw
+            if t < 0.05 || t > 0.96 { continue }
+            let alpha = min(0.88, 0.20 + t * 0.70)
+            let groundY = horizonY + roadSpanY * t
+            let poleH = 22.0 + t * 76.0
+            let armLen = 8.0 + t * 24.0
+            let poleW = max(1.3, 1.1 + t * 2.6)
+
+            for isRight in [false, true] {
+                let sideSlot: CGFloat = isRight ? (CGFloat(laneCount) + 0.24) : -0.24
+                let baseX = laneX(sideSlot, t)
+                guard baseX > -40 && baseX < w + 40 else { continue }
+                let dir: CGFloat = isRight ? -1.0 : 1.0
+                let topX = baseX
+                let topY = groundY - poleH
+                let headX = baseX + dir * armLen
+                let headY = topY - poleH * 0.06
+
+                // Warm amber light pool cast across outer asphalt shoulder
+                ctx.saveGState()
+                ctx.setBlendMode(.screen)
+                let poolCols: [CGColor] = [
+                    UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 0.14 * alpha).cgColor,
+                    UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.0).cgColor
+                ]
+                if let pg = CGGradient(colorsSpace: rgbColorSpace, colors: poolCols as CFArray, locations: [0, 1]) {
+                    ctx.translateBy(x: headX + dir * (6.0 * t), y: groundY)
+                    ctx.scaleBy(x: max(0.05, (22.0 + t * 44.0) / 100.0), y: max(0.05, (8.0 + t * 18.0) / 100.0))
+                    ctx.drawRadialGradient(pg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
+                }
+                ctx.restoreGState()
+
+                // Sleek curved metallic mast + overhang arm
+                ctx.saveGState()
+                ctx.setStrokeColor(UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: alpha).cgColor)
+                ctx.setLineWidth(poleW)
+                ctx.setLineCap(.round)
+                ctx.move(to: CGPoint(x: baseX, y: groundY))
+                ctx.addLine(to: CGPoint(x: topX, y: topY + poleH * 0.12))
+                ctx.addQuadCurve(
+                    to: CGPoint(x: headX, y: headY),
+                    control: CGPoint(x: topX, y: headY - poleH * 0.03)
+                )
+                ctx.strokePath()
+
+                // Glowing lamp head bulb halo
+                ctx.setBlendMode(.screen)
+                let lampCols: [CGColor] = [
+                    UIColor(red: 255/255, green: 248/255, blue: 214/255, alpha: 0.92 * alpha).cgColor,
+                    UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 0.40 * alpha).cgColor,
+                    UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.0).cgColor
+                ]
+                if let lg = CGGradient(colorsSpace: rgbColorSpace, colors: lampCols as CFArray, locations: [0, 0.35, 1]) {
+                    let pt = CGPoint(x: headX, y: headY)
+                    ctx.drawRadialGradient(lg, startCenter: pt, startRadius: 0.5, endCenter: pt, endRadius: 5.5 + t * 14.0, options: [])
+                }
+                ctx.restoreGState()
+            }
         }
     }
 
-    /// Multi-stage automotive lighting: DRL corner accents + Cốt (Low Beam) + Pha (High Beam Matrix LED)
+    /// Soft feathered volumetric automotive lighting: DRL corner accents + Cốt (Low Beam) + Pha (High Beam Matrix LED)
+    /// Uses layered elongated radial gradients with `.screen` blending — ZERO hard polygonal triangle edges or X-seams!
     private func drawEgoHeadlights(
         ctx: CGContext,
         egoCenterX: CGFloat,
@@ -1106,85 +1414,127 @@ final class AdasRoadView: UIView {
         highBeamAlpha: CGFloat,
         curvature: CGFloat
     ) {
-        ctx.saveGState()
         let drlY = egoY - egoH * 0.42
+        ctx.saveGState()
+        // Clip ONLY behind the front bumper so glow never bleeds onto the rear trunk while all forward edges stay 100% soft
+        ctx.clip(to: CGRect(x: -500, y: -500, width: bounds.width + 1000, height: drlY + 506))
+        ctx.setBlendMode(.screen)
+
+        // Crisp DRL LED signature points always softly lit
         for sign in [CGFloat(-1), CGFloat(1)] {
-            let lx = egoCenterX + sign * egoW * 0.31
-            // Crisp DRL LED signature points always softly lit
+            let lx = egoCenterX + sign * egoW * 0.30
             let drlColors: [CGColor] = [
-                UIColor(red: 240/255, green: 249/255, blue: 255/255, alpha: 0.72).cgColor,
+                UIColor(red: 240/255, green: 249/255, blue: 255/255, alpha: 0.78).cgColor,
                 UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.0).cgColor
             ]
             if let dGrad = CGGradient(colorsSpace: rgbColorSpace, colors: drlColors as CFArray, locations: [0, 1]) {
                 let pt = CGPoint(x: lx, y: drlY)
-                ctx.drawRadialGradient(dGrad, startCenter: pt, startRadius: 1, endCenter: pt, endRadius: 12, options: [])
+                ctx.drawRadialGradient(dGrad, startCenter: pt, startRadius: 1, endCenter: pt, endRadius: 11, options: [])
             }
         }
 
-        // Low Beam (Cốt): wide asymmetric warm-white fan
+        // Low Beam (Cốt): unified soft feathered wide daylight carpet + twin outward throws (no X overlap!)
         if lowBeamAlpha > 0.02 {
-            let reach = max(92, egoLaneW * 1.48)
-            let tipX = egoCenterX + curvature * 34.0
-            for sign in [CGFloat(-1), CGFloat(1)] {
-                let lx = egoCenterX + sign * egoW * 0.31
-                let ly = drlY
-                let cone = UIBezierPath()
-                cone.move(to: CGPoint(x: lx - 4, y: ly))
-                cone.addLine(to: CGPoint(x: lx + 4, y: ly))
-                cone.addLine(to: CGPoint(x: tipX + sign * egoW * 1.12, y: ly - reach))
-                cone.addLine(to: CGPoint(x: tipX - sign * egoW * 0.14, y: ly - reach))
-                cone.close()
+            let lowReach = max(112, egoLaneW * 1.58)
+            let lowSpread = max(egoW * 1.95, egoLaneW * 1.02)
+            let curveShift = curvature * 26.0
 
+            // Layer 1: Unified wide low-beam road wash
+            let carpetCols: [CGColor] = [
+                UIColor(red: 255/255, green: 250/255, blue: 232/255, alpha: 0.44 * lowBeamAlpha).cgColor,
+                UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.22 * lowBeamAlpha).cgColor,
+                UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
+            ]
+            if let g = CGGradient(colorsSpace: rgbColorSpace, colors: carpetCols as CFArray, locations: [0, 0.45, 1]) {
                 ctx.saveGState()
-                ctx.addPath(cone.cgPath)
-                ctx.clip()
-                let lowCols: [CGColor] = [
-                    UIColor(red: 255/255, green: 250/255, blue: 224/255, alpha: 0.42 * lowBeamAlpha).cgColor,
-                    UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.18 * lowBeamAlpha).cgColor,
-                    UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
-                ]
-                if let g = CGGradient(colorsSpace: rgbColorSpace, colors: lowCols as CFArray, locations: [0, 0.45, 1]) {
-                    ctx.drawLinearGradient(g, start: CGPoint(x: lx, y: ly), end: CGPoint(x: tipX + sign * egoW * 0.50, y: ly - reach), options: [])
+                ctx.translateBy(x: egoCenterX + curveShift * 0.65, y: drlY - lowReach * 0.44)
+                ctx.scaleBy(x: max(0.05, lowSpread / 100.0), y: max(0.05, (lowReach * 0.62) / 100.0))
+                ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
+                ctx.restoreGState()
+            }
+
+            // Layer 2: Twin soft feathered asymmetric lamp throws angled slightly OUTWARD (never crossing)
+            let throwCols: [CGColor] = [
+                UIColor(red: 255/255, green: 252/255, blue: 238/255, alpha: 0.36 * lowBeamAlpha).cgColor,
+                UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.13 * lowBeamAlpha).cgColor,
+                UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
+            ]
+            if let tg = CGGradient(colorsSpace: rgbColorSpace, colors: throwCols as CFArray, locations: [0, 0.48, 1]) {
+                for sign in [CGFloat(-1), CGFloat(1)] {
+                    ctx.saveGState()
+                    ctx.translateBy(x: egoCenterX + sign * egoW * 0.28 + curveShift * 0.45, y: drlY - lowReach * 0.30)
+                    ctx.rotate(by: sign * 0.14)
+                    ctx.scaleBy(x: max(0.05, (egoW * 0.80) / 100.0), y: max(0.05, (lowReach * 0.55) / 100.0))
+                    ctx.drawRadialGradient(tg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
+                    ctx.restoreGState()
                 }
+            }
+
+            // Layer 3: Bright soft near-hood spill
+            let hoodCols: [CGColor] = [
+                UIColor(red: 255/255, green: 252/255, blue: 240/255, alpha: 0.42 * lowBeamAlpha).cgColor,
+                UIColor(red: 255/255, green: 250/255, blue: 232/255, alpha: 0.0).cgColor
+            ]
+            if let ng = CGGradient(colorsSpace: rgbColorSpace, colors: hoodCols as CFArray, locations: [0, 1]) {
+                ctx.saveGState()
+                ctx.translateBy(x: egoCenterX, y: drlY - 12)
+                ctx.scaleBy(x: max(0.05, (egoW * 0.72) / 100.0), y: 0.28)
+                ctx.drawRadialGradient(ng, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
                 ctx.restoreGState()
             }
         }
 
-        // High Beam (Pha): long-range piercing blue-white matrix beam toward horizon
+        // High Beam (Pha): long-range soft volumetric Matrix LED corridor piercing toward horizon
         if highBeamAlpha > 0.02 {
-            let reach = max(175, (drlY - horizonY) * 0.90)
-            let tipX = egoCenterX + curvature * 58.0
-            for sign in [CGFloat(-1), CGFloat(1)] {
-                let lx = egoCenterX + sign * egoW * 0.28
-                let ly = drlY
-                let farCone = UIBezierPath()
-                farCone.move(to: CGPoint(x: lx - 3, y: ly))
-                farCone.addLine(to: CGPoint(x: lx + 3, y: ly))
-                farCone.addLine(to: CGPoint(x: tipX + sign * egoW * 0.95, y: ly - reach))
-                farCone.addLine(to: CGPoint(x: tipX - sign * egoW * 0.22, y: ly - reach))
-                farCone.close()
+            let highReach = max(210, (drlY - horizonY) * 0.94)
+            let curveShift = curvature * 54.0
 
+            // Layer 1: Wide outer ice-blue atmospheric bloom corridor
+            let outerCols: [CGColor] = [
+                UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.44 * highBeamAlpha).cgColor,
+                UIColor(red: 147/255, green: 197/255, blue: 253/255, alpha: 0.24 * highBeamAlpha).cgColor,
+                UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 0.0).cgColor
+            ]
+            if let og = CGGradient(colorsSpace: rgbColorSpace, colors: outerCols as CFArray, locations: [0, 0.48, 1]) {
                 ctx.saveGState()
-                ctx.addPath(farCone.cgPath)
-                ctx.clip()
-                let hiCols: [CGColor] = [
-                    UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.58 * highBeamAlpha).cgColor,
-                    UIColor(red: 147/255, green: 197/255, blue: 253/255, alpha: 0.28 * highBeamAlpha).cgColor,
-                    UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 0.0).cgColor
-                ]
-                if let g = CGGradient(colorsSpace: rgbColorSpace, colors: hiCols as CFArray, locations: [0, 0.42, 1]) {
-                    ctx.drawLinearGradient(g, start: CGPoint(x: lx, y: ly), end: CGPoint(x: tipX + sign * egoW * 0.35, y: ly - reach), options: [])
-                }
+                ctx.translateBy(x: egoCenterX + curveShift * 0.55, y: drlY - highReach * 0.48)
+                ctx.scaleBy(x: max(0.05, max(egoW * 1.55, egoLaneW * 0.92) / 100.0), y: max(0.05, (highReach * 0.64) / 100.0))
+                ctx.drawRadialGradient(og, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
                 ctx.restoreGState()
+            }
 
-                // Intense headlamp lens flare bloom
-                let flareCols: [CGColor] = [
-                    UIColor.white.withAlphaComponent(0.95 * highBeamAlpha).cgColor,
-                    UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.0).cgColor
-                ]
-                if let fg = CGGradient(colorsSpace: rgbColorSpace, colors: flareCols as CFArray, locations: [0, 1]) {
-                    let pt = CGPoint(x: lx, y: ly)
-                    ctx.drawRadialGradient(fg, startCenter: pt, startRadius: 1, endCenter: pt, endRadius: 18, options: [])
+            // Layer 2: Twin intense pure-white Matrix LED projector shafts converging down the highway
+            let shaftCols: [CGColor] = [
+                UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.58 * highBeamAlpha).cgColor,
+                UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.22 * highBeamAlpha).cgColor,
+                UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 0.0).cgColor
+            ]
+            if let sg = CGGradient(colorsSpace: rgbColorSpace, colors: shaftCols as CFArray, locations: [0, 0.45, 1]) {
+                for sign in [CGFloat(-1), CGFloat(1)] {
+                    ctx.saveGState()
+                    ctx.translateBy(x: egoCenterX + sign * egoW * 0.22 + curveShift * 0.52, y: drlY - highReach * 0.44)
+                    ctx.rotate(by: -sign * 0.04 + curvature * 0.12)
+                    ctx.scaleBy(x: max(0.05, (egoW * 0.44) / 100.0), y: max(0.05, (highReach * 0.58) / 100.0))
+                    ctx.drawRadialGradient(sg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
+                    ctx.restoreGState()
+                }
+            }
+
+            // Layer 3: Crisp headlamp lens flare bloom + thin horizontal anamorphic streak
+            let flareCols: [CGColor] = [
+                UIColor.white.withAlphaComponent(0.92 * highBeamAlpha).cgColor,
+                UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.35 * highBeamAlpha).cgColor,
+                UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.0).cgColor
+            ]
+            if let fg = CGGradient(colorsSpace: rgbColorSpace, colors: flareCols as CFArray, locations: [0, 0.35, 1]) {
+                for sign in [CGFloat(-1), CGFloat(1)] {
+                    let pt = CGPoint(x: egoCenterX + sign * egoW * 0.29, y: drlY)
+                    ctx.drawRadialGradient(fg, startCenter: pt, startRadius: 0.5, endCenter: pt, endRadius: 18, options: [])
+                    ctx.saveGState()
+                    ctx.translateBy(x: pt.x, y: pt.y)
+                    ctx.scaleBy(x: 0.24, y: 0.028)
+                    ctx.drawRadialGradient(fg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
+                    ctx.restoreGState()
                 }
             }
         }
@@ -1286,110 +1636,6 @@ final class AdasRoadView: UIView {
             ctx.drawRadialGradient(g, startCenter: lp, startRadius: 1, endCenter: lp, endRadius: r, options: [])
             ctx.drawRadialGradient(g, startCenter: rp, startRadius: 1, endCenter: rp, endRadius: r, options: [])
         }
-        ctx.restoreGState()
-    }
-
-    /// Sleek glassmorphic bottom cockpit pill showing active beam (PHA/CỐT/AUTO/DRL) & GPS brake / road name
-    private func drawCockpitStatusPill(
-        ctx: CGContext,
-        canvasWidth w: CGFloat,
-        canvasHeight h: CGFloat,
-        safeBottom: CGFloat,
-        snap: TelemetrySnapshot,
-        laneCount: Int,
-        roadName: String,
-        hasMinSpeed: Bool
-    ) {
-        let minAllowedX: CGFloat = hasMinSpeed ? 164 : 132
-        let maxAllowedX: CGFloat = w - 84
-        let availW = maxAllowedX - minAllowedX
-        guard availW >= 96 else { return }
-
-        let beam = AppTheme.headlightMode
-        let beamActiveHigh = (displayHighBeamAlpha > 0.4)
-        let beamActiveLow = (displayLowBeamAlpha > 0.4)
-        let beamTag: String
-        let beamColor: UIColor
-        if beam == .auto {
-            beamTag = beamActiveHigh ? "AUTO PHA" : (beamActiveLow ? "AUTO CỐT" : "AUTO")
-            beamColor = beamActiveHigh ? UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 1) : UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
-        } else if beam == .highBeam {
-            beamTag = "PHA"
-            beamColor = UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 1)
-        } else if beam == .lowBeam {
-            beamTag = "CỐT"
-            beamColor = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
-        } else {
-            beamTag = "DRL"
-            beamColor = UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 1)
-        }
-
-        let mainText: String
-        let mainColor: UIColor
-        if snap.egoHardBraking {
-            mainText = "PHANH GẤP"
-            mainColor = UIColor(red: 255/255, green: 80/255, blue: 80/255, alpha: 1)
-        } else if snap.egoBrakingActive {
-            mainText = "ĐANG PHANH"
-            mainColor = UIColor(red: 251/255, green: 146/255, blue: 60/255, alpha: 1)
-        } else if !roadName.isEmpty {
-            mainText = roadName
-            mainColor = .white
-        } else {
-            mainText = "\(laneCount) làn • \(snap.isDashcamFeedActive ? "Dashcam" : "ADAS 3D")"
-            mainColor = UIColor.white.withAlphaComponent(0.92)
-        }
-
-        let tagFont = UIFont.systemFont(ofSize: 10.5, weight: .heavy)
-        let mainFont = UIFont.systemFont(ofSize: 11.5, weight: .semibold)
-        let tagAttrs: [NSAttributedString.Key: Any] = [.font: tagFont, .foregroundColor: beamColor]
-        let mainAttrs: [NSAttributedString.Key: Any] = [.font: mainFont, .foregroundColor: mainColor]
-        let tagSz = (beamTag as NSString).size(withAttributes: tagAttrs)
-        let maxMainW = max(30, availW - tagSz.width - 42)
-        let mainSz = (mainText as NSString).size(withAttributes: mainAttrs)
-        let clampedMainW = min(maxMainW, mainSz.width)
-
-        let pillW = min(availW, 12 + 8 + 5 + tagSz.width + 10 + clampedMainW + 12)
-        let pillH: CGFloat = 32
-        let idealCenterX = w * 0.5
-        let clampedCenterX = max(minAllowedX + pillW * 0.5, min(maxAllowedX - pillW * 0.5, idealCenterX))
-        let pillY = h - safeBottom - 36 - pillH * 0.5
-        let pillRect = CGRect(x: clampedCenterX - pillW * 0.5, y: pillY, width: pillW, height: pillH)
-
-        ctx.saveGState()
-        let bg = snap.egoHardBraking
-            ? UIColor(red: 127/255, green: 29/255, blue: 29/255, alpha: 0.90)
-            : UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.80)
-        let border = snap.egoBrakingActive
-            ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.85)
-            : UIColor.white.withAlphaComponent(0.20)
-        let path = UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5)
-        ctx.setFillColor(bg.cgColor)
-        ctx.setStrokeColor(border.cgColor)
-        ctx.setLineWidth(1.2)
-        ctx.addPath(path.cgPath)
-        ctx.drawPath(using: .fillStroke)
-
-        // Glowing beam dot
-        let dotX = pillRect.minX + 12
-        let dotY = pillRect.midY
-        ctx.setFillColor(beamColor.cgColor)
-        ctx.fillEllipse(in: CGRect(x: dotX - 3.5, y: dotY - 3.5, width: 7, height: 7))
-
-        let tagX = dotX + 8
-        (beamTag as NSString).draw(at: CGPoint(x: tagX, y: pillRect.midY - tagSz.height * 0.5), withAttributes: tagAttrs)
-
-        let divX = tagX + tagSz.width + 6
-        ctx.setFillColor(UIColor.white.withAlphaComponent(0.22).cgColor)
-        ctx.fill(CGRect(x: divX, y: pillRect.midY - 7, width: 1, height: 14))
-
-        let mainX = divX + 6
-        (mainText as NSString).draw(
-            with: CGRect(x: mainX, y: pillRect.midY - mainSz.height * 0.5, width: clampedMainW, height: mainSz.height),
-            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-            attributes: mainAttrs,
-            context: nil
-        )
         ctx.restoreGState()
     }
 

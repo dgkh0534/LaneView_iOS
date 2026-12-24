@@ -18,6 +18,7 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
     private var prevSpeedTimestamp: Date? = nil
     private var smoothedAccelMps2: Double = 0
     private var egoBrakeHoldUntil: Date = .distantPast
+    private var brakeReleaseWorkItem: DispatchWorkItem?
 
     private override init() {
         super.init()
@@ -145,14 +146,15 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
         let finalKmh = Int((smoothSpeedMs * 3.6).rounded())
         let course = (loc.course >= 0 && smoothSpeedMs >= 1.2) ? loc.course : lastHeadingDeg
 
-        // Real GPS longitudinal acceleration & braking detection (with hysteresis to reject parked jitter)
+        // Real GPS longitudinal acceleration & braking detection (with hysteresis + auto-release when parked)
+        let now = Date()
         if let prevTs = prevSpeedTimestamp {
             let dt = loc.timestamp.timeIntervalSince(prevTs)
             if dt >= 0.25 && dt <= 3.5 {
                 let rawAccel = max(-10.0, min(8.0, (smoothSpeedMs - prevSmoothSpeedMs) / dt))
                 smoothedAccelMps2 = smoothedAccelMps2 * 0.45 + rawAccel * 0.55
-                if (smoothedAccelMps2 <= -1.05 && prevSmoothSpeedMs >= 1.8) || (finalKmh == 0 && prevSmoothSpeedMs >= 1.2) {
-                    egoBrakeHoldUntil = loc.timestamp.addingTimeInterval(finalKmh == 0 ? 2.2 : 1.15)
+                if (smoothedAccelMps2 <= -1.15 && prevSmoothSpeedMs >= 2.2) || (finalKmh == 0 && prevSmoothSpeedMs >= 2.2) {
+                    egoBrakeHoldUntil = now.addingTimeInterval(finalKmh == 0 ? 1.8 : 1.15)
                 } else if smoothedAccelMps2 >= 0.45 {
                     egoBrakeHoldUntil = .distantPast
                 }
@@ -162,9 +164,27 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
         }
         prevSmoothSpeedMs = smoothSpeedMs
         prevSpeedTimestamp = loc.timestamp
-        let isBrakingNow = (loc.timestamp < egoBrakeHoldUntil)
+        let isBrakingNow = (now < egoBrakeHoldUntil)
         let isHardBrakingNow = isBrakingNow && (smoothedAccelMps2 <= -2.55)
         let accelNow = smoothedAccelMps2
+
+        // Ensure brake lights ALWAYS release when the vehicle stops and didUpdateLocations pauses
+        brakeReleaseWorkItem?.cancel()
+        brakeReleaseWorkItem = nil
+        if isBrakingNow {
+            let releaseDelay = max(0.35, egoBrakeHoldUntil.timeIntervalSince(now) + 0.12)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, Date() >= self.egoBrakeHoldUntil else { return }
+                self.smoothedAccelMps2 = 0
+                TelemetryStore.shared.update { snap in
+                    snap.egoBrakingActive = false
+                    snap.egoHardBraking = false
+                    snap.egoAccelerationMps2 = 0
+                }
+            }
+            brakeReleaseWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + releaseDelay, execute: work)
+        }
 
         // Accumulate live trip distance & moving duration (reject GPS teleport jumps)
         var deltaDistM = 0.0
