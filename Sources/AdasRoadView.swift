@@ -306,7 +306,9 @@ final class AdasRoadView: UIView {
 
         let isDark = isHudMirrorMode || (traitCollection.userInterfaceStyle == .dark)
         let snap = TelemetryStore.shared.snapshot
-        let laneCount = max(2, min(4, snap.autoLaneCount))
+        let rawLaneCount = max(2, min(4, snap.autoLaneCount))
+        let hasLeftLaneVehicle = snap.aiCameraActive && renderVehicles.values.contains { $0.alpha > 0.05 && $0.displayLaneOffset < -0.55 }
+        let laneCount = (rawLaneCount == 2 && hasLeftLaneVehicle) ? 3 : rawLaneCount
         let speedKmh = snap.speedKmh ?? 0
         let isOverspeed = speedKmh > snap.speedLimitKmh && speedKmh > 0
         let isDanger = isOverspeed || snap.fcwWarning
@@ -707,10 +709,13 @@ final class AdasRoadView: UIView {
             let sortedCars = renderVehicles.values.sorted { $0.displayDepth > $1.displayDepth }
             for car in sortedCars {
                 let continuousLane = CGFloat(egoLaneIndex) + car.displayLaneOffset
-                guard continuousLane >= -0.90 && continuousLane <= CGFloat(laneCount) - 0.10 else { continue }
+                guard continuousLane >= -1.15 && continuousLane <= CGFloat(laneCount) + 0.15 else { continue }
                 guard car.alpha > 0.02 else { continue }
 
-                let t = max(minLeadT, min(maxLeadT, maxLeadT - car.displayDepth * (maxLeadT - minLeadT)))
+                let rawT = maxLeadT - car.displayDepth * (maxLeadT - minLeadT)
+                let isSideLane = abs(car.displayLaneOffset) >= 0.55
+                let upperT = isSideLane ? min(egoT + 0.04, 0.82) : maxLeadT
+                let t = max(minLeadT, min(upperT, rawT))
                 let carY = horizonY + roadSpanY * t
                 let carX = laneX(index: continuousLane + 0.5, at: t)
                 let laneW = singleLaneWidth(at: t)

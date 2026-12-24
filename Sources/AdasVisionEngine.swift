@@ -1213,25 +1213,49 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var rawSignDetections: [RawSignDetection] = []
         var vnModelLightColor: String? = nil
 
-        // 1A. CoreML YOLO26s / YOLO11s (Supports both NMS-wrapped VNRecognizedObjectObservation & End-to-End [1,N,6] tensors)
+        // 1A. CoreML YOLO26s / YOLO11s — Dual-Pass: Full-Frame (.scaleFit) + Road-Band Zoom (SAHI-Lite for distant bikes/cars)
         if let mlModel = coreMLModel {
+            let fullROI = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
             let mlReq = VNCoreMLRequest(model: mlModel) { req, _ in
                 if let objs = req.results as? [VNRecognizedObjectObservation] {
-                    let parsed = self.extractCoreMLObjects(objs)
-                    rawDetections = parsed.vehicles
-                    detectedTrafficLightBox = parsed.trafficLightBox
-                    detectedStopSign = parsed.hasStopSign
-                    detectedPedestrianHazard = parsed.hasPedestrianHazard
+                    let parsed = self.extractCoreMLObjects(objs, tileROI: fullROI)
+                    rawDetections.append(contentsOf: parsed.vehicles)
+                    if detectedTrafficLightBox == nil { detectedTrafficLightBox = parsed.trafficLightBox }
+                    if parsed.hasStopSign { detectedStopSign = true }
+                    if parsed.hasPedestrianHazard { detectedPedestrianHazard = true }
                 } else if let feats = req.results as? [VNCoreMLFeatureValueObservation] {
-                    let parsed = self.extractEndToEndYoloObjects(feats)
-                    rawDetections = parsed.vehicles
-                    detectedTrafficLightBox = parsed.trafficLightBox
-                    detectedStopSign = parsed.hasStopSign
-                    detectedPedestrianHazard = parsed.hasPedestrianHazard
+                    let parsed = self.extractEndToEndYoloObjects(feats, frameW: pxW, frameH: pxH, tileROI: fullROI)
+                    rawDetections.append(contentsOf: parsed.vehicles)
+                    if detectedTrafficLightBox == nil { detectedTrafficLightBox = parsed.trafficLightBox }
+                    if parsed.hasStopSign { detectedStopSign = true }
+                    if parsed.hasPedestrianHazard { detectedPedestrianHazard = true }
                 }
             }
-            mlReq.imageCropAndScaleOption = .scaleFill
+            mlReq.imageCropAndScaleOption = .scaleFit
             stage1Requests.append(mlReq)
+
+            // Secondary Road-Band Zoom pass (nominal/fair thermals) sharply magnifies distant motorbikes & adjacent lanes
+            if thermalState == .nominal || thermalState == .fair {
+                let roadBandROI = CGRect(x: 0.0, y: 0.14, width: 1.0, height: 0.58)
+                let bandReq = VNCoreMLRequest(model: mlModel) { req, _ in
+                    if let objs = req.results as? [VNRecognizedObjectObservation] {
+                        let parsed = self.extractCoreMLObjects(objs, tileROI: roadBandROI)
+                        rawDetections.append(contentsOf: parsed.vehicles)
+                        if detectedTrafficLightBox == nil { detectedTrafficLightBox = parsed.trafficLightBox }
+                        if parsed.hasStopSign { detectedStopSign = true }
+                        if parsed.hasPedestrianHazard { detectedPedestrianHazard = true }
+                    } else if let feats = req.results as? [VNCoreMLFeatureValueObservation] {
+                        let parsed = self.extractEndToEndYoloObjects(feats, frameW: pxW, frameH: pxH, tileROI: roadBandROI)
+                        rawDetections.append(contentsOf: parsed.vehicles)
+                        if detectedTrafficLightBox == nil { detectedTrafficLightBox = parsed.trafficLightBox }
+                        if parsed.hasStopSign { detectedStopSign = true }
+                        if parsed.hasPedestrianHazard { detectedPedestrianHazard = true }
+                    }
+                }
+                bandReq.regionOfInterest = roadBandROI
+                bandReq.imageCropAndScaleOption = .scaleFit
+                stage1Requests.append(bandReq)
+            }
         } else {
             let salReq = VNGenerateObjectnessBasedSaliencyImageRequest { req, _ in
                 if let obs = req.results?.first as? VNSaliencyImageObservation,
@@ -1291,6 +1315,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             try handler.perform(stage1Requests)
         } catch {
             return
+        }
+
+        // Merge & class-aware NMS across full-frame + road-band passes (protects motorbikes/bicycles)
+        if !rawDetections.isEmpty {
+            rawDetections = mergeVehicleDetections(rawDetections)
         }
 
         // 2C. Deduplicate overlapping tile sign detections & run 1080p Crop-OCR verification on speed-limit signs
@@ -1727,8 +1756,69 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
     }
 
-    // MARK: - Stage 1A: CoreML YOLO11s Extraction (High + Low Confidence for ByteTrack, Traffic Light, Stop Sign)
-    private func extractCoreMLObjects(_ observations: [VNRecognizedObjectObservation]) -> (
+    // MARK: - Stage 1A: CoreML YOLO26s/YOLO11s Extraction (Class-Aware Gates + Rider Boost + Dual-Pass ROI Mapping)
+    private func isRiderAssociated(personBoxes: [CGRect], bikeBox: CGRect) -> Bool {
+        return personBoxes.contains { p in
+            let dx = abs(p.midX - bikeBox.midX)
+            let maxHalf = max(bikeBox.width, p.width) * 0.90
+            let verticalMatch = (p.minY <= bikeBox.maxY + bikeBox.height * 0.25) && (p.maxY >= bikeBox.midY)
+            return dx <= maxHalf && verticalMatch
+        }
+    }
+
+    private func mergeVehicleDetections(_ candidates: [RawVehicleDetection]) -> [RawVehicleDetection] {
+        let sorted = candidates.sorted { $0.confidence > $1.confidence }
+        var kept: [RawVehicleDetection] = []
+        for det in sorted {
+            let detIsTwoWheeler = (det.kind == .motorbike || det.kind == .bicycle)
+            var matched = false
+            for existingIdx in kept.indices {
+                let existing = kept[existingIdx]
+                let iou = boxIoU(existing.box, det.box)
+                if iou < 0.45 { continue }
+
+                let existingIsTwoWheeler = (existing.kind == .motorbike || existing.kind == .bicycle)
+                if existing.kind == det.kind {
+                    if iou >= 0.50 {
+                        matched = true
+                        break
+                    }
+                } else if !existingIsTwoWheeler && detIsTwoWheeler {
+                    let aspect = det.box.width / max(0.001, det.box.height)
+                    // Never let a larger vehicle swallow a motorbike/bicycle unless heavily overlapping
+                    if existing.kind == .car && det.kind == .motorbike && aspect < 0.80 && iou >= 0.55 {
+                        kept[existingIdx] = det
+                        matched = true
+                        break
+                    } else if iou >= 0.74 {
+                        matched = true
+                        break
+                    }
+                } else if existingIsTwoWheeler && !detIsTwoWheeler {
+                    if iou >= 0.74 {
+                        matched = true
+                        break
+                    }
+                } else {
+                    // Car vs Truck vs Bus
+                    if iou >= 0.62 {
+                        let aspect = det.box.width / max(0.001, det.box.height)
+                        if existing.kind == .car && (det.kind == .truck || det.kind == .bus) && (aspect <= 1.25 || det.box.width >= 0.15) {
+                            kept[existingIdx] = det
+                        }
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if !matched {
+                kept.append(det)
+            }
+        }
+        return kept
+    }
+
+    private func extractCoreMLObjects(_ observations: [VNRecognizedObjectObservation], tileROI: CGRect) -> (
         vehicles: [RawVehicleDetection],
         trafficLightBox: CGRect?,
         hasStopSign: Bool,
@@ -1738,15 +1828,25 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var bestTrafficLight: (box: CGRect, conf: Float)? = nil
         var hasStopSign = false
 
-        for obs in observations where obs.confidence >= 0.35 {
+        func toFullFrame(_ local: CGRect) -> CGRect {
+            return CGRect(
+                x: tileROI.origin.x + local.origin.x * tileROI.width,
+                y: tileROI.origin.y + local.origin.y * tileROI.height,
+                width: local.width * tileROI.width,
+                height: local.height * tileROI.height
+            )
+        }
+
+        for obs in observations where obs.confidence >= 0.25 {
             guard let lbl = obs.labels.first?.identifier.lowercased() else { continue }
+            let fb = toFullFrame(obs.boundingBox)
             if lbl == "person" {
-                personBoxes.append(obs.boundingBox)
-            } else if lbl == "traffic light" && obs.confidence >= 0.42 && obs.boundingBox.midY >= 0.45 {
+                personBoxes.append(fb)
+            } else if lbl == "traffic light" && obs.confidence >= 0.40 && fb.midY >= 0.45 {
                 if bestTrafficLight == nil || obs.confidence > bestTrafficLight!.conf {
-                    bestTrafficLight = (obs.boundingBox, obs.confidence)
+                    bestTrafficLight = (fb, obs.confidence)
                 }
-            } else if lbl == "stop sign" && obs.confidence >= 0.50 && obs.boundingBox.midY >= 0.35 {
+            } else if lbl == "stop sign" && obs.confidence >= 0.48 && fb.midY >= 0.35 {
                 hasStopSign = true
             }
         }
@@ -1758,63 +1858,55 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             guard let top = obs.labels.first else { continue }
             let label = top.identifier.lowercased()
             let conf = obs.confidence
-            guard conf >= 0.16 else { continue }
+            guard conf >= 0.12 else { continue }
 
-            let b = obs.boundingBox
-            guard b.width >= 0.028 && b.width <= 0.78 else { continue }
-            guard b.height >= 0.026 && b.height <= 0.68 else { continue }
-            guard b.minY >= 0.12 && b.midY <= maxMidY else { continue }
+            let b = toFullFrame(obs.boundingBox)
+            guard b.minY >= 0.015 && b.midY <= maxMidY else { continue }
 
             var kind: DetectedVehicleType
             let highThresh: Float
             if label == "motorcycle" || label == "motorbike" {
+                guard b.width >= 0.011 && b.width <= 0.65 && b.height >= 0.020 && b.height <= 0.72 else { continue }
                 kind = .motorbike
-                highThresh = 0.34
+                highThresh = 0.22
             } else if label == "bicycle" {
+                guard b.width >= 0.011 && b.width <= 0.65 && b.height >= 0.020 && b.height <= 0.72 else { continue }
                 kind = .bicycle
-                highThresh = 0.36
+                highThresh = 0.24
             } else if label == "truck" {
+                guard b.width >= 0.022 && b.width <= 0.82 && b.height >= 0.020 && b.height <= 0.75 else { continue }
                 kind = .truck
-                highThresh = 0.36
+                highThresh = 0.30
             } else if label == "bus" {
+                guard b.width >= 0.022 && b.width <= 0.82 && b.height >= 0.020 && b.height <= 0.75 else { continue }
                 kind = .bus
-                highThresh = 0.36
+                highThresh = 0.30
             } else if label == "car" || label == "van" || label == "suv" {
-                highThresh = 0.44
+                guard b.width >= 0.022 && b.width <= 0.82 && b.height >= 0.020 && b.height <= 0.75 else { continue }
+                highThresh = 0.36
                 let aspect = b.width / max(0.001, b.height)
-                let hasRider = personBoxes.contains { p in
-                    let inter = p.intersection(b)
-                    return !inter.isNull && (inter.width * inter.height) > (b.width * b.height * 0.18)
-                }
+                let hasRider = isRiderAssociated(personBoxes: personBoxes, bikeBox: b)
                 kind = (aspect < 0.72 && hasRider) ? .motorbike : .car
             } else {
                 continue
             }
 
+            let boostedConf: Float
+            if (kind == .motorbike || kind == .bicycle) && isRiderAssociated(personBoxes: personBoxes, bikeBox: b) {
+                boostedConf = min(0.98, conf + 0.22)
+            } else {
+                boostedConf = conf
+            }
+
             candidates.append(RawVehicleDetection(
                 box: b,
                 kind: kind,
-                confidence: conf,
-                isHighConfidence: conf >= highThresh
+                confidence: boostedConf,
+                isHighConfidence: boostedConf >= highThresh
             ))
         }
 
-        // Priority-aware NMS
-        let sorted = candidates.sorted { $0.confidence > $1.confidence }
-        var kept: [RawVehicleDetection] = []
-        for det in sorted {
-            if let existingIdx = kept.firstIndex(where: { boxIoU($0.box, det.box) >= 0.48 }) {
-                let existing = kept[existingIdx]
-                let aspect = det.box.width / max(0.001, det.box.height)
-                if existing.kind == .car && (det.kind == .truck || det.kind == .bus) && (aspect <= 1.25 || det.box.width >= 0.15) {
-                    kept[existingIdx] = det
-                } else if existing.kind == .car && det.kind == .motorbike && aspect < 0.80 {
-                    kept[existingIdx] = det
-                }
-            } else {
-                kept.append(det)
-            }
-        }
+        let kept = mergeVehicleDetections(candidates)
         // VRU Pedestrian Crossing Check: standalone person in forward ego corridor (~<= 15m), not riding a motorbike/bike
         let twoWheelers = kept.filter { $0.kind == .motorbike || $0.kind == .bicycle }
         let hasPedestrianHazard = personBoxes.contains { pBox in
@@ -1826,9 +1918,14 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return (kept, bestTrafficLight?.box, hasStopSign, hasPedestrianHazard)
     }
 
-    /// Native End-to-End YOLO26 [1, N, 6] (`x1, y1, x2, y2, conf, class_id`) tensor decoder.
-    /// Ensures YOLO26s/n runs natively on Apple Neural Engine even without CoreML NMS pipeline wrapping.
-    private func extractEndToEndYoloObjects(_ observations: [VNCoreMLFeatureValueObservation]) -> (
+    /// Native End-to-End YOLO26 [1, N, 6] (`x1, y1, x2, y2, conf, class_id`) tensor decoder with .scaleFit un-letterboxing.
+    /// Ensures YOLO26s/n preserves true aspect ratio on Apple Neural Engine even without CoreML NMS pipeline wrapping.
+    private func extractEndToEndYoloObjects(
+        _ observations: [VNCoreMLFeatureValueObservation],
+        frameW: Double,
+        frameH: Double,
+        tileROI: CGRect
+    ) -> (
         vehicles: [RawVehicleDetection],
         trafficLightBox: CGRect?,
         hasStopSign: Bool,
@@ -1865,6 +1962,13 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             return arr[[row, col] as [NSNumber]].floatValue
         }
 
+        // Exact .scaleFit un-letterboxing parameters for this ROI inside 640×640 input
+        let roiW = max(1.0, frameW * Double(tileROI.width))
+        let roiH = max(1.0, frameH * Double(tileROI.height))
+        let gain = min(640.0 / roiW, 640.0 / roiH)
+        let padX = (640.0 - roiW * gain) * 0.5
+        let padY = (640.0 - roiH * gain) * 0.5
+
         // COCO 80-class IDs relevant to ADAS
         let cocoMap: [Int: String] = [
             0: "person", 1: "bicycle", 2: "car", 3: "motorcycle",
@@ -1874,87 +1978,103 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var personBoxes: [CGRect] = []
         var bestTrafficLight: (box: CGRect, conf: Float)? = nil
         var hasStopSign = false
-        var candidates: [RawVehicleDetection] = []
+        var rawObjs: [(box: CGRect, label: String, conf: Float)] = []
         let maxMidY = min(0.84, CGFloat(calibrator.horizonY) + 0.26)
 
         for i in 0..<numDets {
             let conf = readVal(i, 4)
-            if conf < 0.16 { continue }
+            if conf < 0.12 { continue }
             let clsId = Int(readVal(i, 5).rounded())
             guard let label = cocoMap[clsId] else { continue }
 
-            let x1 = readVal(i, 0)
-            let y1 = readVal(i, 1)
-            let x2 = readVal(i, 2)
-            let y2 = readVal(i, 3)
+            let x1 = Double(readVal(i, 0))
+            let y1 = Double(readVal(i, 1))
+            let x2 = Double(readVal(i, 2))
+            let y2 = Double(readVal(i, 3))
             guard x2 > x1 && y2 > y1 else { continue }
 
-            let scale: Float = (max(x2, y2) > 1.5) ? (1.0 / 640.0) : 1.0
-            let nx1 = max(0, min(1, CGFloat(x1 * scale)))
-            let ny1Top = max(0, min(1, CGFloat(y1 * scale)))
-            let nx2 = max(0, min(1, CGFloat(x2 * scale)))
-            let ny2Top = max(0, min(1, CGFloat(y2 * scale)))
-            let b = CGRect(x: nx1, y: max(0, 1.0 - ny2Top), width: nx2 - nx1, height: ny2Top - ny1Top)
+            let sToPx: Double = (max(x2, y2) > 1.5) ? 1.0 : 640.0
+            let rx1 = max(0.0, min(roiW, (x1 * sToPx - padX) / gain))
+            let ry1 = max(0.0, min(roiH, (y1 * sToPx - padY) / gain))
+            let rx2 = max(0.0, min(roiW, (x2 * sToPx - padX) / gain))
+            let ry2 = max(0.0, min(roiH, (y2 * sToPx - padY) / gain))
+            guard rx2 > rx1 && ry2 > ry1 else { continue }
+
+            let lx1 = rx1 / roiW
+            let ly1Top = ry1 / roiH
+            let lx2 = rx2 / roiW
+            let ly2Top = ry2 / roiH
+            let b = CGRect(
+                x: tileROI.origin.x + CGFloat(lx1) * tileROI.width,
+                y: tileROI.origin.y + CGFloat(max(0.0, 1.0 - ly2Top)) * tileROI.height,
+                width: CGFloat(max(0.0, lx2 - lx1)) * tileROI.width,
+                height: CGFloat(max(0.0, ly2Top - ly1Top)) * tileROI.height
+            )
 
             if label == "person" {
-                if conf >= 0.35 { personBoxes.append(b) }
+                if conf >= 0.25 { personBoxes.append(b) }
                 continue
             } else if label == "traffic light" {
-                if conf >= 0.42 && b.midY >= 0.45 {
+                if conf >= 0.40 && b.midY >= 0.45 {
                     if bestTrafficLight == nil || conf > bestTrafficLight!.conf {
                         bestTrafficLight = (b, conf)
                     }
                 }
                 continue
             } else if label == "stop sign" {
-                if conf >= 0.50 && b.midY >= 0.35 { hasStopSign = true }
+                if conf >= 0.48 && b.midY >= 0.35 { hasStopSign = true }
                 continue
             }
 
-            guard b.width >= 0.028 && b.width <= 0.78 else { continue }
-            guard b.height >= 0.026 && b.height <= 0.68 else { continue }
-            guard b.minY >= 0.12 && b.midY <= maxMidY else { continue }
+            rawObjs.append((b, label, conf))
+        }
+
+        var candidates: [RawVehicleDetection] = []
+        for obj in rawObjs {
+            let b = obj.box
+            let label = obj.label
+            let conf = obj.conf
+            guard b.minY >= 0.015 && b.midY <= maxMidY else { continue }
 
             let kind: DetectedVehicleType
             let highThresh: Float
             switch label {
-            case "motorcycle": kind = .motorbike; highThresh = 0.34
-            case "bicycle": kind = .bicycle; highThresh = 0.36
-            case "truck": kind = .truck; highThresh = 0.36
-            case "bus": kind = .bus; highThresh = 0.36
+            case "motorcycle":
+                guard b.width >= 0.011 && b.width <= 0.65 && b.height >= 0.020 && b.height <= 0.72 else { continue }
+                kind = .motorbike; highThresh = 0.22
+            case "bicycle":
+                guard b.width >= 0.011 && b.width <= 0.65 && b.height >= 0.020 && b.height <= 0.72 else { continue }
+                kind = .bicycle; highThresh = 0.24
+            case "truck":
+                guard b.width >= 0.022 && b.width <= 0.82 && b.height >= 0.020 && b.height <= 0.75 else { continue }
+                kind = .truck; highThresh = 0.30
+            case "bus":
+                guard b.width >= 0.022 && b.width <= 0.82 && b.height >= 0.020 && b.height <= 0.75 else { continue }
+                kind = .bus; highThresh = 0.30
             default:
-                highThresh = 0.44
+                guard b.width >= 0.022 && b.width <= 0.82 && b.height >= 0.020 && b.height <= 0.75 else { continue }
+                highThresh = 0.36
                 let aspect = b.width / max(0.001, b.height)
-                let hasRider = personBoxes.contains { p in
-                    let inter = p.intersection(b)
-                    return !inter.isNull && (inter.width * inter.height) > (b.width * b.height * 0.18)
-                }
+                let hasRider = isRiderAssociated(personBoxes: personBoxes, bikeBox: b)
                 kind = (aspect < 0.72 && hasRider) ? .motorbike : .car
+            }
+
+            let boostedConf: Float
+            if (kind == .motorbike || kind == .bicycle) && isRiderAssociated(personBoxes: personBoxes, bikeBox: b) {
+                boostedConf = min(0.98, conf + 0.22)
+            } else {
+                boostedConf = conf
             }
 
             candidates.append(RawVehicleDetection(
                 box: b,
                 kind: kind,
-                confidence: conf,
-                isHighConfidence: conf >= highThresh
+                confidence: boostedConf,
+                isHighConfidence: boostedConf >= highThresh
             ))
         }
 
-        let sorted = candidates.sorted { $0.confidence > $1.confidence }
-        var kept: [RawVehicleDetection] = []
-        for det in sorted {
-            if let existingIdx = kept.firstIndex(where: { boxIoU($0.box, det.box) >= 0.48 }) {
-                let existing = kept[existingIdx]
-                let aspect = det.box.width / max(0.001, det.box.height)
-                if existing.kind == .car && (det.kind == .truck || det.kind == .bus) && (aspect <= 1.25 || det.box.width >= 0.15) {
-                    kept[existingIdx] = det
-                } else if existing.kind == .car && det.kind == .motorbike && aspect < 0.80 {
-                    kept[existingIdx] = det
-                }
-            } else {
-                kept.append(det)
-            }
-        }
+        let kept = mergeVehicleDetections(candidates)
         let twoWheelers = kept.filter { $0.kind == .motorbike || $0.kind == .bicycle }
         let hasPedestrianHazard = personBoxes.contains { pBox in
             guard pBox.midX >= 0.24 && pBox.midX <= 0.76 else { return false }
@@ -2075,7 +2195,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         egoSpeedKmh: Int,
         imuPitchRad: Double
     ) -> [DetectedVehicle] {
-        let requiredHits = (coreMLModel != nil) ? 3 : 4
+        let requiredHits = (coreMLModel != nil) ? 2 : 3
         let highDets = detections.filter { $0.isHighConfidence }
         let lowDets = detections.filter { !$0.isHighConfidence }
 
@@ -2152,7 +2272,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
         // Step 4: Spawn new tentative tracks ONLY from unmatched high-confidence detections
         for (dIdx, det) in highDets.enumerated() where !matchedHighDetIndices.contains(dIdx) {
-            guard trackedVehicles.count < 14 else { break }
+            guard trackedVehicles.count < 20 else { break }
             let estMeters = estimateCalibratedDistanceMeters(box: det.box, kind: det.kind, frameW: frameW, frameH: frameH, imuPitchRad: imuPitchRad)
             let normDepth = max(0.06, min(0.86, CGFloat(estMeters) / 72.0))
             let laneResult = laneOffsetWithHysteresis(
@@ -2174,7 +2294,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 displayedMeters: max(2, min(90, Int(estMeters.rounded()))),
                 laneOffset: laneResult.discreteLane,
                 continuousLaneOffset: laneResult.continuousLane,
-                hits: 1,
+                hits: det.confidence >= 0.55 ? 2 : 1,
                 missed: 0,
                 isBraking: false,
                 brakeHits: 0,
@@ -2339,13 +2459,13 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let correctedMidX = Double(midX) - curveShiftX
 
         let lateralM = ((correctedMidX - 0.5) * camDistM) / max(0.35, fNormX)
-        let continuousLane = CGFloat(max(-1.65, min(1.65, lateralM / 3.35)))
+        let continuousLane = CGFloat(max(-1.50, min(1.50, lateralM / 3.25)))
 
         // Check if vehicle is actively cutting in toward our lane centerline
         let isCuttingInFromLeft = (lateralM < 0 && lateralVelocityX > 0.004)
         let isCuttingInFromRight = (lateralM > 0 && lateralVelocityX < -0.004)
-        let egoHalfWidth: Double = (isCuttingInFromLeft || isCuttingInFromRight) ? 1.92 : 1.60
-        let exitHalfWidth: Double = 2.00 // hysteresis before releasing an ego-lane vehicle
+        let egoHalfWidth: Double = (isCuttingInFromLeft || isCuttingInFromRight) ? 1.85 : 1.55
+        let exitHalfWidth: Double = 1.90 // hysteresis before releasing an ego-lane vehicle
 
         let discrete: Int
         if previousLane == 0 {
@@ -2367,23 +2487,28 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return interArea / unionArea
     }
 
-    /// Multi-lane vehicle filter: keeps up to 2 closest vehicles per lane (-1 left, 0 ego, +1 right), max 6 total,
-    /// deduplicating overlapping vehicles closer than 6m inside the *same* lane.
+    /// 2D Spatial Multi-Lane Filter: keeps up to 10 confirmed vehicles (up to 3 ego, 4 left, 4 right),
+    /// preserving side-by-side motorbikes & bicycles in the same lane while suppressing true 2D duplicates.
     private func deduplicateByLane(_ items: [DetectedVehicle]) -> [DetectedVehicle] {
         var kept: [DetectedVehicle] = []
-        for lane in [0, -1, 1] {
+        let laneCaps: [(lane: Int, cap: Int)] = [(0, 3), (-1, 4), (1, 4)]
+        for (lane, cap) in laneCaps {
             let laneItems = items
                 .filter { $0.laneOffset == lane }
                 .sorted { $0.estimatedMeters < $1.estimatedMeters }
             var laneKept: [DetectedVehicle] = []
             for v in laneItems {
-                if laneKept.count < 2 && !laneKept.contains(where: { abs($0.estimatedMeters - v.estimatedMeters) < 6 }) {
+                let overlaps2D = laneKept.contains { existing in
+                    abs(existing.estimatedMeters - v.estimatedMeters) < 3 &&
+                    abs(existing.continuousLaneOffset - v.continuousLaneOffset) < 0.36
+                }
+                if laneKept.count < cap && !overlaps2D {
                     laneKept.append(v)
                 }
             }
             kept.append(contentsOf: laneKept)
         }
-        return kept.sorted { $0.estimatedMeters < $1.estimatedMeters }
+        return Array(kept.sorted { $0.estimatedMeters < $1.estimatedMeters }.prefix(10))
     }
 
     // MARK: - Lead-Vehicle Rear Brake Light Detector (ROI-only, red-car-safe adaptive contrast)

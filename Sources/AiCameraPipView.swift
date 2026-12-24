@@ -14,7 +14,7 @@ final class AiCameraPipView: UIView {
     private var badgeLayers: [CATextLayer] = []
     private var signBoxLayers: [CAShapeLayer] = []
     private var signBadgeLayers: [CATextLayer] = []
-    private let maxVisibleVehicles = 6
+    private let maxVisibleVehicles = 10
     private let maxVisibleSigns = 3
 
     private let statusBg = UIView()
