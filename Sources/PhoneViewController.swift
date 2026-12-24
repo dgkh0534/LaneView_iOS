@@ -94,6 +94,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let audioBtn = UIButton(type: .system)
     private let toggle3DBtn = UIButton(type: .system)
     private let hudMirrorBtn = UIButton(type: .system)
+    private let headlightBtn = UIButton(type: .system)
     private let aiCamBtn = UIButton(type: .system)
     private let zoomInBtn = UIButton(type: .system)
     private let zoomOutBtn = UIButton(type: .system)
@@ -127,6 +128,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let gofaZoomRail = UIVisualEffectView()
     private var gofa3DDivider: UIView?
     private var gofaHudMirrorDivider: UIView?
+    private var gofaHeadlightDivider: UIView?
     private let gofaCameraBadge = UIView()
     private let gofaCameraDistLabel = UILabel()
     private let gofaCameraSubLabel = UILabel()
@@ -328,6 +330,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             topBarMaxY = max(view.safeAreaInsets.top + 88, laneGuidanceCard.frame.maxY + 8)
         } else {
             topBarMaxY = view.safeAreaInsets.top + 56
+        }
+        if isAdasMode {
+            // Full-screen ADAS 3D cockpit: search bottom sheet is completely hidden!
+            adasRoadView.viewportInsets = UIEdgeInsets(top: topBarMaxY, left: 0, bottom: view.safeAreaInsets.bottom + 16, right: 0)
+            return
         }
         let sheetH = bottomSheetHeightConstraint?.constant ?? sheetDetentHeight(for: sheetDetent)
         let clampedBottom = min(sheetH, sheetDetentHeight(for: .medium))
@@ -548,19 +555,27 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         hudMirrorBtn.isHidden = true
         hudMirrorBtn.addTarget(self, action: #selector(toggleHudMirrorMode), for: .touchUpInside)
 
+        configureRailIconButton(headlightBtn, symbol: "headlight.low.beam.fill")
+        headlightBtn.isHidden = true
+        headlightBtn.addTarget(self, action: #selector(cycleHeadlightModeTapped), for: .touchUpInside)
+        styleHeadlightButton()
+
         configureRailIconButton(zoomInBtn, symbol: "plus")
         zoomInBtn.addTarget(self, action: #selector(zoomIn), for: .touchUpInside)
 
         configureRailIconButton(zoomOutBtn, symbol: "minus")
         zoomOutBtn.addTarget(self, action: #selector(zoomOut), for: .touchUpInside)
 
-        // GOFA Upper Glass Capsule Rail: [AI Camera | Audio | 3D or HUD Mirror]
+        // GOFA Upper Glass Capsule Rail: [AI Camera | Audio | 3D or (HUD Mirror | Headlight)]
         applyGlassStyling(to: gofaActionRail, cornerRadius: 23)
         let div3D = makeHairlineDivider()
         gofa3DDivider = div3D
         let divHud = makeHairlineDivider()
         divHud.isHidden = true
         gofaHudMirrorDivider = divHud
+        let divHeadlight = makeHairlineDivider()
+        divHeadlight.isHidden = true
+        gofaHeadlightDivider = divHeadlight
         let actionCol = UIStackView(arrangedSubviews: [
             aiCamBtn,
             makeHairlineDivider(),
@@ -568,7 +583,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             div3D,
             toggle3DBtn,
             divHud,
-            hudMirrorBtn
+            hudMirrorBtn,
+            divHeadlight,
+            headlightBtn
         ])
         actionCol.translatesAutoresizingMaskIntoConstraints = false
         actionCol.axis = .vertical
@@ -2189,11 +2206,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             self.speedCircle.layer.transform = transform
             self.limitCircle.layer.transform = transform
             self.laneGuidanceCard.layer.transform = transform
-            self.bottomSheet.alpha = enabled ? 0 : 1
+            self.bottomSheet.alpha = (enabled || self.isAdasMode) ? 0 : 1
             self.alertBtn.alpha = enabled ? 0 : 1
             self.aiCameraPip.alpha = enabled ? 0 : (TelemetryStore.shared.snapshot.aiCameraActive ? 1 : 0)
         }
-        bottomSheet.isUserInteractionEnabled = !enabled
+        bottomSheet.isUserInteractionEnabled = !(enabled || isAdasMode)
         alertBtn.isUserInteractionEnabled = !enabled
         if enabled {
             adasRoadView.viewportInsets = UIEdgeInsets(top: view.safeAreaInsets.top + 48, left: 0, bottom: view.safeAreaInsets.bottom + 12, right: 0)
@@ -2201,6 +2218,40 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         } else {
             syncAdasViewportInsets()
         }
+    }
+
+    private func styleHeadlightButton() {
+        let mode = AppTheme.headlightMode
+        let cfg = UIImage.SymbolConfiguration(pointSize: 16.5, weight: .semibold)
+        let sym: String
+        let tint: UIColor
+        switch mode {
+        case .highBeam:
+            sym = "headlight.high.beam.fill"
+            tint = UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 1.0)
+        case .lowBeam:
+            sym = "headlight.low.beam.fill"
+            tint = AppTheme.accentGreen
+        case .auto:
+            sym = "headlight.low.beam.fill"
+            tint = AppTheme.accentCyan
+        case .off:
+            sym = "headlight.low.beam"
+            tint = AppTheme.textSecondary
+        }
+        headlightBtn.setImage(UIImage(systemName: sym, withConfiguration: cfg)?.withRenderingMode(.alwaysTemplate), for: .normal)
+        headlightBtn.tintColor = tint
+    }
+
+    @objc private func cycleHeadlightModeTapped() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let all = HeadlightBeamMode.allCases
+        let curIdx = all.firstIndex(of: AppTheme.headlightMode) ?? 0
+        let next = all[(curIdx + 1) % all.count]
+        AppTheme.headlightMode = next
+        styleHeadlightButton()
+        adasRoadView.setNeedsDisplay()
+        showToast("Đèn: \(next.label)")
     }
 
     @objc private func toggleAdasMode() {
@@ -2219,6 +2270,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         gofa3DDivider?.isHidden = isAdasMode
         hudMirrorBtn.isHidden = !isAdasMode
         gofaHudMirrorDivider?.isHidden = !isAdasMode
+        headlightBtn.isHidden = !isAdasMode
+        gofaHeadlightDivider?.isHidden = !isAdasMode
+        gofaZoomRail.isHidden = isAdasMode
         syncCompactOrientationControls()
         zoomInBtn.isHidden = isAdasMode
         zoomOutBtn.isHidden = isAdasMode
@@ -2228,10 +2282,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             roadNamePill.alpha = 0
             gofaCameraBadge.isHidden = true
             gofaCameraBadge.alpha = 0
-            // Auto-collapse bottom sheet when entering ADAS 3D so Ego Car & highway get maximum viewport
-            if sheetDetent != .collapsed {
-                applySheetDetent(.collapsed, animated: true)
-            }
+            sheetBackdropView.alpha = 0
+            sheetBackdropView.isUserInteractionEnabled = false
+            bottomSheet.isUserInteractionEnabled = false
+            speedCircleBottomConstraint?.constant = -(view.safeAreaInsets.bottom + 18)
+            alertBtnBottomConstraint?.constant = -(view.safeAreaInsets.bottom + 20)
+            speedCircle.alpha = 1
+            limitCircle.alpha = 1
+            minLimitCircle.alpha = minLimitCircle.isHidden ? 0 : 1
+            alertBtn.alpha = isHudMirrorMode ? 0 : 1
         }
         updatePipPositionForGuidance(animated: false)
 
@@ -2240,19 +2299,27 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             syncAdasViewportInsets()
             adasRoadView.isHidden = false
             adasRoadView.startAnimation()
-            UIView.animate(withDuration: 0.25, animations: {
+            UIView.animate(withDuration: 0.28, animations: {
                 self.adasRoadView.alpha = 1
+                self.bottomSheet.alpha = 0
+                self.view.layoutIfNeeded()
             }, completion: { _ in
                 if self.isAdasMode {
                     self.mapView.isHidden = true
+                    self.bottomSheet.isHidden = true
                 }
             })
         } else {
             mapView.isHidden = false
+            bottomSheet.isHidden = false
+            bottomSheet.isUserInteractionEnabled = true
             syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: false)
             adasRoadView.stopAnimation()
-            UIView.animate(withDuration: 0.22, animations: {
+            applySheetDetent(sheetDetent, animated: false)
+            UIView.animate(withDuration: 0.24, animations: {
                 self.adasRoadView.alpha = 0
+                self.bottomSheet.alpha = 1
+                self.view.layoutIfNeeded()
             }, completion: { _ in
                 self.adasRoadView.isHidden = true
             })
@@ -2495,6 +2562,24 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     private func syncSheetDependentUI(height: CGFloat) {
+        if isAdasMode {
+            // Full-screen ADAS 3D cockpit: keep search sheet fully hidden & HUD anchored low
+            speedCircleBottomConstraint?.constant = -(view.safeAreaInsets.bottom + 18)
+            alertBtnBottomConstraint?.constant = -(view.safeAreaInsets.bottom + 20)
+            bottomSheet.alpha = 0
+            bottomSheet.isUserInteractionEnabled = false
+            sheetBackdropView.alpha = 0
+            sheetBackdropView.isUserInteractionEnabled = false
+            speedCircle.alpha = 1
+            limitCircle.alpha = 1
+            minLimitCircle.alpha = minLimitCircle.isHidden ? 0 : 1
+            alertBtn.alpha = isHudMirrorMode ? 0 : 1
+            if !isHudMirrorMode {
+                syncAdasViewportInsets()
+            }
+            return
+        }
+
         let collapsedH = sheetDetentHeight(for: .collapsed)
         let mediumH = sheetDetentHeight(for: .medium)
         let expandedH = sheetDetentHeight(for: .expanded)

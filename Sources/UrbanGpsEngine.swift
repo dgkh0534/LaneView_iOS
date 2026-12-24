@@ -14,6 +14,10 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
     private var lastGeocodeTime: Date = .distantPast
     private var lastGeocodeLocation: CLLocation?
     private var wasOverspeedInLastTick = false
+    private var prevSmoothSpeedMs: Double = 0
+    private var prevSpeedTimestamp: Date? = nil
+    private var smoothedAccelMps2: Double = 0
+    private var egoBrakeHoldUntil: Date = .distantPast
 
     private override init() {
         super.init()
@@ -141,6 +145,27 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
         let finalKmh = Int((smoothSpeedMs * 3.6).rounded())
         let course = (loc.course >= 0 && smoothSpeedMs >= 1.2) ? loc.course : lastHeadingDeg
 
+        // Real GPS longitudinal acceleration & braking detection (with hysteresis to reject parked jitter)
+        if let prevTs = prevSpeedTimestamp {
+            let dt = loc.timestamp.timeIntervalSince(prevTs)
+            if dt >= 0.25 && dt <= 3.5 {
+                let rawAccel = max(-10.0, min(8.0, (smoothSpeedMs - prevSmoothSpeedMs) / dt))
+                smoothedAccelMps2 = smoothedAccelMps2 * 0.45 + rawAccel * 0.55
+                if (smoothedAccelMps2 <= -1.05 && prevSmoothSpeedMs >= 1.8) || (finalKmh == 0 && prevSmoothSpeedMs >= 1.2) {
+                    egoBrakeHoldUntil = loc.timestamp.addingTimeInterval(finalKmh == 0 ? 2.2 : 1.15)
+                } else if smoothedAccelMps2 >= 0.45 {
+                    egoBrakeHoldUntil = .distantPast
+                }
+            } else if dt > 3.5 {
+                smoothedAccelMps2 = 0
+            }
+        }
+        prevSmoothSpeedMs = smoothSpeedMs
+        prevSpeedTimestamp = loc.timestamp
+        let isBrakingNow = (loc.timestamp < egoBrakeHoldUntil)
+        let isHardBrakingNow = isBrakingNow && (smoothedAccelMps2 <= -2.55)
+        let accelNow = smoothedAccelMps2
+
         // Accumulate live trip distance & moving duration (reject GPS teleport jumps)
         var deltaDistM = 0.0
         var deltaMovingSec = 0.0
@@ -163,6 +188,9 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
             snap.accuracyM = acc
             snap.hasValidGpsFix = true
             snap.gpsDetail = "GPS ±\(Int(acc.rounded()))m"
+            snap.egoAccelerationMps2 = accelNow
+            snap.egoBrakingActive = isBrakingNow
+            snap.egoHardBraking = isHardBrakingNow
 
             if deltaDistM > 0 {
                 snap.tripDistanceMeters += deltaDistM

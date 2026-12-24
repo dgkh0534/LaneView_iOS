@@ -146,6 +146,9 @@ struct TelemetrySnapshot {
     var thermalStatusLabel: String? = nil
     var isDashcamFeedActive: Bool = false
     var dashcamProtocolLabel: String? = nil
+    var egoAccelerationMps2: Double = 0.0
+    var egoBrakingActive: Bool = false
+    var egoHardBraking: Bool = false
     var fcwWarning: Bool = false
     var leadVehicleBraking: Bool = false
     /// Live Time-To-Collision (seconds) when rapidly closing on lead vehicle

@@ -72,6 +72,11 @@ final class AdasRoadView: UIView {
     private var displayCurvature: CGFloat = 0.0
     private var displayLeadLineT: CGFloat = 0.0
     private var hasLeadLineT: Bool = false
+    private var displayLowBeamAlpha: CGFloat = 0.0
+    private var displayHighBeamAlpha: CGFloat = 0.0
+    private var displayEgoBrakeGlow: CGFloat = 0.0
+    private var displayPitchOffset: CGFloat = 0.0
+    private var essFlashPhase: CGFloat = 0.0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -248,6 +253,54 @@ final class AdasRoadView: UIView {
         }
 
         let posLerp = CGFloat(1.0 - exp(-dt * 8.5))
+        let lightLerp = CGFloat(1.0 - exp(-dt * 8.0))
+
+        // Smooth 60fps Matrix LED Headlights (Auto / Low Beam Cốt / High Beam Pha / Off DRL)
+        let isLowLightScene = (traitCollection.userInterfaceStyle == .dark) || snap.isNightVisionActive || isHudMirrorMode
+        let hasCloseLeadCar = snap.aiCameraActive && snap.detectedVehicles.contains { $0.estimatedMeters <= 35 }
+        let targetLowBeam: CGFloat
+        let targetHighBeam: CGFloat
+        switch AppTheme.headlightMode {
+        case .off:
+            targetLowBeam = 0.0
+            targetHighBeam = 0.0
+        case .lowBeam:
+            targetLowBeam = 1.0
+            targetHighBeam = 0.0
+        case .highBeam:
+            targetLowBeam = 1.0
+            targetHighBeam = 1.0
+        case .auto:
+            targetLowBeam = isLowLightScene ? 1.0 : 0.0
+            targetHighBeam = (isLowLightScene && (snap.speedKmh ?? 0) >= 75 && !hasCloseLeadCar) ? 1.0 : 0.0
+        }
+        if abs(targetLowBeam - displayLowBeamAlpha) > 0.004 {
+            displayLowBeamAlpha += (targetLowBeam - displayLowBeamAlpha) * lightLerp
+            needsRedraw = true
+        }
+        if abs(targetHighBeam - displayHighBeamAlpha) > 0.004 {
+            displayHighBeamAlpha += (targetHighBeam - displayHighBeamAlpha) * lightLerp
+            needsRedraw = true
+        }
+
+        // Smooth 60fps GPS Deceleration Brake Lights + Longitudinal Pitch Squat/Dive
+        let targetBrake: CGFloat = (snap.egoBrakingActive || snap.fcwWarning) ? 1.0 : 0.0
+        if abs(targetBrake - displayEgoBrakeGlow) > 0.004 {
+            displayEgoBrakeGlow += (targetBrake - displayEgoBrakeGlow) * lightLerp
+            needsRedraw = true
+        }
+        let targetPitch: CGFloat = CGFloat(max(-1.0, min(1.0, snap.egoAccelerationMps2 / 3.5))) * 3.5
+        if abs(targetPitch - displayPitchOffset) > 0.02 {
+            displayPitchOffset += (targetPitch - displayPitchOffset) * lightLerp
+            needsRedraw = true
+        }
+        if snap.egoHardBraking {
+            essFlashPhase = (essFlashPhase + CGFloat(dt) * 18.0).truncatingRemainder(dividingBy: .pi * 2.0)
+            needsRedraw = true
+        } else if essFlashPhase != 0 {
+            essFlashPhase = 0
+            needsRedraw = true
+        }
         let targetCurve = snap.aiCameraActive ? snap.roadCurvature : 0.0
         if abs(targetCurve - displayCurvature) > 0.0008 {
             displayCurvature += (targetCurve - displayCurvature) * CGFloat(1.0 - exp(-dt * 5.0))
@@ -531,7 +584,28 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 6B. Scrolling 3D Perspective Roadside Reflective Guide Posts / Bollards (both outer shoulders)
+        // 6B. Subtle Perspective Speed Streaks on Outer Asphalt Shoulders (when moving >= 20 km/h)
+        if speedKmh >= 20 {
+            ctx.saveGState()
+            let streakAlphaScale = min(1.0, CGFloat(speedKmh - 18) / 70.0)
+            for edgeSlot in [CGFloat(0.06), CGFloat(laneCount) - 0.06] {
+                for i in 0..<5 {
+                    let raw0 = (CGFloat(i) + scrollPhase * 1.4).truncatingRemainder(dividingBy: 5.0) / 5.0
+                    let t0 = raw0 * raw0
+                    let t1 = min(1.0, t0 + 0.08 * (0.4 + t0))
+                    guard t0 > 0.08 && t1 <= 0.99 else { continue }
+                    ctx.setStrokeColor(UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.10 + 0.22 * t0 * streakAlphaScale).cgColor)
+                    ctx.setLineWidth(1.2 + t0 * 1.8)
+                    ctx.setLineCap(.round)
+                    ctx.move(to: CGPoint(x: laneX(index: edgeSlot, at: t0), y: horizonY + (h - horizonY) * t0))
+                    ctx.addLine(to: CGPoint(x: laneX(index: edgeSlot, at: t1), y: horizonY + (h - horizonY) * t1))
+                    ctx.strokePath()
+                }
+            }
+            ctx.restoreGState()
+        }
+
+        // 6C. Scrolling 3D Perspective Roadside Reflective Guide Posts / Bollards (both outer shoulders)
         ctx.saveGState()
         let bollardCount = 8
         for sideSlot in [CGFloat(-0.14), CGFloat(laneCount) + 0.14] {
@@ -556,7 +630,40 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 7. Horizon Glow Mist
+        // 7. Atmospheric Distant Ridge / Skyline + Luminous Horizon Mist
+        if !isHudMirrorMode {
+            ctx.saveGState()
+            let ridgePath = UIBezierPath()
+            ridgePath.move(to: CGPoint(x: 0, y: horizonY))
+            let ridgePts: [(CGFloat, CGFloat)] = [
+                (0.00, 12), (0.08, 18), (0.16, 10), (0.24, 24), (0.31, 14),
+                (0.39, 8), (0.47, 15), (0.55, 7), (0.64, 19), (0.72, 11),
+                (0.81, 22), (0.90, 13), (1.00, 16)
+            ]
+            for (fx, fh) in ridgePts {
+                ridgePath.addLine(to: CGPoint(x: w * fx, y: horizonY - fh * (isLandscape ? 0.8 : 1.0)))
+            }
+            ridgePath.addLine(to: CGPoint(x: w, y: horizonY))
+            ridgePath.close()
+            ctx.setFillColor(
+                (isNightGlow
+                    ? UIColor(red: 15/255, green: 27/255, blue: 48/255, alpha: 0.72)
+                    : UIColor(red: 184/255, green: 201/255, blue: 221/255, alpha: 0.55)).cgColor
+            )
+            ctx.addPath(ridgePath.cgPath)
+            ctx.fillPath()
+            ctx.setStrokeColor(
+                (isNightGlow
+                    ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.35)
+                    : UIColor.white.withAlphaComponent(0.70)).cgColor
+            )
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: 0, y: horizonY))
+            ctx.addLine(to: CGPoint(x: w, y: horizonY))
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
         ctx.saveGState()
         let mistColor = isDark
             ? UIColor(red: 14/255, green: 24/255, blue: 42/255, alpha: 1)
@@ -663,41 +770,26 @@ final class AdasRoadView: UIView {
         let centerLeadCar = snap.aiCameraActive ? snap.detectedVehicles.first(where: { $0.laneOffset == 0 }) : nil
         let isTooClose = (centerLeadCar != nil) && ((centerLeadCar?.estimatedMeters ?? 999) < safeDistM) && (speedKmh >= 15)
 
-        // 8. True-Aspect-Ratio Compact Ego Car (always framed inside visible viewport!)
-        let egoY = horizonY + roadSpanY * egoT
+        // 8. True-Aspect-Ratio Compact Ego Car (with real GPS pitch squat/dive & Matrix LED headlights)
+        let egoY = horizonY + roadSpanY * egoT + displayPitchOffset
         let egoCenterX = laneCenterX(lane: egoLaneIndex, at: egoT)
         let egoLaneW = singleLaneWidth(at: egoT)
         let egoAspect: CGFloat = egoCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.18
         let egoW = min(egoLaneW * 0.48, isLandscape ? 68 : 84)
         let egoH = egoW * egoAspect
 
-        if isNightGlow {
-            ctx.saveGState()
-            let coneReach = max(72, egoLaneW * 1.45)
-            let coneTipX = egoCenterX + displayCurvature * 28.0
-            for sign in [CGFloat(-1), CGFloat(1)] {
-                let lx = egoCenterX + sign * egoW * 0.30
-                let ly = egoY - egoH * 0.38
-                let conePath = UIBezierPath()
-                conePath.move(to: CGPoint(x: lx - 3, y: ly))
-                conePath.addLine(to: CGPoint(x: lx + 3, y: ly))
-                conePath.addLine(to: CGPoint(x: coneTipX + sign * egoW * 0.92, y: ly - coneReach))
-                conePath.addLine(to: CGPoint(x: coneTipX + sign * egoW * 0.08, y: ly - coneReach))
-                conePath.close()
-                ctx.saveGState()
-                ctx.addPath(conePath.cgPath)
-                ctx.clip()
-                let coneColors: [CGColor] = [
-                    UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.26).cgColor,
-                    UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
-                ]
-                if let cGrad = CGGradient(colorsSpace: rgbColorSpace, colors: coneColors as CFArray, locations: [0, 1]) {
-                    ctx.drawLinearGradient(cGrad, start: CGPoint(x: lx, y: ly), end: CGPoint(x: coneTipX + sign * egoW * 0.5, y: ly - coneReach), options: [])
-                }
-                ctx.restoreGState()
-            }
-            ctx.restoreGState()
-        }
+        drawEgoHeadlights(
+            ctx: ctx,
+            egoCenterX: egoCenterX,
+            egoY: egoY,
+            egoW: egoW,
+            egoH: egoH,
+            egoLaneW: egoLaneW,
+            horizonY: horizonY,
+            lowBeamAlpha: displayLowBeamAlpha,
+            highBeamAlpha: displayHighBeamAlpha,
+            curvature: displayCurvature
+        )
 
         // 9. Real AI-Detected Vehicles (Closest 1 per lane, silky 60fps fade/glide)
         var renderedLeadMarker: (t: CGFloat, y: CGFloat, meters: Int, alpha: CGFloat)? = nil
@@ -776,6 +868,8 @@ final class AdasRoadView: UIView {
                 }
                 if car.isBraking {
                     drawBrakeLightGlow(ctx: ctx, rect: localRect, kind: car.vehicleType)
+                } else if isNightGlow || displayLowBeamAlpha > 0.25 {
+                    drawNightTailLights(ctx: ctx, rect: localRect, kind: car.vehicleType)
                 }
                 ctx.restoreGState()
             }
@@ -827,7 +921,15 @@ final class AdasRoadView: UIView {
             ctx.saveGState()
             ctx.translateBy(x: egoRect.midX, y: egoRect.midY)
             ctx.rotate(by: displayCurvature * 0.04)
-            egoImg.draw(in: CGRect(x: -egoW * 0.5, y: -egoH * 0.5, width: egoW, height: egoH))
+            let localEgoRect = CGRect(x: -egoW * 0.5, y: -egoH * 0.5, width: egoW, height: egoH)
+            egoImg.draw(in: localEgoRect)
+            drawEgoRearLights(
+                ctx: ctx,
+                localRect: localEgoRect,
+                nightAlpha: max(isNightGlow ? 0.55 : 0.0, displayLowBeamAlpha * 0.72),
+                brakeGlow: displayEgoBrakeGlow,
+                isHardBraking: snap.egoHardBraking
+            )
             ctx.restoreGState()
         }
 
@@ -975,6 +1077,320 @@ final class AdasRoadView: UIView {
             ctx.stroke(rect.insetBy(dx: 5, dy: 5))
             ctx.restoreGState()
         }
+
+        // 13. Luxury Bottom Cockpit Status Pill (Pha/Cốt/Auto + GPS Brake / Road Name)
+        if !isHudMirrorMode {
+            drawCockpitStatusPill(
+                ctx: ctx,
+                canvasWidth: w,
+                canvasHeight: h,
+                safeBottom: safeAreaInsets.bottom,
+                snap: snap,
+                laneCount: laneCount,
+                roadName: rawRoadName,
+                hasMinSpeed: snap.minSpeedLimitKmh != nil
+            )
+        }
+    }
+
+    /// Multi-stage automotive lighting: DRL corner accents + Cốt (Low Beam) + Pha (High Beam Matrix LED)
+    private func drawEgoHeadlights(
+        ctx: CGContext,
+        egoCenterX: CGFloat,
+        egoY: CGFloat,
+        egoW: CGFloat,
+        egoH: CGFloat,
+        egoLaneW: CGFloat,
+        horizonY: CGFloat,
+        lowBeamAlpha: CGFloat,
+        highBeamAlpha: CGFloat,
+        curvature: CGFloat
+    ) {
+        ctx.saveGState()
+        let drlY = egoY - egoH * 0.42
+        for sign in [CGFloat(-1), CGFloat(1)] {
+            let lx = egoCenterX + sign * egoW * 0.31
+            // Crisp DRL LED signature points always softly lit
+            let drlColors: [CGColor] = [
+                UIColor(red: 240/255, green: 249/255, blue: 255/255, alpha: 0.72).cgColor,
+                UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.0).cgColor
+            ]
+            if let dGrad = CGGradient(colorsSpace: rgbColorSpace, colors: drlColors as CFArray, locations: [0, 1]) {
+                let pt = CGPoint(x: lx, y: drlY)
+                ctx.drawRadialGradient(dGrad, startCenter: pt, startRadius: 1, endCenter: pt, endRadius: 12, options: [])
+            }
+        }
+
+        // Low Beam (Cốt): wide asymmetric warm-white fan
+        if lowBeamAlpha > 0.02 {
+            let reach = max(92, egoLaneW * 1.48)
+            let tipX = egoCenterX + curvature * 34.0
+            for sign in [CGFloat(-1), CGFloat(1)] {
+                let lx = egoCenterX + sign * egoW * 0.31
+                let ly = drlY
+                let cone = UIBezierPath()
+                cone.move(to: CGPoint(x: lx - 4, y: ly))
+                cone.addLine(to: CGPoint(x: lx + 4, y: ly))
+                cone.addLine(to: CGPoint(x: tipX + sign * egoW * 1.12, y: ly - reach))
+                cone.addLine(to: CGPoint(x: tipX - sign * egoW * 0.14, y: ly - reach))
+                cone.close()
+
+                ctx.saveGState()
+                ctx.addPath(cone.cgPath)
+                ctx.clip()
+                let lowCols: [CGColor] = [
+                    UIColor(red: 255/255, green: 250/255, blue: 224/255, alpha: 0.42 * lowBeamAlpha).cgColor,
+                    UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.18 * lowBeamAlpha).cgColor,
+                    UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
+                ]
+                if let g = CGGradient(colorsSpace: rgbColorSpace, colors: lowCols as CFArray, locations: [0, 0.45, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: lx, y: ly), end: CGPoint(x: tipX + sign * egoW * 0.50, y: ly - reach), options: [])
+                }
+                ctx.restoreGState()
+            }
+        }
+
+        // High Beam (Pha): long-range piercing blue-white matrix beam toward horizon
+        if highBeamAlpha > 0.02 {
+            let reach = max(175, (drlY - horizonY) * 0.90)
+            let tipX = egoCenterX + curvature * 58.0
+            for sign in [CGFloat(-1), CGFloat(1)] {
+                let lx = egoCenterX + sign * egoW * 0.28
+                let ly = drlY
+                let farCone = UIBezierPath()
+                farCone.move(to: CGPoint(x: lx - 3, y: ly))
+                farCone.addLine(to: CGPoint(x: lx + 3, y: ly))
+                farCone.addLine(to: CGPoint(x: tipX + sign * egoW * 0.95, y: ly - reach))
+                farCone.addLine(to: CGPoint(x: tipX - sign * egoW * 0.22, y: ly - reach))
+                farCone.close()
+
+                ctx.saveGState()
+                ctx.addPath(farCone.cgPath)
+                ctx.clip()
+                let hiCols: [CGColor] = [
+                    UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.58 * highBeamAlpha).cgColor,
+                    UIColor(red: 147/255, green: 197/255, blue: 253/255, alpha: 0.28 * highBeamAlpha).cgColor,
+                    UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 0.0).cgColor
+                ]
+                if let g = CGGradient(colorsSpace: rgbColorSpace, colors: hiCols as CFArray, locations: [0, 0.42, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: lx, y: ly), end: CGPoint(x: tipX + sign * egoW * 0.35, y: ly - reach), options: [])
+                }
+                ctx.restoreGState()
+
+                // Intense headlamp lens flare bloom
+                let flareCols: [CGColor] = [
+                    UIColor.white.withAlphaComponent(0.95 * highBeamAlpha).cgColor,
+                    UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.0).cgColor
+                ]
+                if let fg = CGGradient(colorsSpace: rgbColorSpace, colors: flareCols as CFArray, locations: [0, 1]) {
+                    let pt = CGPoint(x: lx, y: ly)
+                    ctx.drawRadialGradient(fg, startCenter: pt, startRadius: 1, endCenter: pt, endRadius: 18, options: [])
+                }
+            }
+        }
+        ctx.restoreGState()
+    }
+
+    /// Ego Car rear taillights, GPS-triggered twin brake LED blooms, CHMSL 3rd brake bar & red asphalt glow
+    private func drawEgoRearLights(
+        ctx: CGContext,
+        localRect: CGRect,
+        nightAlpha: CGFloat,
+        brakeGlow: CGFloat,
+        isHardBraking: Bool
+    ) {
+        let w = localRect.width
+        let h = localRect.height
+        let lampY = localRect.minY + h * 0.72
+        let leftPt = CGPoint(x: localRect.minX + w * 0.20, y: lampY)
+        let rightPt = CGPoint(x: localRect.maxX - w * 0.20, y: lampY)
+
+        if nightAlpha > 0.04 && brakeGlow < 0.8 {
+            ctx.saveGState()
+            let dimCols: [CGColor] = [
+                UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.52 * nightAlpha).cgColor,
+                UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 0.0).cgColor
+            ]
+            if let g = CGGradient(colorsSpace: rgbColorSpace, colors: dimCols as CFArray, locations: [0, 1]) {
+                ctx.drawRadialGradient(g, startCenter: leftPt, startRadius: 1, endCenter: leftPt, endRadius: w * 0.16, options: [])
+                ctx.drawRadialGradient(g, startCenter: rightPt, startRadius: 1, endCenter: rightPt, endRadius: w * 0.16, options: [])
+            }
+            ctx.restoreGState()
+        }
+
+        if brakeGlow > 0.02 {
+            let essPulse: CGFloat = isHardBraking ? (0.45 + 0.55 * abs(sin(essFlashPhase))) : 1.0
+            let strength = min(1.0, brakeGlow * essPulse)
+            ctx.saveGState()
+
+            // Asphalt reflection wash cast directly behind rear bumper
+            let washRect = CGRect(x: -w * 0.58, y: localRect.maxY - h * 0.10, width: w * 1.16, height: h * 0.42)
+            let washCols: [CGColor] = [
+                UIColor(red: 239/255, green: 45/255, blue: 45/255, alpha: 0.42 * strength).cgColor,
+                UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 0.0).cgColor
+            ]
+            if let wg = CGGradient(colorsSpace: rgbColorSpace, colors: washCols as CFArray, locations: [0, 1]) {
+                ctx.drawRadialGradient(
+                    wg,
+                    startCenter: CGPoint(x: 0, y: washRect.minY + 4),
+                    startRadius: 4,
+                    endCenter: CGPoint(x: 0, y: washRect.midY),
+                    endRadius: w * 0.62,
+                    options: []
+                )
+            }
+
+            // Twin bright LED brake light blooms
+            let bloomCols: [CGColor] = [
+                UIColor(red: 255/255, green: 90/255, blue: 90/255, alpha: 0.98 * strength).cgColor,
+                UIColor(red: 239/255, green: 40/255, blue: 40/255, alpha: 0.58 * strength).cgColor,
+                UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 0.0).cgColor
+            ]
+            if let bg = CGGradient(colorsSpace: rgbColorSpace, colors: bloomCols as CFArray, locations: [0, 0.45, 1]) {
+                let r = max(12, w * 0.26)
+                ctx.drawRadialGradient(bg, startCenter: leftPt, startRadius: 1, endCenter: leftPt, endRadius: r, options: [])
+                ctx.drawRadialGradient(bg, startCenter: rightPt, startRadius: 1, endCenter: rightPt, endRadius: r, options: [])
+            }
+
+            // Center High-Mount Stop Lamp (CHMSL 3rd brake strip)
+            let chmslW = w * 0.30
+            let chmslH: CGFloat = 3.5
+            let chmslRect = CGRect(x: -chmslW * 0.5, y: localRect.minY + h * 0.56, width: chmslW, height: chmslH)
+            ctx.setFillColor(UIColor(red: 255/255, green: 60/255, blue: 60/255, alpha: 0.96 * strength).cgColor)
+            ctx.addPath(UIBezierPath(roundedRect: chmslRect, cornerRadius: 1.75).cgPath)
+            ctx.fillPath()
+
+            ctx.restoreGState()
+        }
+    }
+
+    /// Subtle dim-red running taillights on non-braking lead vehicles at night
+    private func drawNightTailLights(ctx: CGContext, rect: CGRect, kind: DetectedVehicleType) {
+        ctx.saveGState()
+        let lampY: CGFloat = (kind == .car) ? (rect.minY + rect.height * 0.68) : (rect.maxY - rect.height * 0.16)
+        let r = max(4.0, rect.width * 0.11)
+        let cols: [CGColor] = [
+            UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.46).cgColor,
+            UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.0).cgColor
+        ]
+        guard let g = CGGradient(colorsSpace: rgbColorSpace, colors: cols as CFArray, locations: [0, 1]) else {
+            ctx.restoreGState()
+            return
+        }
+        if kind == .motorbike || kind == .bicycle {
+            let c = CGPoint(x: rect.midX, y: lampY)
+            ctx.drawRadialGradient(g, startCenter: c, startRadius: 1, endCenter: c, endRadius: r, options: [])
+        } else {
+            let lp = CGPoint(x: rect.minX + rect.width * 0.20, y: lampY)
+            let rp = CGPoint(x: rect.maxX - rect.width * 0.20, y: lampY)
+            ctx.drawRadialGradient(g, startCenter: lp, startRadius: 1, endCenter: lp, endRadius: r, options: [])
+            ctx.drawRadialGradient(g, startCenter: rp, startRadius: 1, endCenter: rp, endRadius: r, options: [])
+        }
+        ctx.restoreGState()
+    }
+
+    /// Sleek glassmorphic bottom cockpit pill showing active beam (PHA/CỐT/AUTO/DRL) & GPS brake / road name
+    private func drawCockpitStatusPill(
+        ctx: CGContext,
+        canvasWidth w: CGFloat,
+        canvasHeight h: CGFloat,
+        safeBottom: CGFloat,
+        snap: TelemetrySnapshot,
+        laneCount: Int,
+        roadName: String,
+        hasMinSpeed: Bool
+    ) {
+        let minAllowedX: CGFloat = hasMinSpeed ? 164 : 132
+        let maxAllowedX: CGFloat = w - 84
+        let availW = maxAllowedX - minAllowedX
+        guard availW >= 96 else { return }
+
+        let beam = AppTheme.headlightMode
+        let beamActiveHigh = (displayHighBeamAlpha > 0.4)
+        let beamActiveLow = (displayLowBeamAlpha > 0.4)
+        let beamTag: String
+        let beamColor: UIColor
+        if beam == .auto {
+            beamTag = beamActiveHigh ? "AUTO PHA" : (beamActiveLow ? "AUTO CỐT" : "AUTO")
+            beamColor = beamActiveHigh ? UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 1) : UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
+        } else if beam == .highBeam {
+            beamTag = "PHA"
+            beamColor = UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 1)
+        } else if beam == .lowBeam {
+            beamTag = "CỐT"
+            beamColor = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+        } else {
+            beamTag = "DRL"
+            beamColor = UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 1)
+        }
+
+        let mainText: String
+        let mainColor: UIColor
+        if snap.egoHardBraking {
+            mainText = "PHANH GẤP"
+            mainColor = UIColor(red: 255/255, green: 80/255, blue: 80/255, alpha: 1)
+        } else if snap.egoBrakingActive {
+            mainText = "ĐANG PHANH"
+            mainColor = UIColor(red: 251/255, green: 146/255, blue: 60/255, alpha: 1)
+        } else if !roadName.isEmpty {
+            mainText = roadName
+            mainColor = .white
+        } else {
+            mainText = "\(laneCount) làn • \(snap.isDashcamFeedActive ? "Dashcam" : "ADAS 3D")"
+            mainColor = UIColor.white.withAlphaComponent(0.92)
+        }
+
+        let tagFont = UIFont.systemFont(ofSize: 10.5, weight: .heavy)
+        let mainFont = UIFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let tagAttrs: [NSAttributedString.Key: Any] = [.font: tagFont, .foregroundColor: beamColor]
+        let mainAttrs: [NSAttributedString.Key: Any] = [.font: mainFont, .foregroundColor: mainColor]
+        let tagSz = (beamTag as NSString).size(withAttributes: tagAttrs)
+        let maxMainW = max(30, availW - tagSz.width - 42)
+        let mainSz = (mainText as NSString).size(withAttributes: mainAttrs)
+        let clampedMainW = min(maxMainW, mainSz.width)
+
+        let pillW = min(availW, 12 + 8 + 5 + tagSz.width + 10 + clampedMainW + 12)
+        let pillH: CGFloat = 32
+        let idealCenterX = w * 0.5
+        let clampedCenterX = max(minAllowedX + pillW * 0.5, min(maxAllowedX - pillW * 0.5, idealCenterX))
+        let pillY = h - safeBottom - 36 - pillH * 0.5
+        let pillRect = CGRect(x: clampedCenterX - pillW * 0.5, y: pillY, width: pillW, height: pillH)
+
+        ctx.saveGState()
+        let bg = snap.egoHardBraking
+            ? UIColor(red: 127/255, green: 29/255, blue: 29/255, alpha: 0.90)
+            : UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.80)
+        let border = snap.egoBrakingActive
+            ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.85)
+            : UIColor.white.withAlphaComponent(0.20)
+        let path = UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5)
+        ctx.setFillColor(bg.cgColor)
+        ctx.setStrokeColor(border.cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.addPath(path.cgPath)
+        ctx.drawPath(using: .fillStroke)
+
+        // Glowing beam dot
+        let dotX = pillRect.minX + 12
+        let dotY = pillRect.midY
+        ctx.setFillColor(beamColor.cgColor)
+        ctx.fillEllipse(in: CGRect(x: dotX - 3.5, y: dotY - 3.5, width: 7, height: 7))
+
+        let tagX = dotX + 8
+        (beamTag as NSString).draw(at: CGPoint(x: tagX, y: pillRect.midY - tagSz.height * 0.5), withAttributes: tagAttrs)
+
+        let divX = tagX + tagSz.width + 6
+        ctx.setFillColor(UIColor.white.withAlphaComponent(0.22).cgColor)
+        ctx.fill(CGRect(x: divX, y: pillRect.midY - 7, width: 1, height: 14))
+
+        let mainX = divX + 6
+        (mainText as NSString).draw(
+            with: CGRect(x: mainX, y: pillRect.midY - mainSz.height * 0.5, width: clampedMainW, height: mainSz.height),
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+            attributes: mainAttrs,
+            context: nil
+        )
+        ctx.restoreGState()
     }
 
     /// Vivid twin red brake-light bloom + soft asphalt reflection on braking 3D lead vehicle

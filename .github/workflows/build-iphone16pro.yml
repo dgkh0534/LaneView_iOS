@@ -1,4 +1,4 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ v2.9.2 YOLO26s + Self-Healing Dashcam)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v3.0.0 Luxury ADAS 3D Cockpit)
 
 concurrency:
   group: laneview-ios-build-${{ github.ref }}
@@ -268,30 +268,30 @@ jobs:
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry LaneView-iPhone16Pro-v2.9.2-Sideload.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v3.0.0-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry LaneView-iPhone16Pro-v2.9.2-CarPlayCert.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v3.0.0-CarPlayCert.ipa Payload
 
-          ls -lh LaneView-iPhone16Pro-v2.9.2-*.ipa
+          ls -lh LaneView-iPhone16Pro-v3.0.0-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v2.9.2-IPAs
-          path: LaneView-iPhone16Pro-v2.9.2-*.ipa
+          name: LaneView-iPhone16Pro-v3.0.0-IPAs
+          path: LaneView-iPhone16Pro-v3.0.0-*.ipa
           retention-days: 30
 
       - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.9.2-iphone16pro
-          name: "LaneView iPhone 16 Pro v2.9.2 - Self-Healing Dashcam Auto-Discovery & Watchdog"
+          tag_name: v3.0.0-iphone16pro
+          name: "LaneView iPhone 16 Pro v3.0.0 - Full-Screen Luxury ADAS 3D Cockpit (Pha/Cot/Auto + GPS Brake Lights)"
           files: |
-            LaneView-iPhone16Pro-v2.9.2-Sideload.ipa
-            LaneView-iPhone16Pro-v2.9.2-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v3.0.0-Sideload.ipa
+            LaneView-iPhone16Pro-v3.0.0-CarPlayCert.ipa
           draft: false
           prerelease: false
 

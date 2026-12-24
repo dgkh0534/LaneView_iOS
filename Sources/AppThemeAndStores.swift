@@ -46,6 +46,31 @@ enum AppThemeMode: Int {
     }
 }
 
+enum HeadlightBeamMode: Int, CaseIterable {
+    case auto = 0
+    case lowBeam = 1
+    case highBeam = 2
+    case off = 3
+
+    var label: String {
+        switch self {
+        case .auto: return "Tự động"
+        case .lowBeam: return "Đèn Cốt (Chiếu gần)"
+        case .highBeam: return "Đèn Pha (Chiếu xa)"
+        case .off: return "Tắt (DRL)"
+        }
+    }
+
+    var shortTag: String {
+        switch self {
+        case .auto: return "AUTO"
+        case .lowBeam: return "CỐT"
+        case .highBeam: return "PHA"
+        case .off: return "DRL"
+        }
+    }
+}
+
 enum AppTheme {
     private static let modeKey = "lv132_theme_mode"
     private static let trafficKey = "lv150_show_traffic"
@@ -61,6 +86,7 @@ enum AppTheme {
     private static let dashcamCustomUrlKey = "lv290_dashcam_custom_url"
     private static let dashcamLastProtoKey = "lv292_dashcam_last_proto"
     private static let dashcamLastUrlKey = "lv292_dashcam_last_url"
+    private static let headlightModeKey = "lv300_headlight_mode"
 
     static var mode: AppThemeMode {
         get { AppThemeMode(rawValue: UserDefaults.standard.integer(forKey: modeKey)) ?? .auto }
@@ -148,6 +174,11 @@ enum AppTheme {
     static var dashcamLastWorkingUrl: String {
         get { UserDefaults.standard.string(forKey: dashcamLastUrlKey) ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: dashcamLastUrlKey) }
+    }
+
+    static var headlightMode: HeadlightBeamMode {
+        get { HeadlightBeamMode(rawValue: UserDefaults.standard.integer(forKey: headlightModeKey)) ?? .auto }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: headlightModeKey) }
     }
 
     static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
