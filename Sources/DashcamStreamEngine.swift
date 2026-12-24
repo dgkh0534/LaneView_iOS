@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Darwin
 import VideoToolbox
 import CoreMedia
 import CoreVideo
@@ -248,10 +249,14 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
     private var runGeneration: Int = 0
     private var activeHost: String = "192.168.1.1"
     private var activeProtocolName: String = ""
+    private var activeWinningUrl: String = ""
     private var lastFrameDeliveredAt: CFTimeInterval = 0
     private var lastPreviewPostedAt: CFTimeInterval = 0
     private var totalFramesDecoded: Int = 0
     private var currentResolutionText: String = ""
+    private var selfHealReconnectCount: Int = 0
+    private var ctpDiscoveredUrls: [String] = []
+    private var didRetryDetectedGateway: Bool = false
 
     // Active transport handles (all managed strictly on dashcamQueue)
     private var activeTcpConnection: NWConnection?
@@ -259,6 +264,7 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
     private var activeUdpConnections: [NWConnection] = []
     private var keepAliveTimer: DispatchSourceTimer?
     private var fallbackTimer: DispatchSourceTimer?
+    private var watchdogTimer: DispatchSourceTimer?
     private var ctpReceiveBuffer = Data()
 
     // Jieli UDP chunk reassembly state
@@ -331,14 +337,74 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
         let st = state.summaryText
         let logs = diagnosticLogs.joined(separator: "\n")
         return """
-        === LaneView Dashcam Diagnostics (v2.9.0) ===
+        === LaneView Dashcam Diagnostics (v2.9.2) ===
         Host: \(activeHost)
+        Wi-Fi Gateway (en0): \(detectWifiGatewayIp() ?? "unknown")
+        Cached: \(AppTheme.dashcamLastWorkingProto) | \(AppTheme.dashcamLastWorkingUrl)
         Status: \(st)
         Frames decoded: \(totalFramesDecoded)
         --- Log ---
         \(logs)
         """
     }
+
+    // MARK: - Strict iOS Wi-Fi Binding & Local Gateway Detection (v2.9.2)
+    private func makeWifiTcpParameters() -> NWParameters {
+        let p = NWParameters.tcp
+        p.requiredInterfaceType = .wifi
+        return p
+    }
+
+    private func makeWifiUdpParameters() -> NWParameters {
+        let p = NWParameters.udp
+        p.requiredInterfaceType = .wifi
+        p.allowLocalEndpointReuse = true
+        return p
+    }
+
+    private func makeWifiUrlSessionConfig(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = requestTimeout
+        cfg.timeoutIntervalForResource = resourceTimeout
+        cfg.allowsCellularAccess = false
+        cfg.allowsExpensiveNetworkAccess = false
+        cfg.allowsConstrainedNetworkAccess = true
+        return cfg
+    }
+
+    /// Reads the iPhone's current Wi-Fi (`en0`) IPv4 address and infers the dashcam AP gateway `<a.b.c>.1`.
+    func detectWifiGatewayIp() -> String? {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return nil }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            let iface = current.pointee
+            if let namePtr = iface.ifa_name,
+               String(cString: namePtr) == "en0",
+               let addrPtr = iface.ifa_addr,
+               addrPtr.pointee.sa_family == UInt8(AF_INET) {
+                var addr = addrPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    let parts = ip.split(separator: ".")
+                    if parts.count == 4 {
+                        return "\(parts[0]).\(parts[1]).\(parts[2]).1"
+                    }
+                }
+            }
+            cursor = iface.pointee.ifa_next
+        }
+        return nil
+    }
+
+    private static let ctpDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMddHHmmss"
+        return f
+    }()
 
     func startAutoConnect(host: String = AppTheme.dashcamHost, customUrl: String = AppTheme.dashcamCustomUrl) {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "192.168.1.1" : host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -349,11 +415,16 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
             self.runGeneration &+= 1
             let gen = self.runGeneration
             self.activeHost = cleanHost
+            self.activeWinningUrl = ""
             self.totalFramesDecoded = 0
             self.lastFrameDeliveredAt = 0
             self.currentResolutionText = ""
+            self.selfHealReconnectCount = 0
+            self.didRetryDetectedGateway = false
+            self.ctpDiscoveredUrls.removeAll()
 
-            self.appendLog("Bắt đầu dò Camera hành trình tại \(cleanHost)...")
+            let gw = self.detectWifiGatewayIp()
+            self.appendLog("Bắt đầu tự dò Camera tại \(cleanHost) (Gateway Wi-Fi en0: \(gw ?? "không rõ"))...")
             self.updateState(.scanning("Đang quét cổng \(cleanHost)…"))
 
             if !cleanCustom.isEmpty {
@@ -366,7 +437,34 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
                     }
                 }
             } else {
-                self.runAutoDiscoveryPipeline(host: cleanHost, gen: gen)
+                // Fast-path: retry last known working protocol/URL for this host first (<1s reconnect!)
+                let cachedProto = AppTheme.dashcamLastWorkingProto
+                let cachedUrl = AppTheme.dashcamLastWorkingUrl
+                if !cachedProto.isEmpty && !cachedUrl.isEmpty && cachedUrl.contains(cleanHost) {
+                    self.appendLog("Thử nhanh cấu hình đã lưu: \(cachedProto) → \(cachedUrl)")
+                    let fallback: () -> Void = { [weak self] in
+                        guard let self = self, gen == self.runGeneration else { return }
+                        self.appendLog("Cấu hình cũ không phản hồi, quét lại toàn bộ giao thức...")
+                        self.runAutoDiscoveryPipeline(host: cleanHost, gen: gen)
+                    }
+                    if cachedProto == "Jieli CTP" {
+                        self.connectJieliCTP(host: cleanHost, port: 3333, gen: gen) { ok in
+                            if !ok { fallback() }
+                        }
+                    } else if cachedProto == "HTTP-MJPEG" {
+                        self.tryHttpMjpegUrlList([cachedUrl], gen: gen) { ok in
+                            if !ok { fallback() }
+                        }
+                    } else if cachedProto == "RTSP/TCP" {
+                        self.tryRtspUrlList([cachedUrl], gen: gen) { ok in
+                            if !ok { fallback() }
+                        }
+                    } else {
+                        self.runAutoDiscoveryPipeline(host: cleanHost, gen: gen)
+                    }
+                } else {
+                    self.runAutoDiscoveryPipeline(host: cleanHost, gen: gen)
+                }
             }
         }
     }
@@ -387,6 +485,8 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
         keepAliveTimer = nil
         fallbackTimer?.cancel()
         fallbackTimer = nil
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
 
         activeTcpConnection?.cancel()
         activeTcpConnection = nil
@@ -479,7 +579,7 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
                 group.leave()
                 continue
             }
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: makeWifiTcpParameters())
             var finished = false
             let finish: (Bool, String?) -> Void = { isOpen, reason in
                 resultLock.lock()
@@ -523,43 +623,63 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
         }
     }
 
-    // MARK: - Auto Discovery Pipeline (Port Scan -> Jieli CTP -> Viidure HTTP -> RTSP-over-TCP)
+    // MARK: - Auto Discovery Pipeline (Port Scan -> HTTP Activate + Re-Scan -> Jieli CTP -> MJPEG -> RTSP)
     private func runAutoDiscoveryPipeline(host: String, gen: Int) {
         let probePorts: [UInt16] = [80, 554, 2224, 3333, 5000, 6666, 7878, 8080, 8192, 8554]
         scanOpenPorts(host: host, ports: probePorts) { [weak self] openPorts in
             guard let self = self, gen == self.runGeneration else { return }
             if openPorts.isEmpty {
-                self.appendLog("Không phát hiện cổng mở tại \(host). Kiểm tra đã nối Wi-Fi LNKJ_... và tắt dữ liệu di động/VPN.")
+                if !self.didRetryDetectedGateway, let gw = self.detectWifiGatewayIp(), gw != host {
+                    self.didRetryDetectedGateway = true
+                    self.activeHost = gw
+                    self.appendLog("Không thấy cổng mở ở \(host) — tự động chuyển sang Gateway Wi-Fi en0: \(gw)")
+                    self.updateState(.scanning("Đang tự dò Gateway \(gw)…"))
+                    self.runAutoDiscoveryPipeline(host: gw, gen: gen)
+                    return
+                }
+                self.appendLog("Không phát hiện cổng mở tại \(host). Kiểm tra đã nối Wi-Fi LNKJ_... và bật quyền Mạng cục bộ.")
                 self.updateState(.failed("Không tìm thấy camera tại \(host)"))
                 return
             }
             self.appendLog("Các cổng đang mở: \(openPorts.map(String.init).joined(separator: ", "))")
 
-            // Step 1: Run HTTP discovery FIRST if port 80 or 8080 is open (extracts Viidure/Novatek dynamic stream URLs & activates liveview)
-            let hasHttp = openPorts.contains(80) || openPorts.contains(8080)
-            let proceedAfterHttp: ([String]) -> Void = { discoveredUrls in
+            let proceedAfterHttp: ([String], [UInt16]) -> Void = { discoveredUrls, mergedPorts in
                 guard gen == self.runGeneration else { return }
+                let allUrls = Array(Set(discoveredUrls + self.ctpDiscoveredUrls))
 
-                // Step 2: If Jieli CTP control port 3333 is open, try Jieli handshake immediately (primary for LNKJ_* / JASSO)
-                if openPorts.contains(3333) {
-                    self.appendLog("Thử giao thức Jieli CTP (TCP 3333 + UDP 2224/2229)...")
+                if mergedPorts.contains(3333) {
+                    self.appendLog("Thử giao thức Jieli CTP (TCP 3333 + UDP 2224/2226/2228/2229/6666)...")
                     self.connectJieliCTP(host: host, port: 3333, gen: gen) { [weak self] ok in
                         guard let self = self, gen == self.runGeneration else { return }
                         if !ok {
                             self.appendLog("Jieli CTP chưa có hình, chuyển sang thử HTTP-MJPEG & RTSP...")
-                            self.tryMjpegThenRtsp(host: host, openPorts: openPorts, discoveredUrls: discoveredUrls, gen: gen)
+                            let combined = Array(Set(allUrls + self.ctpDiscoveredUrls))
+                            self.tryMjpegThenRtsp(host: host, openPorts: mergedPorts, discoveredUrls: combined, gen: gen)
                         }
                     }
                 } else {
-                    self.tryMjpegThenRtsp(host: host, openPorts: openPorts, discoveredUrls: discoveredUrls, gen: gen)
+                    self.tryMjpegThenRtsp(host: host, openPorts: mergedPorts, discoveredUrls: allUrls, gen: gen)
                 }
             }
 
+            let hasHttp = openPorts.contains(80) || openPorts.contains(8080)
             if hasHttp {
-                self.updateState(.scanning("Đang dò API HTTP Viidure/Novatek…"))
-                self.probeHttpDiscoveryEndpoints(host: host, openPorts: openPorts, gen: gen, completion: proceedAfterHttp)
+                self.updateState(.scanning("Đang kích hoạt API Viidure/HiSnet/Novatek…"))
+                self.probeHttpDiscoveryEndpoints(host: host, openPorts: openPorts, gen: gen) { [weak self] discoveredUrls in
+                    guard let self = self, gen == self.runGeneration else { return }
+                    // Post-activation re-scan catches on-demand RTSP/MJPEG ports (554/5000/8192/8554)
+                    self.appendLog("Quét lại cổng video sau khi gửi lệnh kích hoạt...")
+                    self.scanOpenPorts(host: host, ports: [554, 5000, 8192, 8554], timeout: 1.0) { [weak self] newlyOpen in
+                        guard let self = self, gen == self.runGeneration else { return }
+                        let merged = Array(Set(openPorts + newlyOpen)).sorted()
+                        if merged.count > openPorts.count {
+                            self.appendLog("Phát hiện cổng mới mở sau kích hoạt: \(merged.map(String.init).joined(separator: ", "))")
+                        }
+                        proceedAfterHttp(discoveredUrls, merged)
+                    }
+                }
             } else {
-                proceedAfterHttp([])
+                proceedAfterHttp([], openPorts)
             }
         }
     }
@@ -595,7 +715,7 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
 
         var rtspCandidates: [String] = discoveredUrls.filter { $0.lowercased().hasPrefix("rtsp://") }
         let rtspPorts = openPorts.filter { [554, 5000, 8554, 8080].contains($0) }
-        let paths = ["/live", "/stream", "/", "/live/ch0", "/livestream/1", "/livestream/11", "/xxx.mov", "/ch0_0", "/h264"]
+        let paths = ["/livestream/11", "/livestream/12", "/livestream/1", "/live", "/stream", "/", "/live/ch0", "/live/av0", "/xxx.mov", "/ch0_0", "/ch0_0.h264", "/h264", "/video1"]
         for p in rtspPorts {
             for path in paths {
                 rtspCandidates.append("rtsp://\(host):\(p)\(path)")
@@ -648,17 +768,18 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
     private func connectJieliCTP(host: String, port: UInt16, gen: Int, onResult: @escaping (Bool) -> Void) {
         updateState(.connecting("Đang bắt tay Jieli CTP :\(port)…"))
         activeProtocolName = "Jieli CTP"
+        activeWinningUrl = "ctp://\(host):\(port)"
         ctpReceiveBuffer.removeAll()
         udpFrames.removeAll()
 
-        // Start UDP listeners on 2224 and 2229 BEFORE sending OPEN_RT_STREAM
-        startJieliUdpListeners(ports: [2224, 2229], gen: gen)
+        // Listen on all 5 standard Jieli UDP video ports BEFORE sending OPEN_RT_STREAM
+        startJieliUdpListeners(ports: [2224, 2226, 2228, 2229, 6666], gen: gen)
 
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             onResult(false)
             return
         }
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: makeWifiTcpParameters())
         activeTcpConnection = conn
         var resolved = false
         let finishFail: (String) -> Void = { [weak self] msg in
@@ -678,33 +799,43 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
             guard let self = self, gen == self.runGeneration else { return }
             switch st {
             case .ready:
-                self.appendLog("TCP \(host):\(port) đã kết nối — gửi APP_ACCESS...")
+                let nowStamp = DashcamStreamEngine.ctpDateFormatter.string(from: Date())
+                self.appendLog("TCP \(host):\(port) đã kết nối (Wi-Fi) — gửi APP_ACCESS + DATE_TIME + VIDEO_PARAM...")
                 self.sendCtp(topic: "APP_ACCESS", json: "{\"op\":\"PUT\",\"param\":{\"ver\":\"25\",\"type\":\"0\"}}", over: conn)
+                self.sendCtp(topic: "DATE_TIME", json: "{\"op\":\"PUT\",\"param\":{\"date\":\"\(nowStamp)\"}}", over: conn)
+                self.sendCtp(topic: "VIDEO_PARAM", json: "{\"op\":\"GET\"}", over: conn)
                 self.receiveCtpLoop(on: conn, gen: gen)
 
                 self.dashcamQueue.asyncAfter(deadline: .now() + 0.28) { [weak self] in
                     guard let self = self, gen == self.runGeneration, self.activeTcpConnection === conn else { return }
-                    self.appendLog("Gửi OPEN_RT_STREAM (1280x720 MJPEG)...")
-                    self.sendCtp(topic: "OPEN_RT_STREAM", json: "{\"op\":\"PUT\",\"param\":{\"format\":\"0\",\"w\":\"1280\",\"h\":\"720\",\"fps\":\"15\"}}", over: conn)
+                    self.appendLog("Gửi OPEN_RT_STREAM (1280x720 MJPEG string params)...")
+                    self.sendCtp(topic: "OPEN_RT_STREAM", json: "{\"op\":\"PUT\",\"param\":{\"format\":\"0\",\"w\":\"1280\",\"h\":\"720\",\"fps\":\"25\"}}", over: conn)
                 }
 
-                // Fallback variant 1: H.264 / format 1 after 3.0s if no frame arrived
-                self.dashcamQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                // Fallback variant 1: integer JSON params
+                self.dashcamQueue.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                    guard let self = self, gen == self.runGeneration, self.activeTcpConnection === conn, self.totalFramesDecoded == 0 else { return }
+                    self.appendLog("Thử OPEN_RT_STREAM (int params)...")
+                    self.sendCtp(topic: "OPEN_RT_STREAM", json: "{\"op\":\"PUT\",\"param\":{\"format\":0,\"w\":1280,\"h\":720,\"fps\":25}}", over: conn)
+                }
+
+                // Fallback variant 2: H.264 / format 1
+                self.dashcamQueue.asyncAfter(deadline: .now() + 4.4) { [weak self] in
                     guard let self = self, gen == self.runGeneration, self.activeTcpConnection === conn, self.totalFramesDecoded == 0 else { return }
                     self.appendLog("Thử OPEN_RT_STREAM biến thể format=1 (H.264)...")
-                    self.sendCtp(topic: "OPEN_RT_STREAM", json: "{\"op\":\"PUT\",\"param\":{\"format\":\"1\",\"w\":\"1280\",\"h\":\"720\",\"fps\":\"15\"}}", over: conn)
+                    self.sendCtp(topic: "OPEN_RT_STREAM", json: "{\"op\":\"PUT\",\"param\":{\"format\":\"1\",\"w\":\"1280\",\"h\":\"720\",\"fps\":\"25\"}}", over: conn)
                 }
 
-                // Fallback variant 2: VGA 640x480 after 5.5s if still no frame arrived
-                self.dashcamQueue.asyncAfter(deadline: .now() + 5.5) { [weak self] in
+                // Fallback variant 3: VGA 640x480
+                self.dashcamQueue.asyncAfter(deadline: .now() + 6.4) { [weak self] in
                     guard let self = self, gen == self.runGeneration, self.activeTcpConnection === conn, self.totalFramesDecoded == 0 else { return }
                     self.appendLog("Thử OPEN_RT_STREAM biến thể 640x480...")
                     self.sendCtp(topic: "OPEN_RT_STREAM", json: "{\"op\":\"PUT\",\"param\":{\"format\":\"0\",\"w\":\"640\",\"h\":\"480\",\"fps\":\"20\"}}", over: conn)
                 }
 
-                // Start CTP keep-alive timer every 8s
+                // Start CTP keep-alive timer every 7.5s
                 let ka = DispatchSource.makeTimerSource(queue: self.dashcamQueue)
-                ka.schedule(deadline: .now() + 8.0, repeating: 8.0)
+                ka.schedule(deadline: .now() + 7.5, repeating: 7.5)
                 ka.setEventHandler { [weak self] in
                     guard let self = self, gen == self.runGeneration, self.activeTcpConnection === conn else { return }
                     self.sendCtp(topic: "CTP_KEEP_ALIVE", json: "{\"op\":\"PUT\"}", over: conn)
@@ -712,13 +843,13 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
                 ka.resume()
                 self.keepAliveTimer = ka
 
-                // Timeout if zero UDP frames decoded within 8.5s
+                // Timeout if zero UDP frames decoded within 9.0s
                 let ft = DispatchSource.makeTimerSource(queue: self.dashcamQueue)
-                ft.schedule(deadline: .now() + 8.5)
+                ft.schedule(deadline: .now() + 9.0)
                 ft.setEventHandler { [weak self] in
                     guard let self = self, gen == self.runGeneration else { return }
                     if self.totalFramesDecoded == 0 {
-                        finishFail("Không nhận được khung hình UDP sau 8.5s")
+                        finishFail("Không nhận được khung hình UDP sau 9.0s")
                     } else if !resolved {
                         resolved = true
                         onResult(true)
@@ -790,6 +921,11 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
             let shortJson = jsonStr.count > 160 ? String(jsonStr.prefix(160)) + "…" : jsonStr
             if topic != "CTP_KEEP_ALIVE" {
                 appendLog("CTP ⇐ \(topic): \(shortJson)")
+                let embedded = extractStreamUrlsFromHttpBody(jsonStr, host: activeHost)
+                for u in embedded where !ctpDiscoveredUrls.contains(u) {
+                    ctpDiscoveredUrls.append(u)
+                    appendLog("CTP phát hiện URL stream: \(u)")
+                }
             }
             ctpReceiveBuffer.removeSubrange(ctpReceiveBuffer.startIndex..<(base + totalSize))
         }
@@ -798,8 +934,7 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
     private func startJieliUdpListeners(ports: [UInt16], gen: Int) {
         for p in ports {
             guard let nwPort = NWEndpoint.Port(rawValue: p) else { continue }
-            let params = NWParameters.udp
-            params.allowLocalEndpointReuse = true
+            let params = makeWifiUdpParameters()
             guard let listener = try? NWListener(using: params, on: nwPort) else {
                 appendLog("Không mở được UDP listener :\(p)")
                 continue
@@ -848,6 +983,14 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
         if packet.count >= 5 && bytes[0] == 0 && bytes[1] == 0 && (bytes[2] == 1 || (bytes[2] == 0 && bytes[3] == 1)) {
             h264Decoder?.decodeAnnexB(packet)
             return
+        }
+        // Fallback 3: standard RTP v2 H.264 packet (payload type 96..127) over UDP
+        if packet.count > 12 && (bytes[0] & 0xC0) == 0x80 {
+            let pt = bytes[1] & 0x7F
+            if pt >= 96 {
+                parseRtpPayload(packet)
+                return
+            }
         }
 
         // Standard Jieli 20-byte LE chunk header (supports multiple back-to-back chunks per datagram)
@@ -911,22 +1054,24 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
         UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
     }
 
-    // MARK: - Component C: Viidure / Novatek / Hisilicon HTTP Discovery & MJPEG Streamer
+    // MARK: - Component C: Viidure / HiSnet / SigmaStar / Novatek HTTP Discovery & MJPEG Streamer
     private func probeHttpDiscoveryEndpoints(host: String, openPorts: [UInt16], gen: Int, completion: @escaping ([String]) -> Void) {
         var endpoints: [String] = []
         if openPorts.contains(80) {
             endpoints.append("http://\(host)/app/getmediainfo")
+            endpoints.append("http://\(host)/cgi-bin/hisnet/getdeviceattr.cgi")
+            endpoints.append("http://\(host)/cgi-bin/hisnet/getworkmode.cgi")
+            endpoints.append("http://\(host)/cgi-bin/hisnet/workmodecmd.cgi?-cmd=START")
             endpoints.append("http://\(host)/?custom=1&cmd=3001&par=1")
+            endpoints.append("http://\(host)/?custom=1&cmd=2015&par=1")
             endpoints.append("http://\(host)/cgi-bin/Config.cgi?action=get&property=Camera.Preview.RTSP.av")
-            endpoints.append("http://\(host)/cgi-bin/hisnet/getcameradevice.cgi")
+            endpoints.append("http://\(host)/cgi-bin/Config.cgi?action=set&property=Camera.Preview.MJPEG.status&value=ON")
         }
         if openPorts.contains(8080) {
             endpoints.append("http://\(host):8080/app/getmediainfo")
         }
 
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 2.0
-        cfg.timeoutIntervalForResource = 2.5
+        let cfg = makeWifiUrlSessionConfig(requestTimeout: 2.0, resourceTimeout: 2.5)
         let sess = URLSession(configuration: cfg)
 
         let group = DispatchGroup()
@@ -1022,15 +1167,14 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
             self.appendLog("Thử HTTP-MJPEG: \(urlStr)")
             self.updateState(.connecting("Đang thử HTTP-MJPEG…"))
             self.activeProtocolName = "HTTP-MJPEG"
+            self.activeWinningUrl = urlStr
             self.mjpegBuffer.removeAll()
             self.totalFramesDecoded = 0
 
             self.mjpegTask?.cancel()
             self.mjpegSession?.invalidateAndCancel()
 
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 3.5
-            cfg.timeoutIntervalForResource = 0
+            let cfg = self.makeWifiUrlSessionConfig(requestTimeout: 3.5, resourceTimeout: 0)
             let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
             self.mjpegSession = sess
             let task = sess.dataTask(with: url)
@@ -1123,6 +1267,7 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
         appendLog("Thử RTSP: \(urlStr)")
         updateState(.connecting("Đang thử RTSP :\(port)…"))
         activeProtocolName = "RTSP/TCP"
+        activeWinningUrl = urlStr
         rtspBaseUrl = urlStr
         rtspTrackUrl = urlStr
         rtspCSeq = 1
@@ -1134,7 +1279,7 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
         totalFramesDecoded = 0
         h264Decoder?.reset()
 
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: makeWifiTcpParameters())
         activeTcpConnection = conn
         var resolved = false
 
@@ -1397,6 +1542,13 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
             currentResolutionText = "\(w)×\(h)"
             appendLog("Đã nhận hình live (\(activeProtocolName)) độ phân giải \(currentResolutionText)!")
             updateState(.streaming(protocolName: activeProtocolName, resolution: currentResolutionText))
+            if !activeProtocolName.isEmpty && !activeWinningUrl.isEmpty {
+                AppTheme.dashcamLastWorkingProto = activeProtocolName
+                AppTheme.dashcamLastWorkingUrl = activeWinningUrl
+                appendLog("Đã lưu cấu hình chạy tốt: \(activeProtocolName) → \(activeWinningUrl)")
+            }
+            selfHealReconnectCount = 0
+            startWatchdogIfNeeded(gen: runGeneration)
         }
 
         if let img = previewImage, now - lastPreviewPostedAt >= 0.095 {
@@ -1449,6 +1601,40 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
         ) else { return nil }
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
         return pb
+    }
+
+    private func startWatchdogIfNeeded(gen: Int) {
+        watchdogTimer?.cancel()
+        let wt = DispatchSource.makeTimerSource(queue: dashcamQueue)
+        wt.schedule(deadline: .now() + 3.0, repeating: 3.0)
+        wt.setEventHandler { [weak self] in
+            guard let self = self, gen == self.runGeneration, self.isStreaming else { return }
+            let idleSec = CACurrentMediaTime() - self.lastFrameDeliveredAt
+            if idleSec > 7.0 {
+                if self.selfHealReconnectCount < 3 {
+                    self.selfHealReconnectCount += 1
+                    self.appendLog("Mất luồng video > 7s — tự động dò & kết nối lại (lần \(self.selfHealReconnectCount)/3)...")
+                    if self.selfHealReconnectCount >= 2 {
+                        AppTheme.dashcamLastWorkingProto = ""
+                        AppTheme.dashcamLastWorkingUrl = ""
+                    }
+                    let host = self.activeHost
+                    self.stopInternal(setIdle: false)
+                    self.runGeneration &+= 1
+                    let newGen = self.runGeneration
+                    self.totalFramesDecoded = 0
+                    self.currentResolutionText = ""
+                    self.updateState(.scanning("Đang tự kết nối lại \(host)…"))
+                    self.runAutoDiscoveryPipeline(host: host, gen: newGen)
+                } else {
+                    self.appendLog("Đã thử tự kết nối lại 3 lần không thành công.")
+                    self.stopInternal(setIdle: false)
+                    self.updateState(.failed("Mất tín hiệu camera (hãy quét lại)"))
+                }
+            }
+        }
+        wt.resume()
+        watchdogTimer = wt
     }
 
     private func makePreviewImage(from pb: CVPixelBuffer) -> UIImage? {

@@ -59,6 +59,8 @@ enum AppTheme {
     private static let useWifiDashcamKey = "lv290_use_wifi_dashcam"
     private static let dashcamHostKey = "lv290_dashcam_host"
     private static let dashcamCustomUrlKey = "lv290_dashcam_custom_url"
+    private static let dashcamLastProtoKey = "lv292_dashcam_last_proto"
+    private static let dashcamLastUrlKey = "lv292_dashcam_last_url"
 
     static var mode: AppThemeMode {
         get { AppThemeMode(rawValue: UserDefaults.standard.integer(forKey: modeKey)) ?? .auto }
@@ -136,6 +138,16 @@ enum AppTheme {
     static var dashcamCustomUrl: String {
         get { UserDefaults.standard.string(forKey: dashcamCustomUrlKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: dashcamCustomUrlKey) }
+    }
+
+    static var dashcamLastWorkingProto: String {
+        get { UserDefaults.standard.string(forKey: dashcamLastProtoKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: dashcamLastProtoKey) }
+    }
+
+    static var dashcamLastWorkingUrl: String {
+        get { UserDefaults.standard.string(forKey: dashcamLastUrlKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: dashcamLastUrlKey) }
     }
 
     static func dynamic(light: UIColor, dark: UIColor) -> UIColor {

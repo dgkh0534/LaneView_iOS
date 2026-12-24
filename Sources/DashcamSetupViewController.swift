@@ -34,6 +34,11 @@ final class DashcamSetupViewController: UIViewController, UITextFieldDelegate {
         )
 
         setupLayout()
+        if let gw = DashcamStreamEngine.shared.detectWifiGatewayIp(),
+           (hostField.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            hostField.text = gw
+            AppTheme.dashcamHost = gw
+        }
         syncFromEngine()
 
         frameObserver = NotificationCenter.default.addObserver(
@@ -210,7 +215,8 @@ final class DashcamSetupViewController: UIViewController, UITextFieldDelegate {
         tipLbl.numberOfLines = 0
         tipLbl.font = AppleFont.sf(12.5, weight: .regular)
         tipLbl.textColor = AppTheme.textSecondary
-        tipLbl.text = "Mẹo kết nối JASSO JAS-200S+: Vào Cài đặt Wi-Fi nối mạng LNKJ_…, đóng hẳn app Viidure, bật quyền Mạng cục bộ cho LaneView rồi bấm \"Quét tự động & Kết nối\". Nếu chưa lên hình, bấm \"Sao chép Log\" để gửi thông tin cổng & phản hồi HTTP/CTP."
+        let gwHint = DashcamStreamEngine.shared.detectWifiGatewayIp().map { " (Đã phát hiện Gateway Wi-Fi: \($0))" } ?? ""
+        tipLbl.text = "Mẹo kết nối JASSO JAS-200S+: Nối Wi-Fi LNKJ_…, đóng hẳn app Viidure, bật quyền Mạng cục bộ cho LaneView rồi bấm \"Quét tự động & Kết nối\"\(gwHint). Ứng dụng sẽ ép đi qua Wi-Fi, tự quét lại cổng sau khi gửi lệnh kích hoạt & tự lưu giao thức chạy được cho các lần sau."
         tipCard.addSubview(tipLbl)
         NSLayoutConstraint.activate([
             tipLbl.topAnchor.constraint(equalTo: tipCard.topAnchor, constant: 10),
@@ -315,6 +321,8 @@ final class DashcamSetupViewController: UIViewController, UITextFieldDelegate {
 
         AppTheme.dashcamHost = finalHost
         AppTheme.dashcamCustomUrl = customUrl
+        AppTheme.dashcamLastWorkingProto = ""
+        AppTheme.dashcamLastWorkingUrl = ""
         AppTheme.useWifiDashcam = true
         sourceSegment.selectedSegmentIndex = 1
 
