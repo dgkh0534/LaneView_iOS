@@ -160,21 +160,28 @@ private final class H264HardwareDecoder {
         )
         guard sbStatus == noErr, let sb = sampleBuffer else { return }
 
-        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true) as? [NSMutableDictionary],
-           let dict = arr.first {
-            dict[kCMSampleAttachmentKey_DisplayImmediately] = true
+        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+           CFArrayGetCount(arr) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
         }
 
+        var infoFlags = VTDecodeInfoFlags()
         let handler = onDecoded
-        VTDecompressionSessionDecodeFrame(
+        _ = VTDecompressionSessionDecodeFrame(
             vtSession,
             sampleBuffer: sb,
-            flags: [._EnableAsynchronousDecompression],
-            infoFlagsOut: nil
-        ) { status, _, imageBuffer, _, _ in
-            guard status == noErr, let pb = imageBuffer else { return }
-            handler(pb)
-        }
+            flags: [],
+            infoFlagsOut: &infoFlags,
+            outputHandler: { status, _, imageBuffer, _, _ in
+                guard status == noErr, let pb = imageBuffer else { return }
+                handler(pb)
+            }
+        )
     }
 
     private func rebuildSessionIfReady() {
@@ -395,7 +402,7 @@ final class DashcamStreamEngine: NSObject, URLSessionDataDelegate {
                     }
                 }
             }
-            cursor = iface.pointee.ifa_next
+            cursor = iface.ifa_next
         }
         return nil
     }

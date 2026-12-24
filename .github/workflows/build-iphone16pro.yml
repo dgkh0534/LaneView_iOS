@@ -295,6 +295,16 @@ jobs:
           draft: false
           prerelease: false
 
+      - name: Summarize Xcode Errors on Failure
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "### Xcode Build Errors" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            grep -E "error:" build.log | head -n 40 >> "$GITHUB_STEP_SUMMARY" || true
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Upload Build Log on Failure
         uses: actions/upload-artifact@v4
         if: failure()
