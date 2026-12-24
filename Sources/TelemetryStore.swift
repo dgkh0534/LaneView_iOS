@@ -141,6 +141,8 @@ struct TelemetrySnapshot {
     var detectedVehicles: [DetectedVehicle] = []
     var detectedSigns: [DetectedTrafficSign] = []
     var neuralDepthActive: Bool = false
+    var aiZoomFactor: Double = 1.0
+    var isNightVisionActive: Bool = false
     var fcwWarning: Bool = false
     var leadVehicleBraking: Bool = false
     /// Live Time-To-Collision (seconds) when rapidly closing on lead vehicle
@@ -186,6 +188,7 @@ final class TelemetryStore {
     private var _snapshot = TelemetrySnapshot()
     private var currentActivity: Activity<LaneSpeedAttributes>?
     private var lastLiveUpdate: Date = .distantPast
+    private var lastLiveAlertCritical: Bool = false
     private let liveActivityPrefKey = "lv_live_activity_enabled_v1"
 
     private init() {
@@ -296,13 +299,8 @@ final class TelemetryStore {
         }
 
         let snap = snapshot
-        let v = snap.speedKmh ?? 0
-        let overspeed = v > snap.speedLimitKmh && v > 0
-        let state = LaneSpeedAttributes.ContentState(
-            speedKmh: snap.speedKmh,
-            minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: snap.speedKmh),
-            isOverspeed: overspeed
-        )
+        let state = makeLiveActivityState(from: snap)
+        lastLiveAlertCritical = state.isAlertCritical
         let content = ActivityContent(state: state, staleDate: nil)
         do {
             let activity = try Activity<LaneSpeedAttributes>.request(
@@ -354,18 +352,42 @@ final class TelemetryStore {
         _ = sem.wait(timeout: .now() + 1.2)
     }
 
-    private func pushLiveActivityIfNeeded(snap: TelemetrySnapshot, force: Bool) {
-        guard let activity = currentActivity else { return }
-        let now = Date()
-        if !force && now.timeIntervalSince(lastLiveUpdate) < 0.9 { return }
-        lastLiveUpdate = now
+    private func makeLiveActivityState(from snap: TelemetrySnapshot) -> LaneSpeedAttributes.ContentState {
         let v = snap.speedKmh ?? 0
         let overspeed = v > snap.speedLimitKmh && v > 0
-        let state = LaneSpeedAttributes.ContentState(
+        let isCritical = snap.fcwWarning || snap.pedestrianWarning
+        var banner: String? = nil
+        if snap.fcwWarning {
+            banner = "Va chạm!"
+        } else if snap.pedestrianWarning {
+            banner = "Người đi bộ!"
+        } else if snap.aiTrafficLightState == "Đỏ" {
+            banner = "Đèn đỏ phía trước"
+        } else if snap.leadVehicleBraking {
+            banner = "Xe trước đang phanh"
+        } else if let cam = snap.nearbyCameraMeters, cam <= 500 {
+            banner = snap.nearbyCameraIsRedLight ? "Cam đèn đỏ \(cam)m" : "Camera \(cam)m"
+        }
+        return LaneSpeedAttributes.ContentState(
             speedKmh: snap.speedKmh,
             minSafeDistanceM: SafeDistanceCalc.minSafeDistanceM(for: snap.speedKmh),
-            isOverspeed: overspeed
+            isOverspeed: overspeed,
+            speedLimitKmh: snap.speedLimitKmh,
+            minSpeedLimitKmh: snap.minSpeedLimitKmh,
+            nearbyCameraMeters: snap.nearbyCameraMeters,
+            alertBanner: banner,
+            isAlertCritical: isCritical
         )
+    }
+
+    private func pushLiveActivityIfNeeded(snap: TelemetrySnapshot, force: Bool) {
+        guard let activity = currentActivity else { return }
+        let state = makeLiveActivityState(from: snap)
+        let criticalEdge = state.isAlertCritical && !lastLiveAlertCritical
+        let now = Date()
+        if !force && !criticalEdge && now.timeIntervalSince(lastLiveUpdate) < 0.9 { return }
+        lastLiveUpdate = now
+        lastLiveAlertCritical = state.isAlertCritical
         let content = ActivityContent(state: state, staleDate: nil)
         Task {
             await activity.update(content)

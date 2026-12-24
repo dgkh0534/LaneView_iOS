@@ -17,11 +17,30 @@ public struct LaneSpeedAttributes: ActivityAttributes {
         public var speedKmh: Int?
         public var minSafeDistanceM: Int?
         public var isOverspeed: Bool
+        public var speedLimitKmh: Int
+        public var minSpeedLimitKmh: Int?
+        public var nearbyCameraMeters: Int?
+        public var alertBanner: String?
+        public var isAlertCritical: Bool
 
-        public init(speedKmh: Int?, minSafeDistanceM: Int?, isOverspeed: Bool = false) {
+        public init(
+            speedKmh: Int?,
+            minSafeDistanceM: Int?,
+            isOverspeed: Bool = false,
+            speedLimitKmh: Int = 60,
+            minSpeedLimitKmh: Int? = nil,
+            nearbyCameraMeters: Int? = nil,
+            alertBanner: String? = nil,
+            isAlertCritical: Bool = false
+        ) {
             self.speedKmh = speedKmh
             self.minSafeDistanceM = minSafeDistanceM
             self.isOverspeed = isOverspeed
+            self.speedLimitKmh = speedLimitKmh
+            self.minSpeedLimitKmh = minSpeedLimitKmh
+            self.nearbyCameraMeters = nearbyCameraMeters
+            self.alertBanner = alertBanner
+            self.isAlertCritical = isAlertCritical
         }
     }
 

@@ -97,7 +97,7 @@ private final class LaneGeometryDetector {
     private var ldwHoldFrames: Int = 0
     private(set) var ldwDirection: Int = 0 // -1 left, 0 safe, +1 right
 
-    func analyze(pixelBuffer: CVPixelBuffer, horizonY: Double, egoSpeedKmh: Int) {
+    func analyze(pixelBuffer: CVPixelBuffer, horizonY: Double, egoSpeedKmh: Int, isLowLight: Bool = false) {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
@@ -123,10 +123,10 @@ private final class LaneGeometryDetector {
             let rowPtr = ptr + py * bytesPerRow
 
             // Search left lane edge [0.08..0.47] and right lane edge [0.53..0.92]
-            if let lx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.08, endFrac: 0.47, preferInner: true) {
+            if let lx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.08, endFrac: 0.47, preferInner: true, isLowLight: isLowLight) {
                 leftPts.append((lx, frac))
             }
-            if let rx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.53, endFrac: 0.92, preferInner: false) {
+            if let rx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.53, endFrac: 0.92, preferInner: false, isLowLight: isLowLight) {
                 rightPts.append((rx, frac))
             }
         }
@@ -191,11 +191,19 @@ private final class LaneGeometryDetector {
         width: Int,
         startFrac: Double,
         endFrac: Double,
-        preferInner: Bool
+        preferInner: Bool,
+        isLowLight: Bool
     ) -> Double? {
         let x0 = max(6, Int(Double(width) * startFrac))
         let x1 = min(width - 7, Int(Double(width) * endFrac))
         guard x1 > x0 + 8 else { return nil }
+
+        let whiteLumMin = isLowLight ? 118 : 168
+        let whiteDiffMax = isLowLight ? 46 : 38
+        let yellowRMin = isLowLight ? 105 : 150
+        let yellowGMin = isLowLight ? 86 : 125
+        let yellowBMax = isLowLight ? 80 : 95
+        let minEdgeContrast: Double = isLowLight ? 18.0 : 26.0
 
         var bestScore = 0.0
         var bestX = -1
@@ -208,8 +216,8 @@ private final class LaneGeometryDetector {
             let r = Int(rowPtr[o + 2])
             let lum = (r * 3 + g * 6 + b) / 10
 
-            let isWhitePaint = (lum >= 168 && abs(r - b) <= 38)
-            let isYellowPaint = (r >= 150 && g >= 125 && b <= 95 && (r - b) >= 48)
+            let isWhitePaint = (lum >= whiteLumMin && abs(r - b) <= whiteDiffMax)
+            let isYellowPaint = (r >= yellowRMin && g >= yellowGMin && b <= yellowBMax && (r - b) >= 42)
 
             if isWhitePaint || isYellowPaint {
                 // Verify contrast against neighboring asphalt 5px away (suppresses uniform bright sky/glare)
@@ -219,7 +227,7 @@ private final class LaneGeometryDetector {
                 let lumR = (Int(rowPtr[orr + 2]) * 3 + Int(rowPtr[orr + 1]) * 6 + Int(rowPtr[orr])) / 10
                 let edgeContrast = Double(lum - min(lumL, lumR))
 
-                if edgeContrast >= 26.0 {
+                if edgeContrast >= minEdgeContrast {
                     let frac = Double(x) / Double(width)
                     // Slight preference for lane line closest to ego lane centerline
                     let innerBias = preferInner ? (1.0 - abs(0.42 - frac)) : (1.0 - abs(frac - 0.58))
@@ -682,6 +690,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var lastVnSignTimestamp: CFTimeInterval = 0
     private var lastDepthTimestamp: CFTimeInterval = 0
     private var lastLaneTimestamp: CFTimeInterval = 0
+    private var lastZoomUpdateTime: CFTimeInterval = 0
+    private var currentTargetZoom: CGFloat = 1.0
+    private var lastLumaTimestamp: CFTimeInterval = 0
+    private var smoothedSceneLuma: Double = 128.0
+    private var isLowLightScene: Bool = false
 
     private let calibrator = AutoCameraCalibrator()
     private let laneDetector = LaneGeometryDetector()
@@ -974,8 +987,20 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             if self.captureSession.isRunning {
                 self.captureSession.stopRunning()
             }
+            if let dev = self.activeCaptureDevice, dev.videoZoomFactor > 1.01 {
+                if (try? dev.lockForConfiguration()) != nil {
+                    dev.cancelVideoZoomRamp()
+                    dev.videoZoomFactor = 1.0
+                    dev.unlockForConfiguration()
+                }
+            }
+            self.currentTargetZoom = 1.0
+            self.lastZoomUpdateTime = 0
             self.isRunning = false
             self.inferenceQueue.async {
+                self.smoothedSceneLuma = 128.0
+                self.isLowLightScene = false
+                self.lastLumaTimestamp = 0
                 self.trackedVehicles.removeAll()
                 self.trackedSignSlots.removeAll()
                 self.depthFuser.reset()
@@ -1010,6 +1035,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 $0.minSpeedLimitKmh = nil
                 $0.lastMinSpeedSignTime = nil
                 $0.neuralDepthActive = false
+                $0.aiZoomFactor = 1.0
+                $0.isNightVisionActive = false
                 $0.fcwWarning = false
                 $0.leadVehicleBraking = false
                 $0.leadTtcSeconds = nil
@@ -1210,11 +1237,23 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let pxH = Double(CVPixelBufferGetHeight(pixelBuffer))
         let egoSpeedKmh = TelemetryStore.shared.snapshot.speedKmh ?? 0
 
+        if (now - lastLumaTimestamp) >= 0.60 {
+            lastLumaTimestamp = now
+            let luma = estimateSceneMeanLuma(pixelBuffer: pixelBuffer)
+            smoothedSceneLuma = smoothedSceneLuma * 0.72 + luma * 0.28
+            if !isLowLightScene && smoothedSceneLuma < 82.0 {
+                isLowLightScene = true
+            } else if isLowLightScene && smoothedSceneLuma > 98.0 {
+                isLowLightScene = false
+            }
+        }
+        updateOpticalZoomIfNeeded(egoSpeedKmh: egoSpeedKmh, now: now)
+
         let thermalState = ProcessInfo.processInfo.thermalState
         let laneInterval: CFTimeInterval = (thermalState == .serious || thermalState == .critical) ? 0.45 : 0.28
         if (now - lastLaneTimestamp) >= laneInterval {
             lastLaneTimestamp = now
-            laneDetector.analyze(pixelBuffer: pixelBuffer, horizonY: calibrator.horizonY, egoSpeedKmh: egoSpeedKmh)
+            laneDetector.analyze(pixelBuffer: pixelBuffer, horizonY: calibrator.horizonY, egoSpeedKmh: egoSpeedKmh, isLowLight: isLowLightScene)
         }
 
         let hasVnSignModel = (vnSignCoreMLModel != nil)
@@ -1788,6 +1827,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
 
         let neuralDepthReady = self.depthFuser.isCalibrated
+        let activeZoom = Double(self.currentTargetZoom)
+        let nightActive = self.isLowLightScene
 
         TelemetryStore.shared.update { snap in
             snap.detectedVehicles = stableVehicles
@@ -1799,6 +1840,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 snap.minSpeedLimitKmh = activeMinSpeedLimit
             }
             snap.neuralDepthActive = neuralDepthReady
+            snap.aiZoomFactor = activeZoom
+            snap.isNightVisionActive = nightActive
             snap.fcwWarning = fcw
             snap.leadVehicleBraking = leadBraking
             snap.leadTtcSeconds = leadTtcSec
@@ -2432,7 +2475,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 let rawBrake = detectBrakeLights(
                     in: trackedVehicles[idx].kalman.rect,
                     kind: trackedVehicles[idx].kind,
-                    pixelBuffer: pixelBuffer
+                    pixelBuffer: pixelBuffer,
+                    isLowLight: isLowLightScene
                 )
                 if rawBrake {
                     trackedVehicles[idx].brakeHits = min(5, trackedVehicles[idx].brakeHits + 1)
@@ -2608,8 +2652,71 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return kept.sorted { $0.estimatedMeters < $1.estimatedMeters }
     }
 
+    // MARK: - Auto Optical Zoom (Expressway Speed-Adaptive) & Adaptive Day/Night Vision (v2.8.0)
+    private func updateOpticalZoomIfNeeded(egoSpeedKmh: Int, now: CFTimeInterval) {
+        guard (now - lastZoomUpdateTime) >= 1.5 else { return }
+        lastZoomUpdateTime = now
+
+        let desiredZoom: CGFloat
+        if !AppTheme.autoOpticalZoom {
+            desiredZoom = 1.0
+        } else if egoSpeedKmh >= 90 {
+            desiredZoom = 1.70
+        } else if egoSpeedKmh >= 85 && currentTargetZoom >= 1.55 {
+            desiredZoom = 1.70
+        } else if egoSpeedKmh >= 65 {
+            desiredZoom = 1.35
+        } else if egoSpeedKmh >= 60 && currentTargetZoom >= 1.25 {
+            desiredZoom = 1.35
+        } else if egoSpeedKmh <= 55 {
+            desiredZoom = 1.0
+        } else {
+            desiredZoom = currentTargetZoom
+        }
+
+        guard abs(desiredZoom - currentTargetZoom) >= 0.08 else { return }
+        currentTargetZoom = desiredZoom
+
+        sessionQueue.async { [weak self] in
+            guard let self = self, let dev = self.activeCaptureDevice else { return }
+            let clamped = max(1.0, min(dev.activeFormat.videoMaxZoomFactor, desiredZoom))
+            if (try? dev.lockForConfiguration()) != nil {
+                dev.ramp(toVideoZoomFactor: clamped, withRate: 1.8)
+                dev.unlockForConfiguration()
+            }
+        }
+    }
+
+    private func estimateSceneMeanLuma(pixelBuffer: CVPixelBuffer) -> Double {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return 128.0 }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard width >= 32, height >= 24 else { return 128.0 }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        let cols = 16
+        let rows = 12
+        var sum = 0.0
+        var count = 0
+        for r in 0..<rows {
+            let py = max(0, min(height - 1, (height * (r * 2 + 1)) / (rows * 2)))
+            let rowPtr = ptr + py * bytesPerRow
+            for c in 0..<cols {
+                let px = max(0, min(width - 1, (width * (c * 2 + 1)) / (cols * 2)))
+                let o = px * 4
+                let lum = (Int(rowPtr[o + 2]) * 3 + Int(rowPtr[o + 1]) * 6 + Int(rowPtr[o])) / 10
+                sum += Double(lum)
+                count += 1
+            }
+        }
+        return count > 0 ? (sum / Double(count)) : 128.0
+    }
+
     // MARK: - Lead-Vehicle Rear Brake Light Detector (ROI-only, red-car-safe adaptive contrast)
-    private func detectBrakeLights(in normBox: CGRect, kind: DetectedVehicleType, pixelBuffer: CVPixelBuffer) -> Bool {
+    private func detectBrakeLights(in normBox: CGRect, kind: DetectedVehicleType, pixelBuffer: CVPixelBuffer, isLowLight: Bool = false) -> Bool {
         guard kind != .bicycle else { return false }
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -2651,12 +2758,14 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     let r = Int(row[o + 2])
                     let excess = max(0, r - max(g, b))
                     redExcessSum += Double(excess)
-                    // Vivid glowing red LED / halogen brake lamp
-                    if r >= 200 && excess >= 70 {
+                    // Vivid glowing red LED / halogen brake lamp (stricter at night to suppress normal taillights)
+                    let minR = isLowLight ? 235 : 200
+                    let minEx = isLowLight ? 95 : 70
+                    if r >= minR && excess >= minEx {
                         brightRed += 1
                     }
                     // Over-exposed bright pink-white LED core inside red brake lamp
-                    if r >= 240 && g >= 145 && (r - b) >= 55 {
+                    if r >= 240 && g >= (isLowLight ? 168 : 145) && (r - b) >= 55 {
                         hotCore += 1
                     }
                 }

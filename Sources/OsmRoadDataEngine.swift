@@ -160,6 +160,8 @@ final class OsmRoadDataEngine {
         cacheLock.unlock()
 
         var combinedById: [Int64: OsmCameraNode] = [:]
+        for n in VietnamOfflineCameras.nodes { combinedById[n.id] = n }
+        for n in UserAlertStore.shared.asCameraNodes() { combinedById[n.id] = n }
         for n in diskCams { combinedById[n.id] = n }
         for n in liveNodes where (n.isSpeedCamera || n.isRedLightCamera) { combinedById[n.id] = n }
         let nodes = Array(combinedById.values)

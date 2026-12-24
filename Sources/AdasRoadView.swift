@@ -69,6 +69,8 @@ final class AdasRoadView: UIView {
     }
     private var renderSigns: [String: RenderSign] = [:]
     private var displayCurvature: CGFloat = 0.0
+    private var displayLeadLineT: CGFloat = 0.0
+    private var hasLeadLineT: Bool = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -289,6 +291,20 @@ final class AdasRoadView: UIView {
             needsRedraw = true
         }
 
+        // Smooth 60fps glide for the solid ego-lane lead-distance bar
+        if snap.aiCameraActive, let lead = snap.detectedVehicles.filter({ $0.laneOffset == 0 }).min(by: { $0.estimatedMeters < $1.estimatedMeters }) {
+            let norm = max(0.0, min(1.0, lead.normalizedDepth))
+            if !hasLeadLineT {
+                displayLeadLineT = norm
+                hasLeadLineT = true
+            } else if abs(norm - displayLeadLineT) > 0.0005 {
+                displayLeadLineT += (norm - displayLeadLineT) * posLerp
+                needsRedraw = true
+            }
+        } else {
+            hasLeadLineT = false
+        }
+
         if needsRedraw {
             setNeedsDisplay()
         }
@@ -299,6 +315,7 @@ final class AdasRoadView: UIView {
 
         let isDark = isHudMirrorMode || (traitCollection.userInterfaceStyle == .dark)
         let snap = TelemetryStore.shared.snapshot
+        let isNightGlow = isDark || snap.isNightVisionActive
         let rawLaneCount = max(2, min(4, snap.autoLaneCount))
         let hasLeftLaneVehicle = snap.aiCameraActive && renderVehicles.values.contains { $0.alpha > 0.05 && $0.displayLaneOffset < -0.55 }
         let laneCount = (rawLaneCount == 2 && hasLeftLaneVehicle) ? 3 : rawLaneCount
@@ -316,20 +333,22 @@ final class AdasRoadView: UIView {
         let horizonY = topInset + visibleH * (isLandscape ? 0.16 : 0.22)
         let roadSpanY = max(120, h - horizonY)
 
-        // 1. Sky Backdrop
+        // 1. Sky Backdrop (richer night horizon depth when dark or low-light vision active)
         ctx.saveGState()
         let skyColors: [CGColor] = isHudMirrorMode
             ? [UIColor.black.cgColor, UIColor(red: 4/255, green: 8/255, blue: 15/255, alpha: 1).cgColor]
-            : (isDark
+            : (isNightGlow
                 ? [
-                    UIColor(red: 7/255, green: 11/255, blue: 20/255, alpha: 1).cgColor,
-                    UIColor(red: 14/255, green: 24/255, blue: 42/255, alpha: 1).cgColor
+                    UIColor(red: 4/255, green: 7/255, blue: 16/255, alpha: 1).cgColor,
+                    UIColor(red: 11/255, green: 21/255, blue: 40/255, alpha: 1).cgColor,
+                    UIColor(red: 22/255, green: 38/255, blue: 64/255, alpha: 1).cgColor
                   ]
                 : [
                     UIColor(red: 214/255, green: 229/255, blue: 245/255, alpha: 1).cgColor,
                     UIColor(red: 238/255, green: 244/255, blue: 250/255, alpha: 1).cgColor
                   ])
-        if let skyGrad = CGGradient(colorsSpace: rgbColorSpace, colors: skyColors as CFArray, locations: [0, 1]) {
+        let skyLocs: [CGFloat] = (!isHudMirrorMode && isNightGlow) ? [0, 0.70, 1] : [0, 1]
+        if let skyGrad = CGGradient(colorsSpace: rgbColorSpace, colors: skyColors as CFArray, locations: skyLocs) {
             ctx.drawLinearGradient(skyGrad, start: CGPoint(x: w * 0.5, y: 0), end: CGPoint(x: w * 0.5, y: horizonY), options: [])
         }
         ctx.restoreGState()
@@ -496,6 +515,31 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
+        // 6B. Scrolling 3D Perspective Roadside Reflective Guide Posts / Bollards (both outer shoulders)
+        ctx.saveGState()
+        let bollardCount = 8
+        for sideSlot in [CGFloat(-0.14), CGFloat(laneCount) + 0.14] {
+            for i in 0..<bollardCount {
+                let raw = (CGFloat(i) + scrollPhase) / CGFloat(bollardCount)
+                let t = raw * raw
+                if t <= 0.04 || t >= 0.99 { continue }
+                let bx = laneX(index: sideSlot, at: t)
+                let by = horizonY + (h - horizonY) * t
+                guard bx > -8 && bx < w + 8 else { continue }
+                let postH = 4.0 + t * 20.0
+                let postW = max(1.6, 1.4 + t * 3.6)
+                let alpha = min(0.85, 0.18 + t * 0.68)
+                ctx.setFillColor((isNightGlow ? UIColor(red: 71/255, green: 85/255, blue: 105/255, alpha: alpha) : UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: alpha)).cgColor)
+                ctx.fill(CGRect(x: bx - postW * 0.5, y: by - postH, width: postW, height: postH))
+                let refColor = (sideSlot < 0)
+                    ? UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: min(1.0, alpha + 0.12))
+                    : UIColor(red: 248/255, green: 250/255, blue: 252/255, alpha: min(1.0, alpha + 0.12))
+                ctx.setFillColor(refColor.cgColor)
+                ctx.fill(CGRect(x: bx - postW * 0.5, y: by - postH + postH * 0.12, width: postW, height: max(1.5, postH * 0.24)))
+            }
+        }
+        ctx.restoreGState()
+
         // 7. Horizon Glow Mist
         ctx.saveGState()
         let mistColor = isDark
@@ -611,22 +655,30 @@ final class AdasRoadView: UIView {
         let egoW = min(egoLaneW * 0.48, isLandscape ? 68 : 84)
         let egoH = egoW * egoAspect
 
-        if isDark {
+        if isNightGlow {
             ctx.saveGState()
-            let beamColors: [CGColor] = [
-                UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.22).cgColor,
-                UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
-            ]
-            if let bGrad = CGGradient(colorsSpace: rgbColorSpace, colors: beamColors as CFArray, locations: [0, 1]) {
-                let beamCenter = CGPoint(x: egoCenterX, y: egoY - egoH * 0.55)
-                ctx.drawRadialGradient(
-                    bGrad,
-                    startCenter: beamCenter,
-                    startRadius: 5,
-                    endCenter: CGPoint(x: egoCenterX, y: egoY - egoH * 1.15),
-                    endRadius: egoLaneW * 1.15,
-                    options: []
-                )
+            let coneReach = max(72, egoLaneW * 1.45)
+            let coneTipX = egoCenterX + displayCurvature * 28.0
+            for sign in [CGFloat(-1), CGFloat(1)] {
+                let lx = egoCenterX + sign * egoW * 0.30
+                let ly = egoY - egoH * 0.38
+                let conePath = UIBezierPath()
+                conePath.move(to: CGPoint(x: lx - 3, y: ly))
+                conePath.addLine(to: CGPoint(x: lx + 3, y: ly))
+                conePath.addLine(to: CGPoint(x: coneTipX + sign * egoW * 0.92, y: ly - coneReach))
+                conePath.addLine(to: CGPoint(x: coneTipX + sign * egoW * 0.08, y: ly - coneReach))
+                conePath.close()
+                ctx.saveGState()
+                ctx.addPath(conePath.cgPath)
+                ctx.clip()
+                let coneColors: [CGColor] = [
+                    UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.26).cgColor,
+                    UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
+                ]
+                if let cGrad = CGGradient(colorsSpace: rgbColorSpace, colors: coneColors as CFArray, locations: [0, 1]) {
+                    ctx.drawLinearGradient(cGrad, start: CGPoint(x: lx, y: ly), end: CGPoint(x: coneTipX + sign * egoW * 0.5, y: ly - coneReach), options: [])
+                }
+                ctx.restoreGState()
             }
             ctx.restoreGState()
         }
@@ -671,9 +723,10 @@ final class AdasRoadView: UIView {
 
                 if abs(car.displayLaneOffset) < 0.35, let liveMatch = snap.detectedVehicles.first(where: { $0.id == car.id }) {
                     if renderedLeadMarker == nil || liveMatch.estimatedMeters < renderedLeadMarker!.meters {
-                        let lineY = carRect.maxY + 4
-                        let lineT = max(minLeadT, min(egoT - 0.03, (lineY - horizonY) / max(1, roadSpanY)))
-                        renderedLeadMarker = (lineT, horizonY + roadSpanY * lineT, liveMatch.estimatedMeters, car.alpha)
+                        let smoothT = hasLeadLineT
+                            ? max(minLeadT, min(egoT - 0.03, maxLeadT - displayLeadLineT * (maxLeadT - minLeadT) + (localH * 0.5 + 4) / max(1, roadSpanY)))
+                            : max(minLeadT, min(egoT - 0.03, (carRect.maxY + 4 - horizonY) / max(1, roadSpanY)))
+                        renderedLeadMarker = (smoothT, horizonY + roadSpanY * smoothT, liveMatch.estimatedMeters, car.alpha)
                     }
                 }
 
@@ -745,7 +798,11 @@ final class AdasRoadView: UIView {
         ctx.restoreGState()
 
         if let egoImg = egoCarImage {
-            egoImg.draw(in: egoRect)
+            ctx.saveGState()
+            ctx.translateBy(x: egoRect.midX, y: egoRect.midY)
+            ctx.rotate(by: displayCurvature * 0.04)
+            egoImg.draw(in: CGRect(x: -egoW * 0.5, y: -egoH * 0.5, width: egoW, height: egoH))
+            ctx.restoreGState()
         }
 
         // 10B. 3D Overhead Traffic Light Gantry (appears above horizon when Red/Yellow/Green detected)
