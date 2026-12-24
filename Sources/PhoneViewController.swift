@@ -26,9 +26,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private var lastThermalWarningToastTime: Date = .distantPast
     private var lastOsmNodeIds: [Int64] = []
     private var lastOsmRoadIds: [Int64] = []
+    private var lastOsmFeatureIds: [Int64] = []
     private var osmAnnotations: [RoadAlertAnnotation] = []
     private var structureAnnotations: [RoadStructureAnnotation] = []
     private var laneMarkingOverlays: [LaneMarkingPolyline] = []
+    private var superMapOverlay: SuperMapHdOverlay?
+    private let gofaPlaceCard = GofaPlaceCardView()
+    private var gofaPlaceCardBottomConstraint: NSLayoutConstraint?
+    private var inspectedPlaceItem: SavedPlaceItem?
+    private var tappedPlaceAnnotation: TappedPlaceAnnotation?
+    private let tapGeocoder = CLGeocoder()
     private var lastCameraAlertTime: Date = .distantPast
     private var pipTopNormalConstraint: NSLayoutConstraint?
     private var pipTopBelowGuidanceConstraint: NSLayoutConstraint?
@@ -232,6 +239,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         setupLaneGuidanceCard()
         setupBottomHud()
         setupBottomSheet()
+        setupGofaPlaceCard()
         setupDrawer()
         reloadRecentPlaces()
         loadSavedUserAlerts()
@@ -364,6 +372,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         super.traitCollectionDidChange(previousTraitCollection)
         updateFloatingButtonBorders()
         adasRoadView.setNeedsDisplay()
+        if let prev = previousTraitCollection, prev.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: true)
+        }
     }
 
     private func updateFloatingButtonBorders() {
@@ -418,7 +429,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     private func applyMapConfiguration() {
-        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: AppTheme.showLaneMarkings ? .muted : .default)
         config.showsTraffic = AppTheme.showTraffic
         if AppTheme.showDrivingPOIs {
             config.pointOfInterestFilter = MKPointOfInterestFilter(including: [
@@ -1684,7 +1695,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let aiRow = makeSwitchRow(title: "AI Camera (Xe & Biển báo)", sw: drawerAiSwitch, tint: AppTheme.accentGreen, isOn: false, action: #selector(toggleAiCamera))
         let autoZoomRow = makeSwitchRow(title: "Tự động Zoom cao tốc (16 Pro)", sw: drawerAutoZoomSwitch, tint: AppTheme.accentGreen, isOn: AppTheme.autoOpticalZoom, action: #selector(toggleAutoOpticalZoom))
         let coolModeRow = makeSwitchRow(title: "Chế độ mát máy (Giảm nóng)", sw: drawerCoolModeSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.coolThermalMode, action: #selector(toggleCoolThermalMode))
-        let laneMarkRow = makeSwitchRow(title: "Làn đường & Cầu vượt OSM", sw: drawerLaneMarkingsSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showLaneMarkings, action: #selector(toggleLaneMarkingsOverlay))
+        let laneMarkRow = makeSwitchRow(title: "SuperMap HD (Làn, vạch kẻ, mũi tên)", sw: drawerLaneMarkingsSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showLaneMarkings, action: #selector(toggleLaneMarkingsOverlay))
         let poisRow = makeSwitchRow(title: "Địa điểm bản đồ (POI)", sw: drawerPoisSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showDrivingPOIs, action: #selector(toggleDrivingPois))
         let trafficRow = makeSwitchRow(title: "Mật độ giao thông Apple", sw: drawerTrafficSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showTraffic, action: #selector(toggleTrafficOverlay))
         let liveRow = makeSwitchRow(title: "Dynamic Island", sw: drawerLiveSwitch, tint: AppTheme.accentCyan, isOn: false, action: #selector(toggleLiveActivity))
@@ -2278,6 +2289,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         zoomOutBtn.isHidden = isAdasMode
         recenterBtn.isHidden = isAdasMode
         if isAdasMode {
+            dismissGofaPlaceCard(animated: false)
             roadNamePill.isHidden = true
             roadNamePill.alpha = 0
             gofaCameraBadge.isHidden = true
@@ -2723,6 +2735,20 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     // MARK: - UIGestureRecognizerDelegate
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === mapTapGesture {
+            var node = touch.view
+            while let cur = node {
+                if cur is MKAnnotationView {
+                    return false
+                }
+                if cur === mapView { break }
+                node = cur.superview
+            }
+        }
+        return true
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === mapTapGesture {
             return true
@@ -3653,24 +3679,202 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         applySelectedRoute(index: sender.tag, fitCamera: false)
     }
 
-    @objc private func handleMapTapForAlternateRoute(_ gesture: UITapGestureRecognizer) {
-        guard !isNavigating, candidateRoutes.count > 1 else { return }
-        let pt = gesture.location(in: mapView)
-        let coord = mapView.convert(pt, toCoordinateFrom: mapView)
-        let tapLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+    // MARK: - GOFA SuperMap Place Detail Card
+    private func setupGofaPlaceCard() {
+        gofaPlaceCard.translatesAutoresizingMaskIntoConstraints = false
+        gofaPlaceCard.isHidden = true
+        gofaPlaceCard.alpha = 0
+        gofaPlaceCard.onClose = { [weak self] in
+            self?.dismissGofaPlaceCard(animated: true)
+        }
+        gofaPlaceCard.onToggleFavorite = { [weak self] in
+            self?.toggleFavoriteForInspectedPlace()
+        }
+        gofaPlaceCard.onViewDirections = { [weak self] in
+            guard let self = self, let item = self.inspectedPlaceItem else { return }
+            self.dismissGofaPlaceCard(animated: true)
+            self.routeTo(item: item)
+        }
+        gofaPlaceCard.onOpenGoogleMaps = { [weak self] in
+            guard let item = self?.inspectedPlaceItem else { return }
+            self?.openInGoogleMaps(latitude: item.latitude, longitude: item.longitude)
+        }
+        view.addSubview(gofaPlaceCard)
+        let bottomC = gofaPlaceCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 320)
+        gofaPlaceCardBottomConstraint = bottomC
+        NSLayoutConstraint.activate([
+            gofaPlaceCard.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            gofaPlaceCard.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomC
+        ])
+    }
 
-        var bestIdx: Int? = nil
-        var bestDist = Double.greatestFiniteMagnitude
-        for (idx, r) in candidateRoutes.enumerated() {
-            let d = distanceFrom(location: tapLoc, to: r.polyline)
-            if d < bestDist {
-                bestDist = d
-                bestIdx = idx
+    private func presentGofaPlaceCard(at coord: CLLocationCoordinate2D) {
+        tapGeocoder.cancelGeocode()
+
+        // Find nearest named road within 32m for instant crisp title
+        let nearestName = nearestRoadName(to: coord, maxDistanceM: 32.0) ?? "Vị trí đã chọn"
+        let coordText = String(format: "%.5f, %.5f", coord.latitude, coord.longitude)
+        let itemId = String(format: "tap_%.5f_%.5f", coord.latitude, coord.longitude)
+        let item = SavedPlaceItem(
+            id: itemId,
+            name: nearestName,
+            address: coordText,
+            latitude: coord.latitude,
+            longitude: coord.longitude,
+            category: "Đã chọn"
+        )
+        inspectedPlaceItem = item
+
+        if let oldPin = tappedPlaceAnnotation {
+            mapView.removeAnnotation(oldPin)
+        }
+        let pin = TappedPlaceAnnotation(coordinate: coord, title: nearestName)
+        tappedPlaceAnnotation = pin
+        mapView.addAnnotation(pin)
+
+        let isFav = PlacesStore.shared.saved.contains { $0.id == item.id }
+        gofaPlaceCard.configure(title: item.name, address: "Đang lấy địa chỉ…", isFavorite: isFav)
+        gofaPlaceCard.isHidden = false
+        gofaPlaceCardBottomConstraint?.constant = 0
+        view.bringSubviewToFront(gofaPlaceCard)
+        UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0.4, options: [.allowUserInteraction]) {
+            self.gofaPlaceCard.alpha = 1
+            self.bottomSheet.alpha = 0
+            self.speedCircle.alpha = 0
+            self.limitCircle.alpha = 0
+            self.minLimitCircle.alpha = 0
+            self.alertBtn.alpha = 0
+            self.view.layoutIfNeeded()
+        }
+
+        let loc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+        tapGeocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
+            guard let self = self, var cur = self.inspectedPlaceItem, cur.id == itemId else { return }
+            if let pm = placemarks?.first {
+                let parts = [pm.thoroughfare, pm.subLocality, pm.locality, pm.administrativeArea, pm.country]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                let uniqueParts = parts.reduce(into: [String]()) { acc, el in
+                    if !acc.contains(el) { acc.append(el) }
+                }
+                let addr = uniqueParts.isEmpty ? coordText : uniqueParts.joined(separator: ", ")
+                let title = (cur.name == "Vị trí đã chọn") ? (pm.thoroughfare ?? pm.name ?? cur.name) : cur.name
+                cur.name = title
+                cur.address = addr
+                self.inspectedPlaceItem = cur
+                let favNow = PlacesStore.shared.saved.contains { $0.id == cur.id }
+                self.gofaPlaceCard.configure(title: cur.name, address: cur.address, isFavorite: favNow)
+            } else {
+                self.gofaPlaceCard.configure(title: cur.name, address: coordText, isFavorite: PlacesStore.shared.saved.contains { $0.id == cur.id })
             }
         }
-        let tapThresholdM = max(45.0, mapView.camera.centerCoordinateDistance * 0.04)
-        if let idx = bestIdx, bestDist <= tapThresholdM, idx != selectedRouteIndex {
-            applySelectedRoute(index: idx, fitCamera: false)
+    }
+
+    private func dismissGofaPlaceCard(animated: Bool) {
+        tapGeocoder.cancelGeocode()
+        if let oldPin = tappedPlaceAnnotation {
+            mapView.removeAnnotation(oldPin)
+            tappedPlaceAnnotation = nil
+        }
+        inspectedPlaceItem = nil
+        guard !gofaPlaceCard.isHidden else { return }
+        gofaPlaceCardBottomConstraint?.constant = 320
+        let restoreHud = {
+            self.gofaPlaceCard.alpha = 0
+            if !self.isAdasMode {
+                self.bottomSheet.alpha = 1
+                self.speedCircle.alpha = 1
+                self.limitCircle.alpha = 1
+                self.minLimitCircle.alpha = self.minLimitCircle.isHidden ? 0 : 1
+                self.alertBtn.alpha = 1
+            }
+            self.view.layoutIfNeeded()
+        }
+        if animated {
+            UIView.animate(withDuration: 0.22, animations: restoreHud) { _ in
+                self.gofaPlaceCard.isHidden = true
+            }
+        } else {
+            restoreHud()
+            gofaPlaceCard.isHidden = true
+        }
+    }
+
+    private func toggleFavoriteForInspectedPlace() {
+        guard let item = inspectedPlaceItem else { return }
+        if let idx = PlacesStore.shared.saved.firstIndex(where: { $0.id == item.id }) {
+            PlacesStore.shared.removeFavorite(at: idx)
+            gofaPlaceCard.configure(title: item.name, address: item.address, isFavorite: false)
+            showToast("Đã bỏ khỏi Yêu thích")
+        } else {
+            PlacesStore.shared.addFavorite(item)
+            gofaPlaceCard.configure(title: item.name, address: item.address, isFavorite: true)
+            showToast("Đã lưu vào Yêu thích")
+        }
+    }
+
+    private func openInGoogleMaps(latitude: Double, longitude: Double) {
+        let appUrlStr = String(format: "comgooglemaps://?daddr=%.6f,%.6f&directionsmode=driving", latitude, longitude)
+        let webUrlStr = String(format: "https://www.google.com/maps/dir/?api=1&destination=%.6f,%.6f", latitude, longitude)
+        if let appUrl = URL(string: appUrlStr), UIApplication.shared.canOpenURL(appUrl) {
+            UIApplication.shared.open(appUrl, options: [:], completionHandler: nil)
+        } else if let webUrl = URL(string: webUrlStr) {
+            UIApplication.shared.open(webUrl, options: [:], completionHandler: nil)
+        }
+    }
+
+    private func nearestRoadName(to coord: CLLocationCoordinate2D, maxDistanceM: Double) -> String? {
+        let roads = TelemetryStore.shared.snapshot.osmRoadGeometries
+        let cosLat = max(0.2, cos(coord.latitude * .pi / 180.0))
+        var bestDist = maxDistanceM
+        var bestName: String? = nil
+        for road in roads where !road.name.isEmpty && road.coordinates.count >= 2 {
+            for i in 0..<(road.coordinates.count - 1) {
+                let a = road.coordinates[i]
+                let b = road.coordinates[i + 1]
+                let ax = (a.longitude - coord.longitude) * 111320.0 * cosLat
+                let ay = (a.latitude - coord.latitude) * 111320.0
+                let bx = (b.longitude - coord.longitude) * 111320.0 * cosLat
+                let by = (b.latitude - coord.latitude) * 111320.0
+                let dx = bx - ax
+                let dy = by - ay
+                let len2 = dx * dx + dy * dy
+                let t = len2 < 1e-6 ? 0.0 : max(0.0, min(1.0, (-ax * dx - ay * dy) / len2))
+                let d = hypot(ax + t * dx, ay + t * dy)
+                if d < bestDist {
+                    bestDist = d
+                    bestName = road.name
+                }
+            }
+        }
+        return bestName
+    }
+
+    @objc private func handleMapTapForAlternateRoute(_ gesture: UITapGestureRecognizer) {
+        let pt = gesture.location(in: mapView)
+        let coord = mapView.convert(pt, toCoordinateFrom: mapView)
+
+        if !isNavigating && candidateRoutes.count > 1 {
+            let tapLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+            var bestIdx: Int? = nil
+            var bestDist = Double.greatestFiniteMagnitude
+            for (idx, r) in candidateRoutes.enumerated() {
+                let d = distanceFrom(location: tapLoc, to: r.polyline)
+                if d < bestDist {
+                    bestDist = d
+                    bestIdx = idx
+                }
+            }
+            let tapThresholdM = max(45.0, mapView.camera.centerCoordinateDistance * 0.04)
+            if let idx = bestIdx, bestDist <= tapThresholdM, idx != selectedRouteIndex {
+                applySelectedRoute(index: idx, fitCamera: false)
+                return
+            }
+        }
+
+        if !isAdasMode && !isNavigating && drawerBackdrop.isHidden && sheetDetent == .collapsed {
+            presentGofaPlaceCard(at: coord)
         }
     }
 
@@ -3850,6 +4054,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
     @objc private func toggleLaneMarkingsOverlay() {
         AppTheme.showLaneMarkings = drawerLaneMarkingsSwitch.isOn
+        applyMapConfiguration()
         syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: true)
     }
 
@@ -3864,10 +4069,17 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     private func syncLaneMarkingOverlays(from roads: [OsmRoadGeometry], force: Bool) {
+        let features = TelemetryStore.shared.snapshot.osmSuperMapFeatures
         let roadIds = roads.map { $0.id }
-        if !force && roadIds == lastOsmRoadIds { return }
+        let featureIds = features.map { $0.id }
+        if !force && roadIds == lastOsmRoadIds && featureIds == lastOsmFeatureIds { return }
         lastOsmRoadIds = roadIds
+        lastOsmFeatureIds = featureIds
 
+        if let prevHd = superMapOverlay {
+            mapView.removeOverlay(prevHd)
+            superMapOverlay = nil
+        }
         if !laneMarkingOverlays.isEmpty {
             mapView.removeOverlays(laneMarkingOverlays)
             laneMarkingOverlays.removeAll()
@@ -3878,45 +4090,17 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         }
         guard AppTheme.showLaneMarkings, !roads.isEmpty else { return }
 
-        var newOverlays: [LaneMarkingPolyline] = []
+        // Render full GOFA SuperMap HD vector overlay (seamless junctions, dashed lanes, crosswalks, stop bars, turn arrows & signals)
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        let hdOverlay = SuperMapHdOverlay(roads: roads, features: features, isDarkMode: isDark)
+        superMapOverlay = hdOverlay
+        mapView.addOverlay(hdOverlay, level: .aboveRoads)
+
+        // Keep spaced Cầu vượt / Hầm chui pill badges
         var newBadges: [RoadStructureAnnotation] = []
-
-        // Roads are pre-sorted: Tunnel (-1) -> Ground (0) -> Bridge (+1)
-        // Draw centered, zero-drift structural layers so overpasses, underpasses & ramps are unmistakable without line clutter!
-        for road in roads {
-            guard road.coordinates.count >= 2 else { continue }
-            var coords = road.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-            let isRamp = road.highwayType.hasSuffix("_link")
-
-            if road.isTunnel {
-                // Hầm chui: dashed purple-indigo underpass corridor
-                newOverlays.append(makeCenterPolyline(coords: &coords, style: .tunnelCasing))
-                newOverlays.append(makeCenterPolyline(coords: &coords, style: .tunnelDashed))
-                appendStructureBadgeIfSpaced(coords: coords, isBridge: false, into: &newBadges)
-            } else if road.isBridge {
-                // Cầu vượt / đường trên cao: elevated 3-layer deck (outer shadow cuts over lower road + deck + bright cyan center)
-                newOverlays.append(makeCenterPolyline(coords: &coords, style: .bridgeShadow))
-                newOverlays.append(makeCenterPolyline(coords: &coords, style: .bridgeDeck))
-                newOverlays.append(makeCenterPolyline(coords: &coords, style: .bridgeHighlight))
-                appendStructureBadgeIfSpaced(coords: coords, isBridge: true, into: &newBadges)
-            } else if isRamp {
-                // Nhánh rẽ / đường dẫn tại nút giao: clean amber guide line
-                newOverlays.append(makeCenterPolyline(coords: &coords, style: .rampGuide))
-            } else {
-                // Đường mặt đất chính: clean centerline only (zero drifting parallel side-tracks!)
-                if !road.isOneWay {
-                    let style: LaneMarkingStyle = (road.lanes >= 4 || road.highwayType == "trunk" || road.highwayType == "primary")
-                        ? .solidYellowCenter : .dashedYellowCenter
-                    newOverlays.append(makeCenterPolyline(coords: &coords, style: style))
-                } else if road.lanes >= 2 {
-                    newOverlays.append(makeCenterPolyline(coords: &coords, style: .dashedWhiteLane))
-                }
-            }
-        }
-
-        laneMarkingOverlays = newOverlays
-        if !laneMarkingOverlays.isEmpty {
-            mapView.addOverlays(laneMarkingOverlays, level: .aboveRoads)
+        for road in roads where (road.isTunnel || road.isBridge) && road.coordinates.count >= 2 {
+            let coords = road.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+            appendStructureBadgeIfSpaced(coords: coords, isBridge: road.isBridge, into: &newBadges)
         }
         structureAnnotations = newBadges
         if !structureAnnotations.isEmpty {
@@ -4033,6 +4217,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             : UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.90)
     }
     func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+        if let hdOverlay = overlay as? SuperMapHdOverlay {
+            return SuperMapHdOverlayRenderer(overlay: hdOverlay)
+        }
         if let lanePoly = overlay as? LaneMarkingPolyline {
             let renderer = MKPolylineRenderer(polyline: lanePoly)
             renderer.lineJoin = .round
@@ -4161,6 +4348,35 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             pill.textAlignment = .center
             view.frame = CGRect(x: 0, y: 0, width: w, height: h)
             view.addSubview(pill)
+            return view
+        }
+
+        if let tapped = annotation as? TappedPlaceAnnotation {
+            let id = "GofaTappedPinView"
+            let view = mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                ?? MKAnnotationView(annotation: tapped, reuseIdentifier: id)
+            view.annotation = tapped
+            view.canShowCallout = false
+            view.displayPriority = .required
+            view.zPriority = .max
+            view.subviews.forEach { $0.removeFromSuperview() }
+
+            let ring = UIView(frame: CGRect(x: -17, y: -17, width: 34, height: 34))
+            ring.backgroundColor = UIColor(red: 0/255, green: 107/255, blue: 62/255, alpha: 0.20)
+            ring.layer.cornerRadius = 17
+            let dot = UIView(frame: CGRect(x: 9, y: 9, width: 16, height: 16))
+            dot.backgroundColor = UIColor(red: 0/255, green: 107/255, blue: 62/255, alpha: 1.0)
+            dot.layer.cornerRadius = 8
+            dot.layer.borderWidth = 2.6
+            dot.layer.borderColor = UIColor.white.cgColor
+            dot.layer.shadowColor = UIColor.black.cgColor
+            dot.layer.shadowOpacity = 0.28
+            dot.layer.shadowRadius = 4
+            dot.layer.shadowOffset = CGSize(width: 0, height: 2)
+            ring.addSubview(dot)
+            view.frame = CGRect(x: 0, y: 0, width: 34, height: 34)
+            ring.frame = view.bounds
+            view.addSubview(ring)
             return view
         }
 

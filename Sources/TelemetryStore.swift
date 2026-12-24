@@ -103,6 +103,18 @@ struct OsmCoord: Equatable {
     let longitude: Double
 }
 
+enum OsmSuperMapFeatureKind: Equatable {
+    case crossing
+    case trafficSignal
+}
+
+struct OsmSuperMapFeature: Equatable {
+    let id: Int64
+    let latitude: Double
+    let longitude: Double
+    let kind: OsmSuperMapFeatureKind
+}
+
 struct OsmRoadGeometry: Equatable {
     let id: Int64
     let coordinates: [OsmCoord]
@@ -113,6 +125,8 @@ struct OsmRoadGeometry: Equatable {
     let isBridge: Bool
     let isTunnel: Bool
     let highwayType: String
+    let name: String
+    let turnLanes: [String]
 }
 
 struct TelemetrySnapshot {
@@ -134,6 +148,7 @@ struct TelemetrySnapshot {
     var osmDataReady: Bool = false
     var osmNodes: [OsmCameraNode] = []
     var osmRoadGeometries: [OsmRoadGeometry] = []
+    var osmSuperMapFeatures: [OsmSuperMapFeature] = []
     var nearbyCameraMeters: Int? = nil
     var nearbyCameraIsRedLight: Bool = false
     var aiCameraActive: Bool = false

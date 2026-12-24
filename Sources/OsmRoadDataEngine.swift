@@ -120,12 +120,12 @@ final class OsmRoadDataEngine {
         if let prev = lastViewportCenter {
             let moved = centerLoc.distance(from: prev)
             let elapsed = now.timeIntervalSince(lastViewportTime)
-            if moved < 65 && elapsed < 3.5 {
+            if moved < 45 && elapsed < 2.2 {
                 stateLock.unlock()
                 return
             }
         }
-        if now.timeIntervalSince(lastViewportTime) < 2.2 {
+        if now.timeIntervalSince(lastViewportTime) < 1.6 {
             stateLock.unlock()
             return
         }
@@ -134,7 +134,7 @@ final class OsmRoadDataEngine {
         isFetchingViewport = true
         stateLock.unlock()
 
-        let radius = max(180, min(380, Int((cameraDistanceM * 0.42).rounded())))
+        let radius = max(180, min(420, Int((cameraDistanceM * 0.48).rounded())))
         fetchOsmData(around: center, radiusM: radius, updateGpsMetadata: false)
     }
 
@@ -203,14 +203,16 @@ final class OsmRoadDataEngine {
     private func fetchOsmData(around coord: CLLocationCoordinate2D, radiusM: Int, updateGpsMetadata: Bool) {
         let lat = String(format: "%.6f", coord.latitude)
         let lon = String(format: "%.6f", coord.longitude)
-        let geomRadius = max(160, min(380, radiusM))
+        let geomRadius = max(180, min(420, radiusM))
 
         let ql: String
         if updateGpsMetadata {
             ql = """
             [out:json][timeout:9];
             (
-              way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction"];
+              way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction|bridleway|corridor|proposed"];
+              node(around:\(geomRadius),\(lat),\(lon))["highway"="crossing"];
+              way(around:\(geomRadius),\(lat),\(lon))["footway"="crossing"];
               node(around:900,\(lat),\(lon))["highway"="speed_camera"];
               node(around:900,\(lat),\(lon))["enforcement"~"maxspeed|traffic_signals|red_light"];
               node(around:900,\(lat),\(lon))["surveillance"="traffic"];
@@ -222,7 +224,10 @@ final class OsmRoadDataEngine {
             ql = """
             [out:json][timeout:9];
             (
-              way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction"];
+              way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction|bridleway|corridor|proposed"];
+              node(around:\(geomRadius),\(lat),\(lon))["highway"="crossing"];
+              node(around:\(geomRadius),\(lat),\(lon))["highway"="traffic_signals"];
+              way(around:\(geomRadius),\(lat),\(lon))["footway"="crossing"];
             );
             out tags geom;
             """
@@ -285,6 +290,7 @@ final class OsmRoadDataEngine {
         var parsedTurnLanes: [String] = []
 
         var roadGeoms: [(OsmRoadGeometry, Double)] = []
+        var superMapFeaturesById: [Int64: (OsmSuperMapFeature, Double)] = [:]
         var cameras: [OsmCameraNode] = []
         var signals: [(OsmCameraNode, Double)] = []
         let centerLoc = CLLocation(latitude: centerCoord.latitude, longitude: centerCoord.longitude)
@@ -295,7 +301,24 @@ final class OsmRoadDataEngine {
 
             if type == "way", let wayId = el["id"] as? Int64 {
                 let hw = (tags["highway"] as? String ?? "").lowercased()
-                let isOneWay = (tags["oneway"] as? String)?.lowercased() == "yes"
+                let footwayTag = (tags["footway"] as? String ?? "").lowercased()
+                let crossingTag = tags["crossing"] as? String
+
+                // Capture footway zebra crossing ways as midpoint SuperMap crossing markers
+                if footwayTag == "crossing" || (crossingTag != nil && hw == "footway") {
+                    if let geomArr = el["geometry"] as? [[String: Any]], !geomArr.isEmpty {
+                        let mid = geomArr[geomArr.count / 2]
+                        if let mLat = mid["lat"] as? Double, let mLon = mid["lon"] as? Double {
+                            let d = centerLoc.distance(from: CLLocation(latitude: mLat, longitude: mLon))
+                            superMapFeaturesById[wayId] = (OsmSuperMapFeature(id: wayId, latitude: mLat, longitude: mLon, kind: .crossing), d)
+                        }
+                    }
+                    continue
+                }
+
+                let onewayTag = (tags["oneway"] as? String ?? "").lowercased()
+                let isReverseOneWay = (onewayTag == "-1")
+                let isOneWay = (onewayTag == "yes" || onewayTag == "1" || onewayTag == "true" || isReverseOneWay || hw == "motorway" || hw == "motorway_link")
                 let isLink = hw.hasSuffix("_link")
                 let isMajor = (hw == "motorway" || hw == "trunk" || hw == "primary" || hw == "secondary" || isLink)
                 let bridgeTag = (tags["bridge"] as? String ?? "").lowercased()
@@ -314,6 +337,18 @@ final class OsmRoadDataEngine {
                     wayLanes = defaultLanesForHighway(hw)
                 }
 
+                let wayName = (tags["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let wayTurnLanesRaw = (tags["turn:lanes:forward"] as? String) ?? (tags["turn:lanes"] as? String)
+                let wayTurnLanes: [String]
+                if let raw = wayTurnLanesRaw, !raw.isEmpty {
+                    wayTurnLanes = raw.split(separator: "|", omittingEmptySubsequences: false).map {
+                        let s = String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        return s.isEmpty ? "through" : s
+                    }
+                } else {
+                    wayTurnLanes = []
+                }
+
                 var coords: [OsmCoord] = []
                 if let geomArr = el["geometry"] as? [[String: Any]] {
                     for pt in geomArr {
@@ -322,21 +357,39 @@ final class OsmRoadDataEngine {
                         }
                     }
                 }
+                if isReverseOneWay {
+                    coords.reverse()
+                }
                 guard coords.count >= 2 else { continue }
 
                 let minDist = minDistanceToPolylineMeters(lat: centerCoord.latitude, lon: centerCoord.longitude, coords: coords)
 
-                // Only overlay major corridors, ramps, bridges & tunnels (zero spaghetti clutter on small alleys!)
-                let shouldIncludeForBorders = isMajor || isBridge || isTunnel
-                if shouldIncludeForBorders {
+                // Include ALL drivable ways for seamless GOFA SuperMap HD junctions & yellow-dashed side roads
+                let isDrivable = hw == "motorway" || hw == "trunk" || hw == "primary" || hw == "secondary"
+                    || hw == "tertiary" || hw == "unclassified" || hw == "residential" || hw == "living_street"
+                    || hw == "service" || isLink || isBridge || isTunnel
+                if isDrivable {
                     let simplified = simplifyCoords(coords, maxPoints: 80)
                     let totalLanesForOverlay: Int
                     if let lStr = tags["lanes"] as? String, let n = Int(lStr), n > 0 {
                         totalLanesForOverlay = max(1, min(6, n))
+                    } else if isOneWay, let lf = tags["lanes:forward"] as? String, let n = Int(lf), n > 0 {
+                        totalLanesForOverlay = max(1, min(6, n))
                     } else if isLink {
                         totalLanesForOverlay = isOneWay ? max(1, min(2, wayLanes)) : 2
+                    } else if isOneWay {
+                        switch hw {
+                        case "motorway", "trunk": totalLanesForOverlay = 3
+                        case "primary", "secondary": totalLanesForOverlay = 2
+                        default: totalLanesForOverlay = max(1, min(3, wayLanes))
+                        }
                     } else {
-                        totalLanesForOverlay = isOneWay ? max(1, wayLanes) : max(2, wayLanes * 2)
+                        switch hw {
+                        case "motorway", "trunk": totalLanesForOverlay = 4
+                        case "primary", "secondary": totalLanesForOverlay = 2
+                        case "service": totalLanesForOverlay = 1
+                        default: totalLanesForOverlay = 2
+                        }
                     }
                     let geom = OsmRoadGeometry(
                         id: wayId,
@@ -347,7 +400,9 @@ final class OsmRoadDataEngine {
                         layer: layerVal,
                         isBridge: isBridge,
                         isTunnel: isTunnel,
-                        highwayType: hw
+                        highwayType: hw,
+                        name: wayName,
+                        turnLanes: wayTurnLanes
                     )
                     roadGeoms.append((geom, minDist))
                 }
@@ -358,48 +413,58 @@ final class OsmRoadDataEngine {
                     let score = -minDist * 3.0 + prio * 1.4
                     if score > bestWayScore {
                         bestWayScore = score
-                        if let name = tags["name"] as? String, !name.isEmpty {
-                            roadName = name
+                        if !wayName.isEmpty {
+                            roadName = wayName
                         }
                         parsedLanes = max(2, min(4, wayLanes))
 
                         let explicitMs = parseMaxSpeedTag(tags)
                         parsedMaxSpeed = explicitMs ?? vietnamDefaultSpeedLimit(hw: hw, isOneWay: isOneWay, lanes: wayLanes)
 
-                        let tlRaw = (tags["turn:lanes:forward"] as? String) ?? (tags["turn:lanes"] as? String)
-                        if let tl = tlRaw, !tl.isEmpty {
-                            parsedTurnLanes = tl.split(separator: "|", omittingEmptySubsequences: false).map { String($0) }
+                        if !wayTurnLanes.isEmpty {
+                            parsedTurnLanes = wayTurnLanes
                         }
                     }
                 }
-            } else if updateGpsMetadata && type == "node",
+            } else if type == "node",
                       let id = el["id"] as? Int64,
                       let lat = el["lat"] as? Double,
                       let lon = el["lon"] as? Double {
                 let hw = (tags["highway"] as? String ?? "").lowercased()
-                let enf = (tags["enforcement"] as? String ?? "").lowercased()
-                let surv = (tags["surveillance"] as? String ?? "").lowercased()
-                let camType = (tags["camera:type"] as? String ?? "").lowercased()
-                let msStr = tags["maxspeed"] as? String
-                let ms = msStr.flatMap { Int($0.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) }
+                let d = centerLoc.distance(from: CLLocation(latitude: lat, longitude: lon))
 
-                let isRedLight = enf.contains("traffic_signals") || enf.contains("red_light") || camType.contains("traffic_signals") || (surv == "traffic" && hw != "speed_camera" && enf != "maxspeed")
-                let isSpeed = (hw == "speed_camera" || enf == "maxspeed")
-
-                if isSpeed || isRedLight {
-                    if !cameras.contains(where: { $0.id == id }) {
-                        cameras.append(OsmCameraNode(id: id, latitude: lat, longitude: lon, isSpeedCamera: isSpeed, isRedLightCamera: isRedLight, maxspeed: ms))
-                    }
+                // Capture crossings & traffic signals for SuperMap HD in both GPS and viewport queries
+                if hw == "crossing" {
+                    superMapFeaturesById[id] = (OsmSuperMapFeature(id: id, latitude: lat, longitude: lon, kind: .crossing), d)
                 } else if hw == "traffic_signals" {
-                    let d = centerLoc.distance(from: CLLocation(latitude: lat, longitude: lon))
-                    let node = OsmCameraNode(id: id, latitude: lat, longitude: lon, isSpeedCamera: false, isRedLightCamera: false, maxspeed: nil)
-                    signals.append((node, d))
+                    superMapFeaturesById[id] = (OsmSuperMapFeature(id: id, latitude: lat, longitude: lon, kind: .trafficSignal), d)
+                    if updateGpsMetadata {
+                        let node = OsmCameraNode(id: id, latitude: lat, longitude: lon, isSpeedCamera: false, isRedLightCamera: false, maxspeed: nil)
+                        signals.append((node, d))
+                    }
+                }
+
+                if updateGpsMetadata {
+                    let enf = (tags["enforcement"] as? String ?? "").lowercased()
+                    let surv = (tags["surveillance"] as? String ?? "").lowercased()
+                    let camType = (tags["camera:type"] as? String ?? "").lowercased()
+                    let msStr = tags["maxspeed"] as? String
+                    let ms = msStr.flatMap { Int($0.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) }
+
+                    let isRedLight = enf.contains("traffic_signals") || enf.contains("red_light") || camType.contains("traffic_signals") || (surv == "traffic" && hw != "speed_camera" && enf != "maxspeed")
+                    let isSpeed = (hw == "speed_camera" || enf == "maxspeed")
+
+                    if isSpeed || isRedLight {
+                        if !cameras.contains(where: { $0.id == id }) {
+                            cameras.append(OsmCameraNode(id: id, latitude: lat, longitude: lon, isSpeedCamera: isSpeed, isRedLightCamera: isRedLight, maxspeed: ms))
+                        }
+                    }
                 }
             }
         }
 
-        // Take nearest 55 major/grade-separated ways, sorted strictly: Tunnel (-1) -> Ground (0) -> Bridge (+1)
-        let nearestWays = roadGeoms.sorted { $0.1 < $1.1 }.prefix(55).map { $0.0 }
+        // Take nearest 95 drivable ways, sorted strictly: Tunnel (-1) -> Ground (0) -> Bridge (+1), minor before major
+        let nearestWays = roadGeoms.sorted { $0.1 < $1.1 }.prefix(95).map { $0.0 }
         let orderedGeoms = nearestWays.sorted { a, b in
             if a.isTunnel != b.isTunnel { return a.isTunnel && !b.isTunnel }
             if a.layer != b.layer { return a.layer < b.layer }
@@ -409,10 +474,12 @@ final class OsmRoadDataEngine {
             if pa != pb { return pa < pb }
             return a.id < b.id
         }
+        let orderedFeatures = superMapFeaturesById.values.sorted { $0.1 < $1.1 }.prefix(80).map { $0.0 }
 
         TelemetryStore.shared.update { snap in
             snap.osmDataReady = true
             snap.osmRoadGeometries = orderedGeoms
+            snap.osmSuperMapFeatures = orderedFeatures
             if updateGpsMetadata {
                 self.mergeAndPersistCameras(cameras)
                 let nearestSignals = signals.sorted { $0.1 < $1.1 }.prefix(8).map { $0.0 }
