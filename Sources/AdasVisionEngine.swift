@@ -750,7 +750,22 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let box: CGRect
         let confidence: Float
     }
-    private var trackedSigns: [String: (sign: DetectedTrafficSign, hits: Int, lastSeen: Date)] = [:]
+    private struct SignVoteEntry {
+        let key: String
+        let kind: VnSignVisualKind
+        let label: String
+        let category: Int
+        var score: Float
+        var hits: Int
+        var box: CGRect
+    }
+    private struct TrackedSignSlot {
+        let side: Int
+        var anchorBox: CGRect
+        var votes: [String: SignVoteEntry]
+        var lastSeen: Date
+    }
+    private var trackedSignSlots: [TrackedSignSlot] = []
 
     // FCW, Traffic Light & VN Speed/Urban Sign temporal state
     private var smoothedCenterWidth: CGFloat = 0
@@ -758,6 +773,10 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var candidateSignValue: Int?
     private var candidateSignCount: Int = 0
     private var lastSignCandidateTime: Date = .distantPast
+    private var candidateMinSpeedValue: Int?
+    private var candidateMinSpeedCount: Int = 0
+    private var lastMinSpeedCandidateTime: Date = .distantPast
+    private var activeMinSpeedLimit: Int? = nil
 
     private var candidateTrafficLight: String?
     private var trafficLightCount: Int = 0
@@ -792,9 +811,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var nextVoiceCueId: Int = 1
     private var lastVoiceCueTimes: [String: Date] = [:]
     private var lastSpokenSignLimit: Int? = nil
+    private var lastSpokenMinSpeedLimit: Int? = nil
     private var lastSpokenSignText: String? = nil
 
     private let validVnLimits: Set<Int> = [20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+    private let validVnMinLimits: Set<Int> = [50, 60, 70, 80, 90]
 
     private let carClassTokens: Set<String> = [
         "car", "automobile", "sedan", "suv", "van", "minivan", "taxi", "cab", "pickup",
@@ -956,7 +977,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             self.isRunning = false
             self.inferenceQueue.async {
                 self.trackedVehicles.removeAll()
-                self.trackedSigns.removeAll()
+                self.trackedSignSlots.removeAll()
                 self.depthFuser.reset()
                 self.smoothedCenterWidth = 0
                 self.prevCenterWidth = 0
@@ -965,6 +986,12 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 self.activeSignAlertCategory = 0
                 self.candidateVnSignAlert = nil
                 self.vnSignAlertCount = 0
+                self.candidateSignValue = nil
+                self.candidateSignCount = 0
+                self.candidateMinSpeedValue = nil
+                self.candidateMinSpeedCount = 0
+                self.activeMinSpeedLimit = nil
+                self.lastSpokenMinSpeedLimit = nil
                 self.egoStoppedSince = nil
                 self.fvsaLeadTrackId = nil
                 self.fvsaLeadStartMeters = nil
@@ -980,6 +1007,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 $0.aiStatusText = "AI Camera tắt"
                 $0.detectedVehicles = []
                 $0.detectedSigns = []
+                $0.minSpeedLimitKmh = nil
+                $0.lastMinSpeedSignTime = nil
                 $0.neuralDepthActive = false
                 $0.fcwWarning = false
                 $0.leadVehicleBraking = false
@@ -1197,8 +1226,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let runDepthModel = hasDepthModel && (thermalState == .nominal || thermalState == .fair) && ((now - lastDepthTimestamp) >= 0.32)
         if runDepthModel { lastDepthTimestamp = now }
 
-        let signInterval: CFTimeInterval = (thermalState == .serious) ? 0.85 : 0.50
-        let runSignOcr = (!hasVnSignModel) && (thermalState != .critical) && ((now - lastSignTimestamp) >= signInterval)
+        let signInterval: CFTimeInterval = (thermalState == .serious) ? 0.85 : 0.48
+        let runSignOcr = (thermalState != .critical) && ((now - lastSignTimestamp) >= signInterval)
         if runSignOcr { lastSignTimestamp = now }
 
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
@@ -1207,6 +1236,9 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var rawDetections: [RawVehicleDetection] = []
         var saliencyCandidates: [CGRect] = []
         var recognizedLimit: Int? = nil
+        var ocrBackupMaxLimit: Int? = nil
+        var recognizedMinLimit: Int? = nil
+        var detectedMinSpeedBox: CGRect? = nil
         var detectedTrafficLightBox: CGRect? = nil
         var detectedStopSign = false
         var detectedPedestrianHazard = false
@@ -1292,22 +1324,25 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     }
                 }
                 signReq.regionOfInterest = tileROI
-                signReq.imageCropAndScaleOption = .scaleFill
+                signReq.imageCropAndScaleOption = .scaleFit
                 stage1Requests.append(signReq)
             }
         }
 
-        // 2B. Fallback Vision OCR for Vietnam Speed Signs (only when dedicated VnTrafficSign model is absent)
+        // 2B. Expressway R.306 Minimum Speed Limit (Blue Disc) + High-Gantry P.127 Backup OCR
         if runSignOcr {
             let ocrReq = VNRecognizeTextRequest { req, _ in
                 if let obs = req.results as? [VNRecognizedTextObservation] {
-                    recognizedLimit = self.parseVietnamSpeedSign(obs, pixelBuffer: pixelBuffer)
+                    let parsed = self.parseExpresswaySpeedSigns(obs, pixelBuffer: pixelBuffer)
+                    ocrBackupMaxLimit = parsed.maxSpeed
+                    recognizedMinLimit = parsed.minSpeed
+                    detectedMinSpeedBox = parsed.minSpeedBox
                 }
             }
             ocrReq.recognitionLevel = .accurate
             ocrReq.usesLanguageCorrection = false
-            ocrReq.minimumTextHeight = 0.015
-            ocrReq.regionOfInterest = CGRect(x: 0.05, y: 0.34, width: 0.90, height: 0.56)
+            ocrReq.minimumTextHeight = 0.014
+            ocrReq.regionOfInterest = CGRect(x: 0.04, y: 0.36, width: 0.92, height: 0.56)
             stage1Requests.append(ocrReq)
         }
 
@@ -1322,7 +1357,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             rawDetections = mergeVehicleDetections(rawDetections)
         }
 
-        // 2C. Deduplicate overlapping tile sign detections & run 1080p Crop-OCR verification on speed-limit signs
+        // 2C. Deduplicate overlapping tile signs, verify color consistency & 1080p Crop-OCR speed digits
         var mergedSigns: [RawSignDetection] = []
         if !rawSignDetections.isEmpty {
             let sortedSigns = rawSignDetections.sorted { $0.confidence > $1.confidence }
@@ -1331,6 +1366,9 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     if vnModelLightColor == nil || cand.confidence >= 0.55 {
                         vnModelLightColor = tl
                     }
+                    continue
+                }
+                if !verifySignColorConsistency(kind: cand.kind, category: cand.category, in: cand.box, pixelBuffer: pixelBuffer) {
                     continue
                 }
                 if mergedSigns.contains(where: { boxIoU($0.box, cand.box) >= 0.40 }) {
@@ -1367,6 +1405,23 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             if let spd = bestSpeed {
                 recognizedLimit = spd.val
             }
+        }
+        // Fallback to high-gantry OCR max-speed sign if YOLO missed it (e.g. expressway 100/120 km/h)
+        if recognizedLimit == nil, let backupMax = ocrBackupMaxLimit {
+            recognizedLimit = backupMax
+        }
+        // Inject OCR-confirmed R.306 minimum speed sign into mergedSigns so it renders on fixed 3D pole
+        if let minSpd = recognizedMinLimit, let mBox = detectedMinSpeedBox {
+            mergedSigns.append(RawSignDetection(
+                key: "minspeed_\(minSpd)",
+                kind: .minSpeedLimit(minSpd),
+                label: "Tối thiểu \(minSpd) km/h",
+                category: 0,
+                speedLimit: nil,
+                trafficLightColor: nil,
+                box: mBox,
+                confidence: 0.78
+            ))
         }
 
         let detectedVnSignAlert: String?
@@ -1531,50 +1586,76 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             trafficLightCount = 0
         }
 
-        // 4B. Temporal Sign Tracking for 3D Roadside Rendering (AdasRoadView) & PiP Overlays
-        if runVnSignModel {
+        // 4B. Spatial-Slot Class Voting for Roadside Signs (prevents transient misclassifications from overriding real signs!)
+        if runVnSignModel || recognizedMinLimit != nil {
             for s in mergedSigns {
                 let side = s.box.midX >= 0.50 ? 1 : -1
-                let normDepth = max(0.14, min(0.84, 1.0 - CGFloat(s.box.height) * 5.2))
-                let signObj = DetectedTrafficSign(
-                    id: s.key,
-                    kind: s.kind,
-                    label: s.label,
-                    category: s.category,
-                    side: side,
-                    normalizedDepth: normDepth,
-                    visionBox: s.box
-                )
-                if var existing = trackedSigns[s.key] {
-                    existing.sign = signObj
-                    existing.hits = min(10, existing.hits + 1)
-                    existing.lastSeen = nowDate
-                    trackedSigns[s.key] = existing
+                if let slotIdx = trackedSignSlots.firstIndex(where: { $0.side == side && boxIoU($0.anchorBox, s.box) >= 0.35 }) {
+                    var slot = trackedSignSlots[slotIdx]
+                    slot.anchorBox = s.box
+                    slot.lastSeen = nowDate
+                    if var entry = slot.votes[s.key] {
+                        entry.score += s.confidence
+                        entry.hits = min(20, entry.hits + 1)
+                        entry.box = s.box
+                        slot.votes[s.key] = entry
+                    } else {
+                        slot.votes[s.key] = SignVoteEntry(key: s.key, kind: s.kind, label: s.label, category: s.category, score: s.confidence, hits: 1, box: s.box)
+                    }
+                    trackedSignSlots[slotIdx] = slot
                 } else {
-                    trackedSigns[s.key] = (signObj, s.confidence >= 0.72 ? 2 : 1, nowDate)
+                    let initialVote = SignVoteEntry(key: s.key, kind: s.kind, label: s.label, category: s.category, score: s.confidence, hits: 1, box: s.box)
+                    trackedSignSlots.append(TrackedSignSlot(side: side, anchorBox: s.box, votes: [s.key: initialVote], lastSeen: nowDate))
                 }
             }
         } else if detectedStopSign {
-            let stopObj = DetectedTrafficSign(
-                id: "stop",
-                kind: .stop,
-                label: "Biển STOP",
-                category: 2,
-                side: 1,
-                normalizedDepth: 0.35,
-                visionBox: CGRect(x: 0.72, y: 0.58, width: 0.12, height: 0.12)
-            )
-            trackedSigns["stop"] = (stopObj, 2, nowDate)
-        }
-        trackedSigns = trackedSigns.filter { nowDate.timeIntervalSince($0.value.lastSeen) <= 4.5 }
-        let activeRoadsideSigns: [DetectedTrafficSign] = trackedSigns.values
-            .filter { $0.hits >= 2 }
-            .sorted { a, b in
-                if a.sign.category != b.sign.category { return a.sign.category > b.sign.category }
-                return a.lastSeen > b.lastSeen
+            let stopBox = CGRect(x: 0.72, y: 0.58, width: 0.12, height: 0.12)
+            let stopVote = SignVoteEntry(key: "stop", kind: .stop, label: "Biển STOP", category: 2, score: 1.0, hits: 2, box: stopBox)
+            if let idx = trackedSignSlots.firstIndex(where: { $0.votes["stop"] != nil }) {
+                trackedSignSlots[idx].lastSeen = nowDate
+                trackedSignSlots[idx].votes["stop"] = stopVote
+            } else {
+                trackedSignSlots.append(TrackedSignSlot(side: 1, anchorBox: stopBox, votes: ["stop": stopVote], lastSeen: nowDate))
             }
-            .prefix(3)
-            .map { $0.sign }
+        }
+        trackedSignSlots.removeAll { nowDate.timeIntervalSince($0.lastSeen) > 4.5 }
+
+        // Keep up to 2 winning signs per roadside pole (max 4 total) once confirmed across >=2 frames or topScore >= 0.84
+        var confirmedSlots: [(sign: DetectedTrafficSign, lastSeen: Date)] = []
+        for slot in trackedSignSlots {
+            guard let winner = slot.votes.values.max(by: { a, b in
+                if a.hits != b.hits && abs(a.score - b.score) < 0.35 { return a.hits < b.hits }
+                return a.score < b.score
+            }) else { continue }
+            guard winner.hits >= 2 || winner.score >= 0.84 else { continue }
+            let obj = DetectedTrafficSign(
+                id: "\(slot.side)_\(winner.key)",
+                kind: winner.kind,
+                label: winner.label,
+                category: winner.category,
+                side: slot.side,
+                normalizedDepth: 0.5,
+                visionBox: winner.box
+            )
+            confirmedSlots.append((obj, slot.lastSeen))
+        }
+        // Deduplicate by exact sign kind+side so same sign isn't duplicated on one pole
+        var seenPoleKeys = Set<String>()
+        var leftPicked: [DetectedTrafficSign] = []
+        var rightPicked: [DetectedTrafficSign] = []
+        for item in confirmedSlots.sorted(by: { a, b in
+            if a.sign.category != b.sign.category { return a.sign.category > b.sign.category }
+            return a.lastSeen > b.lastSeen
+        }) {
+            if seenPoleKeys.contains(item.sign.id) { continue }
+            seenPoleKeys.insert(item.sign.id)
+            if item.sign.side < 0 && leftPicked.count < 2 {
+                leftPicked.append(item.sign)
+            } else if item.sign.side >= 0 && rightPicked.count < 2 {
+                rightPicked.append(item.sign)
+            }
+        }
+        let activeRoadsideSigns = rightPicked + leftPicked
 
         if let vnAlert = detectedVnSignAlert {
             if vnAlert == candidateVnSignAlert && nowDate.timeIntervalSince(lastVnSignAlertTime) <= 2.6 {
@@ -1616,6 +1697,23 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             if candidateSignCount >= 2 {
                 confirmedLimit = val
                 candidateSignCount = 0
+            }
+        }
+
+        // 5A. Debounce Expressway Minimum Speed Sign (R.306 blue disc: 2 confirmations within 3.0s)
+        var confirmedMinLimit: Int? = nil
+        if let minVal = recognizedMinLimit {
+            if minVal == candidateMinSpeedValue && nowDate.timeIntervalSince(lastMinSpeedCandidateTime) <= 3.0 {
+                candidateMinSpeedCount += 1
+            } else {
+                candidateMinSpeedValue = minVal
+                candidateMinSpeedCount = 1
+            }
+            lastMinSpeedCandidateTime = nowDate
+            if candidateMinSpeedCount >= 2 {
+                confirmedMinLimit = minVal
+                activeMinSpeedLimit = minVal
+                candidateMinSpeedCount = 0
             }
         }
 
@@ -1675,6 +1773,9 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         } else if let limit = confirmedLimit, limit != lastSpokenSignLimit {
             lastSpokenSignLimit = limit
             tryEmitVoice(key: "speed_\(limit)", text: "Biển giới hạn \(limit) ki lô mét trên giờ", priority: 1, cooldown: 12.0)
+        } else if let minLim = confirmedMinLimit, minLim != lastSpokenMinSpeedLimit {
+            lastSpokenMinSpeedLimit = minLim
+            tryEmitVoice(key: "minspeed_\(minLim)", text: "Tốc độ tối thiểu \(minLim) ki lô mét trên giờ", priority: 1, cooldown: 15.0)
         } else if let alert = signAlert, alert != lastSpokenSignText, (signCategory == 2 || alert.contains("Khu đông dân cư") || alert.contains("Hết")) {
             lastSpokenSignText = alert
             tryEmitVoice(key: "sign_\(alert)", text: "Phía trước \(alert)", priority: 1, cooldown: 14.0)
@@ -1691,6 +1792,12 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         TelemetryStore.shared.update { snap in
             snap.detectedVehicles = stableVehicles
             snap.detectedSigns = activeRoadsideSigns
+            if let minLim = confirmedMinLimit {
+                snap.minSpeedLimitKmh = minLim
+                snap.lastMinSpeedSignTime = nowDate
+            } else if snap.minSpeedLimitKmh != activeMinSpeedLimit {
+                snap.minSpeedLimitKmh = activeMinSpeedLimit
+            }
             snap.neuralDepthActive = neuralDepthReady
             snap.fcwWarning = fcw
             snap.leadVehicleBraking = leadBraking
@@ -2487,28 +2594,18 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return interArea / unionArea
     }
 
-    /// 2D Spatial Multi-Lane Filter: keeps up to 10 confirmed vehicles (up to 3 ego, 4 left, 4 right),
-    /// preserving side-by-side motorbikes & bicycles in the same lane while suppressing true 2D duplicates.
+    /// Clean Closest-Only Multi-Lane Filter: keeps ONLY vehicles within 38m,
+    /// at most 1 closest vehicle per lane (0 ego, -1 left, +1 right) → max 3 vehicles total.
     private func deduplicateByLane(_ items: [DetectedVehicle]) -> [DetectedVehicle] {
         var kept: [DetectedVehicle] = []
-        let laneCaps: [(lane: Int, cap: Int)] = [(0, 3), (-1, 4), (1, 4)]
-        for (lane, cap) in laneCaps {
-            let laneItems = items
-                .filter { $0.laneOffset == lane }
-                .sorted { $0.estimatedMeters < $1.estimatedMeters }
-            var laneKept: [DetectedVehicle] = []
-            for v in laneItems {
-                let overlaps2D = laneKept.contains { existing in
-                    abs(existing.estimatedMeters - v.estimatedMeters) < 3 &&
-                    abs(existing.continuousLaneOffset - v.continuousLaneOffset) < 0.36
-                }
-                if laneKept.count < cap && !overlaps2D {
-                    laneKept.append(v)
-                }
+        for lane in [0, -1, 1] {
+            if let closest = items
+                .filter({ $0.laneOffset == lane && $0.estimatedMeters <= 38 })
+                .min(by: { $0.estimatedMeters < $1.estimatedMeters }) {
+                kept.append(closest)
             }
-            kept.append(contentsOf: laneKept)
         }
-        return Array(kept.sorted { $0.estimatedMeters < $1.estimatedMeters }.prefix(10))
+        return kept.sorted { $0.estimatedMeters < $1.estimatedMeters }
     }
 
     // MARK: - Lead-Vehicle Rear Brake Light Detector (ROI-only, red-car-safe adaptive contrast)
@@ -2598,7 +2695,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private func extractVietnamTrafficSigns(_ observations: [VNRecognizedObjectObservation], tileROI: CGRect) -> [RawSignDetection] {
         var detections: [RawSignDetection] = []
         for obs in observations {
-            guard obs.confidence >= 0.40, let rawLabel = obs.labels.first?.identifier else { continue }
+            guard obs.confidence >= 0.46, let rawLabel = obs.labels.first?.identifier else { continue }
             let localBox = obs.boundingBox
             // Map tile-normalized box back into full-frame Vision normalized [0..1] coordinates
             let fullBox = CGRect(
@@ -2635,7 +2732,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     box: fullBox,
                     confidence: obs.confidence
                 ))
-            } else if let txt = mapped.label, let vKind = mapped.visualKind {
+            } else if obs.confidence >= 0.58, let txt = mapped.label, let vKind = mapped.visualKind {
                 detections.append(RawSignDetection(
                     key: txt.lowercased().replacingOccurrences(of: " ", with: "_"),
                     kind: vKind,
@@ -2649,6 +2746,65 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
         }
         return detections
+    }
+
+    /// Chromatic consistency filter for Vietnamese QCVN 41:2019 signs (eliminates false yellow/red/blue misreads).
+    private func verifySignColorConsistency(
+        kind: VnSignVisualKind,
+        category: Int,
+        in normBox: CGRect,
+        pixelBuffer: CVPixelBuffer
+    ) -> Bool {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return true }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        let x0 = max(0, Int(normBox.minX * CGFloat(width)))
+        let x1 = min(width - 1, Int(normBox.maxX * CGFloat(width)))
+        let yTop = max(0, Int((1.0 - normBox.maxY) * CGFloat(height)))
+        let yBot = min(height - 1, Int((1.0 - normBox.minY) * CGFloat(height)))
+        guard x1 > x0 + 4, yBot > yTop + 4 else { return true }
+
+        let stepX = max(1, (x1 - x0) / 14)
+        let stepY = max(1, (yBot - yTop) / 14)
+        var yellowHits = 0
+        var redHits = 0
+        var blueHits = 0
+        var samples = 0
+
+        for y in stride(from: yTop, through: yBot, by: stepY) {
+            let row = ptr + y * bpr
+            for x in stride(from: x0, through: x1, by: stepX) {
+                samples += 1
+                let o = x * 4
+                let b = Int(row[o])
+                let g = Int(row[o + 1])
+                let r = Int(row[o + 2])
+                if r >= 135 && g >= 110 && (r - b) >= 40 { yellowHits += 1 }
+                if r >= 120 && (r - max(g, b)) >= 35 { redHits += 1 }
+                if b >= 110 && Double(b) > Double(r) * 1.35 { blueHits += 1 }
+            }
+        }
+        guard samples >= 12 else { return true }
+
+        if category == 1 {
+            // Yellow warning triangles (W.224, W.225, curve, slippery...) must show yellow paint + red border
+            return yellowHits >= max(3, samples / 14) && redHits >= max(2, samples / 22)
+        }
+        if category == 2 {
+            // Red prohibition/STOP/max-speed must show red border/fill
+            return redHits >= max(3, samples / 16)
+        }
+        switch kind {
+        case .urbanStart, .urbanEnd, .roundabout, .cameraZone, .minSpeedLimit:
+            return blueHits >= max(4, samples / 12)
+        default:
+            return true
+        }
     }
 
     /// Fast tight OCR verification on a detected P.127 speed-limit sign crop at full 1080p resolution.
@@ -3005,9 +3161,18 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return (redSlash >= 4) ? "Hết khu đông dân cư" : "Khu đông dân cư"
     }
 
-    private func parseVietnamSpeedSign(_ observations: [VNRecognizedTextObservation], pixelBuffer: CVPixelBuffer) -> Int? {
+    /// Expressway Speed Sign OCR: detects Vietnam QCVN 41:2019 R.306 minimum speed signs (solid blue circle)
+    /// and acts as high-gantry backup for P.127 maximum speed signs (`100` / `120`).
+    private func parseExpresswaySpeedSigns(
+        _ observations: [VNRecognizedTextObservation],
+        pixelBuffer: CVPixelBuffer
+    ) -> (maxSpeed: Int?, minSpeed: Int?, minSpeedBox: CGRect?) {
+        var foundMax: Int? = nil
+        var foundMin: Int? = nil
+        var foundMinBox: CGRect? = nil
+
         for obs in observations {
-            guard let cand = obs.topCandidates(1).first, cand.confidence >= 0.50 else { continue }
+            guard let cand = obs.topCandidates(1).first, cand.confidence >= 0.48 else { continue }
             let raw = cand.string.trimmingCharacters(in: .whitespacesAndNewlines)
             let digitsOnly = raw.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
             guard digitsOnly.count == 2 || digitsOnly.count == 3,
@@ -3015,14 +3180,78 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                   validVnLimits.contains(num) else { continue }
 
             let fullBox = obs.boundingBox
-            guard fullBox.width >= 0.012 && fullBox.width <= 0.25 else { continue }
-            guard fullBox.height >= 0.012 && fullBox.height <= 0.22 else { continue }
+            guard fullBox.width >= 0.011 && fullBox.width <= 0.25 else { continue }
+            guard fullBox.height >= 0.011 && fullBox.height <= 0.22 else { continue }
 
-            if hasVietnamSpeedSignRing(around: fullBox, in: pixelBuffer) {
-                return num
+            if foundMin == nil && validVnMinLimits.contains(num) &&
+               hasVietnamBlueMinSpeedDisc(around: fullBox, in: pixelBuffer) {
+                foundMin = num
+                foundMinBox = fullBox
+            } else if foundMax == nil && hasVietnamSpeedSignRing(around: fullBox, in: pixelBuffer) {
+                foundMax = num
             }
         }
-        return nil
+        return (foundMax, foundMin, foundMinBox)
+    }
+
+    /// Detects Vietnam QCVN 41:2019 R.306 Minimum Speed Limit disc: vivid solid-blue circular fill
+    /// around bright white digits, with NO red outer ring (separates R.306 from P.127).
+    private func hasVietnamBlueMinSpeedDisc(around normBox: CGRect, in pixelBuffer: CVPixelBuffer) -> Bool {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return false }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        let cx = normBox.midX * CGFloat(width)
+        let cy = (1.0 - normBox.midY) * CGFloat(height)
+        let baseR = max(8.0, max(normBox.width * CGFloat(width), normBox.height * CGFloat(height)) * 0.56)
+
+        var blueHits = 0
+        var redHits = 0
+        var blueQuadrants = Set<Int>()
+        let anglesPerRing = 16
+        for rRadius in [baseR * 1.15, baseR * 1.48] {
+            for i in 0..<anglesPerRing {
+                let angle = (CGFloat(i) / CGFloat(anglesPerRing)) * (.pi * 2.0)
+                let sx = Int((cx + cos(angle) * rRadius).rounded())
+                let sy = Int((cy + sin(angle) * rRadius).rounded())
+                guard sx >= 0 && sx < width && sy >= 0 && sy < height else { continue }
+                let o = sy * bpr + sx * 4
+                let b = Double(ptr[o])
+                let g = Double(ptr[o + 1])
+                let r = Double(ptr[o + 2])
+                if b >= 115 && b > r * 1.42 && b > g * 1.08 {
+                    blueHits += 1
+                    blueQuadrants.insert(i / 4)
+                } else if r >= 100 && r > g * 1.40 && r > b * 1.40 && (r - max(g, b)) >= 30 {
+                    redHits += 1
+                }
+            }
+        }
+        guard blueHits >= 10 && blueQuadrants.count >= 3 && redHits <= 2 else { return false }
+
+        // Confirm bright white digit pixels inside the blue circle
+        var whiteInner = 0
+        let x0 = max(0, Int(normBox.minX * CGFloat(width)))
+        let x1 = min(width - 1, Int(normBox.maxX * CGFloat(width)))
+        let y0 = max(0, Int((1.0 - normBox.maxY) * CGFloat(height)))
+        let y1 = min(height - 1, Int((1.0 - normBox.minY) * CGFloat(height)))
+        let sxStep = max(1, (x1 - x0) / 8)
+        let syStep = max(1, (y1 - y0) / 8)
+        for y in stride(from: y0, through: y1, by: syStep) {
+            let row = ptr + y * bpr
+            for x in stride(from: x0, through: x1, by: sxStep) {
+                let o = x * 4
+                let b = Int(row[o]), g = Int(row[o + 1]), r = Int(row[o + 2])
+                let lum = (r + g + b) / 3
+                let spread = max(r, max(g, b)) - min(r, min(g, b))
+                if lum >= 165 && spread <= 50 { whiteInner += 1 }
+            }
+        }
+        return whiteInner >= 2
     }
 
     private func hasVietnamSpeedSignRing(around normBox: CGRect, in pixelBuffer: CVPixelBuffer) -> Bool {

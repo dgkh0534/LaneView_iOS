@@ -14,7 +14,7 @@ final class AiCameraPipView: UIView {
     private var badgeLayers: [CATextLayer] = []
     private var signBoxLayers: [CAShapeLayer] = []
     private var signBadgeLayers: [CATextLayer] = []
-    private let maxVisibleVehicles = 10
+    private let maxVisibleVehicles = 3
     private let maxVisibleSigns = 3
 
     private let statusBg = UIView()
@@ -305,6 +305,8 @@ final class AiCameraPipView: UIView {
                 let shortText: String
                 if case .speedLimit(let v) = s.kind {
                     shortText = "\(v) km/h"
+                } else if case .minSpeedLimit(let v) = s.kind {
+                    shortText = "Tối thiểu \(v)"
                 } else if s.kind == .stop {
                     shortText = "STOP"
                 } else {

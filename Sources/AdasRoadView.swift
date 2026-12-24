@@ -58,14 +58,12 @@ final class AdasRoadView: UIView {
     }
     private var renderVehicles: [Int: RenderVehicle] = [:]
 
-    /// Smooth 60fps interpolated 3D roadside Vietnamese traffic sign state
+    /// Fixed-pole 3D roadside Vietnamese traffic sign state (alpha fade only — zero sliding movement)
     private struct RenderSign {
         let id: String
         var kind: VnSignVisualKind
         var label: String
         var side: Int
-        var displayDepth: CGFloat
-        var targetDepth: CGFloat
         var alpha: CGFloat
         var isActive: Bool
     }
@@ -197,14 +195,13 @@ final class AdasRoadView: UIView {
                 }
             }
 
-            // Sync 3D roadside Vietnamese traffic signs
+            // Sync fixed-pole 3D roadside Vietnamese traffic signs (fade-in/out only, stationary poles)
             let activeSignIds = Set(snap.detectedSigns.map { $0.id })
             for s in snap.detectedSigns {
                 if var rs = renderSigns[s.id] {
                     rs.kind = s.kind
                     rs.label = s.label
                     rs.side = s.side
-                    rs.targetDepth = s.normalizedDepth
                     rs.isActive = true
                     renderSigns[s.id] = rs
                 } else {
@@ -213,8 +210,6 @@ final class AdasRoadView: UIView {
                         kind: s.kind,
                         label: s.label,
                         side: s.side,
-                        displayDepth: s.normalizedDepth,
-                        targetDepth: s.normalizedDepth,
                         alpha: 0.0,
                         isActive: true
                     )
@@ -275,9 +270,7 @@ final class AdasRoadView: UIView {
 
         var signsToRemove: [String] = []
         for (id, var rs) in renderSigns {
-            let prevDepth = rs.displayDepth
             let prevAlpha = rs.alpha
-            rs.displayDepth += (rs.targetDepth - rs.displayDepth) * posLerp
             if rs.isActive {
                 rs.alpha = min(1.0, rs.alpha + fadeInStep)
             } else {
@@ -286,7 +279,7 @@ final class AdasRoadView: UIView {
                     signsToRemove.append(id)
                 }
             }
-            if abs(rs.displayDepth - prevDepth) > 0.001 || abs(rs.alpha - prevAlpha) > 0.002 {
+            if abs(rs.alpha - prevAlpha) > 0.002 {
                 needsRedraw = true
             }
             renderSigns[id] = rs
@@ -606,73 +599,9 @@ final class AdasRoadView: UIView {
         let maxLeadT: CGFloat = max(0.18, egoT - (isLandscape ? 0.19 : 0.16))
         let minLeadT: CGFloat = 0.08
 
-        // 7B. Ego-Lane-Only Minimum Safe Distance Guide Line (Dynamic by Speed, TT 38/2019)
         let safeDistM = SafeDistanceCalc.minSafeDistanceM(for: speedKmh > 0 ? speedKmh : snap.speedLimitKmh) ?? 35
-        let safeNormDepth = max(0.08, min(0.84, CGFloat(safeDistM) / 70.0))
-        let safeT = max(minLeadT, min(maxLeadT, maxLeadT - safeNormDepth * (maxLeadT - minLeadT)))
-        let safeY = horizonY + roadSpanY * safeT
-        let safeLeftX = laneX(index: CGFloat(egoLaneIndex) + 0.09, at: safeT)
-        let safeRightX = laneX(index: CGFloat(egoLaneIndex + 1) - 0.09, at: safeT)
-
         let centerLeadCar = snap.aiCameraActive ? snap.detectedVehicles.first(where: { $0.laneOffset == 0 }) : nil
         let isTooClose = (centerLeadCar != nil) && ((centerLeadCar?.estimatedMeters ?? 999) < safeDistM) && (speedKmh >= 15)
-        let isPreviewIdle = (speedKmh == 0)
-
-        let barColor: UIColor = isTooClose
-            ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.95)
-            : (isPreviewIdle
-                ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.72)
-                : UIColor(red: 16/255, green: 214/255, blue: 185/255, alpha: 0.95))
-
-        ctx.saveGState()
-        // Subtle glow under bar strictly inside ego lane
-        ctx.setStrokeColor(barColor.withAlphaComponent(0.28).cgColor)
-        ctx.setLineWidth(7.0)
-        ctx.setLineCap(.round)
-        ctx.move(to: CGPoint(x: safeLeftX, y: safeY))
-        ctx.addLine(to: CGPoint(x: safeRightX, y: safeY))
-        ctx.strokePath()
-
-        // Crisp main safe-distance horizontal bar + small end ticks inside ego lane only
-        ctx.setStrokeColor(barColor.cgColor)
-        ctx.setLineWidth(2.4)
-        ctx.setLineCap(.round)
-        if isPreviewIdle {
-            ctx.setLineDash(phase: 0, lengths: [6, 4])
-        }
-        ctx.move(to: CGPoint(x: safeLeftX, y: safeY))
-        ctx.addLine(to: CGPoint(x: safeRightX, y: safeY))
-        ctx.strokePath()
-
-        ctx.setLineDash(phase: 0, lengths: [])
-        let tickH: CGFloat = 5.0
-        ctx.move(to: CGPoint(x: safeLeftX, y: safeY - tickH))
-        ctx.addLine(to: CGPoint(x: safeLeftX, y: safeY + tickH))
-        ctx.move(to: CGPoint(x: safeRightX, y: safeY - tickH))
-        ctx.addLine(to: CGPoint(x: safeRightX, y: safeY + tickH))
-        ctx.strokePath()
-
-        // Clean borderless distance number directly above bar (no pill/box!)
-        let safeText = "\(safeDistM)m"
-        let safeFont = safeDistFont
-        let textShadow = NSShadow()
-        textShadow.shadowColor = UIColor.black.withAlphaComponent(0.65)
-        textShadow.shadowBlurRadius = 3
-        textShadow.shadowOffset = CGSize(width: 0, height: 1)
-        let safeAttr: [NSAttributedString.Key: Any] = [
-            .font: safeFont,
-            .foregroundColor: isTooClose ? UIColor(red: 252/255, green: 165/255, blue: 165/255, alpha: 1) : UIColor.white,
-            .shadow: textShadow
-        ]
-        let safeSz = (safeText as NSString).size(withAttributes: safeAttr)
-        let leadT: CGFloat? = centerLeadCar.map { max(minLeadT, min(maxLeadT, maxLeadT - $0.normalizedDepth * (maxLeadT - minLeadT))) }
-        let nearLead = leadT.map { abs($0 - safeT) < 0.065 } ?? false
-        let textCenterX = nearLead ? (safeRightX - safeSz.width * 0.5 - 2) : ((safeLeftX + safeRightX) * 0.5)
-        (safeText as NSString).draw(
-            in: CGRect(x: textCenterX - safeSz.width * 0.5, y: safeY - safeSz.height - 5, width: safeSz.width, height: safeSz.height),
-            withAttributes: safeAttr
-        )
-        ctx.restoreGState()
 
         // 8. True-Aspect-Ratio Compact Ego Car (always framed inside visible viewport!)
         let egoY = horizonY + roadSpanY * egoT
@@ -702,8 +631,8 @@ final class AdasRoadView: UIView {
             ctx.restoreGState()
         }
 
-        // 9. Real AI-Detected Vehicles (Silky 60fps fade/glide, upright inside lane, live headway guide)
-        var renderedLeadRearPoint: (pt: CGPoint, meters: Int, alpha: CGFloat)? = nil
+        // 9. Real AI-Detected Vehicles (Closest 1 per lane, silky 60fps fade/glide)
+        var renderedLeadMarker: (t: CGFloat, y: CGFloat, meters: Int, alpha: CGFloat)? = nil
         if !renderVehicles.isEmpty {
             let leadAspect: CGFloat = leadCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.18
             let sortedCars = renderVehicles.values.sorted { $0.displayDepth > $1.displayDepth }
@@ -741,8 +670,10 @@ final class AdasRoadView: UIView {
                 let carRect = CGRect(x: carX - localW * 0.5, y: carY - localH * 0.5, width: localW, height: localH)
 
                 if abs(car.displayLaneOffset) < 0.35, let liveMatch = snap.detectedVehicles.first(where: { $0.id == car.id }) {
-                    if renderedLeadRearPoint == nil || liveMatch.estimatedMeters < renderedLeadRearPoint!.meters {
-                        renderedLeadRearPoint = (CGPoint(x: carX, y: carRect.maxY + 2), liveMatch.estimatedMeters, car.alpha)
+                    if renderedLeadMarker == nil || liveMatch.estimatedMeters < renderedLeadMarker!.meters {
+                        let lineY = carRect.maxY + 4
+                        let lineT = max(minLeadT, min(egoT - 0.03, (lineY - horizonY) / max(1, roadSpanY)))
+                        renderedLeadMarker = (lineT, horizonY + roadSpanY * lineT, liveMatch.estimatedMeters, car.alpha)
                     }
                 }
 
@@ -771,49 +702,39 @@ final class AdasRoadView: UIView {
             }
         }
 
-        // 9B. Dynamic Headway Distance Laser Corridor (Ego Front Bumper <-> Closest Lead Vehicle)
-        if let leadInfo = renderedLeadRearPoint, leadInfo.alpha > 0.15 {
-            let egoFrontPt = CGPoint(x: egoCenterX, y: egoY - egoH * 0.48)
-            if egoFrontPt.y - leadInfo.pt.y >= 22 {
-                let pulse = 0.72 + 0.28 * sin(pulsePhase)
-                let headwayColor: UIColor
-                if snap.fcwWarning || (isTooClose && leadInfo.meters <= max(10, safeDistM / 2)) {
-                    headwayColor = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: pulse)
-                } else if isTooClose || snap.leadVehicleBraking {
-                    headwayColor = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.92)
-                } else {
-                    headwayColor = UIColor(red: 16/255, green: 214/255, blue: 185/255, alpha: 0.85)
-                }
-
-                ctx.saveGState()
-                ctx.setAlpha(leadInfo.alpha)
-                ctx.setStrokeColor(headwayColor.cgColor)
-                ctx.setLineWidth(2.0)
-                ctx.setLineDash(phase: 0, lengths: [5, 4])
-                ctx.move(to: egoFrontPt)
-                ctx.addLine(to: leadInfo.pt)
-                ctx.strokePath()
-                ctx.setLineDash(phase: 0, lengths: [])
-
-                let badgeTxt: String
-                if let ttc = snap.leadTtcSeconds, ttc <= 4.5 {
-                    badgeTxt = String(format: "%dm • %.1fs", leadInfo.meters, ttc)
-                } else {
-                    badgeTxt = "\(leadInfo.meters)m"
-                }
-                let attrs: [NSAttributedString.Key: Any] = [.font: headwayBadgeFont, .foregroundColor: UIColor.white]
-                let bSz = (badgeTxt as NSString).size(withAttributes: attrs)
-                let midPt = CGPoint(x: (egoFrontPt.x + leadInfo.pt.x) * 0.5, y: (egoFrontPt.y + leadInfo.pt.y) * 0.5)
-                let bRect = CGRect(x: midPt.x - (bSz.width + 14) * 0.5, y: midPt.y - 10, width: bSz.width + 14, height: 20)
-                ctx.setFillColor(headwayColor.withAlphaComponent(0.92).cgColor)
-                ctx.addPath(UIBezierPath(roundedRect: bRect, cornerRadius: 10).cgPath)
-                ctx.fillPath()
-                (badgeTxt as NSString).draw(
-                    in: CGRect(x: bRect.midX - bSz.width * 0.5, y: bRect.midY - bSz.height * 0.5, width: bSz.width, height: bSz.height),
-                    withAttributes: attrs
-                )
-                ctx.restoreGState()
+        // 9B. Solid Glowing Color Bar ONLY for the Closest Vehicle Ahead (no dashed line!)
+        var leadSkyInfo: (meters: Int, color: UIColor, ttc: Double?, alpha: CGFloat)? = nil
+        if let marker = renderedLeadMarker, marker.alpha > 0.12 {
+            let pulse = 0.72 + 0.28 * sin(pulsePhase)
+            let lineColor: UIColor
+            if snap.fcwWarning || (isTooClose && marker.meters <= max(10, safeDistM / 2)) {
+                lineColor = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: pulse)
+            } else if isTooClose || snap.leadVehicleBraking {
+                lineColor = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.94)
+            } else {
+                lineColor = UIColor(red: 16/255, green: 214/255, blue: 185/255, alpha: 0.94)
             }
+            let barLeftX = laneX(index: CGFloat(egoLaneIndex) + 0.06, at: marker.t)
+            let barRightX = laneX(index: CGFloat(egoLaneIndex + 1) - 0.06, at: marker.t)
+
+            ctx.saveGState()
+            ctx.setAlpha(marker.alpha)
+            // Soft outer glow across ego lane width
+            ctx.setStrokeColor(lineColor.withAlphaComponent(0.32).cgColor)
+            ctx.setLineWidth(8.0)
+            ctx.setLineCap(.round)
+            ctx.move(to: CGPoint(x: barLeftX, y: marker.y))
+            ctx.addLine(to: CGPoint(x: barRightX, y: marker.y))
+            ctx.strokePath()
+            // Crisp solid lane-width color line
+            ctx.setStrokeColor(lineColor.cgColor)
+            ctx.setLineWidth(3.0)
+            ctx.move(to: CGPoint(x: barLeftX, y: marker.y))
+            ctx.addLine(to: CGPoint(x: barRightX, y: marker.y))
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            leadSkyInfo = (marker.meters, lineColor, snap.leadTtcSeconds, marker.alpha)
         }
 
         // 10. Studio 3D Ego Sedan Sprite (True aspect ratio, compact inside lane)
@@ -828,32 +749,72 @@ final class AdasRoadView: UIView {
         }
 
         // 10B. 3D Overhead Traffic Light Gantry (appears above horizon when Red/Yellow/Green detected)
+        let hasGantry = snap.aiCameraActive && snap.aiTrafficLightState != nil
         if snap.aiCameraActive, let tlState = snap.aiTrafficLightState {
             let gantryX = laneX(index: CGFloat(laneCount) * 0.5, at: 0.04)
-            let gantryY = max(topInset + 56, horizonY - 10)
+            let gantryY = max(topInset + 56, horizonY - 12)
             draw3DTrafficLightGantry(ctx: ctx, center: CGPoint(x: gantryX, y: gantryY), state: tlState, isLandscape: isLandscape)
         }
 
-        // 10C. 3D Roadside Vietnamese QCVN 41:2019 Traffic Signs (planted on left/right shoulders)
+        // 10C. FIXED Non-Moving 3D Roadside Vietnamese QCVN 41:2019 Signposts (left & right shoulders)
         if !renderSigns.isEmpty {
-            let leftSigns = renderSigns.values.filter { $0.side < 0 && $0.alpha > 0.02 }.sorted { $0.displayDepth > $1.displayDepth }
-            let rightSigns = renderSigns.values.filter { $0.side >= 0 && $0.alpha > 0.02 }.sorted { $0.displayDepth > $1.displayDepth }
-            for group in [leftSigns, rightSigns] {
-                var stackedCount = 0
-                for s in group.prefix(3) {
-                    let signT = max(0.14, min(0.46, maxLeadT - s.displayDepth * (maxLeadT - 0.12) + CGFloat(stackedCount) * 0.075))
-                    let shoulderSlot: CGFloat = s.side < 0 ? -0.22 : (CGFloat(laneCount) + 0.22)
-                    let baseX = max(28, min(w - 28, laneX(index: shoulderSlot, at: signT)))
-                    let groundY = horizonY + roadSpanY * signT
-                    let signSize = max(28, min(46, singleLaneWidth(at: signT) * 0.44))
-                    let verticalOffset = CGFloat(stackedCount) * (signSize * 1.12)
+            let fixedSignT: CGFloat = 0.27
+            let fixedSize: CGFloat = isLandscape ? 32 : 38
+            let leftSigns = renderSigns.values.filter { $0.side < 0 && $0.alpha > 0.02 }.sorted { $0.id < $1.id }
+            let rightSigns = renderSigns.values.filter { $0.side >= 0 && $0.alpha > 0.02 }.sorted { $0.id < $1.id }
+
+            for (sideIdx, group) in [leftSigns, rightSigns].enumerated() where !group.isEmpty {
+                let shoulderSlot: CGFloat = sideIdx == 0 ? -0.24 : (CGFloat(laneCount) + 0.24)
+                let baseX = max(28, min(w - 28, laneX(index: shoulderSlot, at: fixedSignT)))
+                let groundY = horizonY + roadSpanY * fixedSignT
+                var stackIdx = 0
+                for s in group.prefix(2) {
+                    let verticalOffset = CGFloat(stackIdx) * (fixedSize * 1.12)
                     ctx.saveGState()
                     ctx.setAlpha(s.alpha)
-                    draw3DRoadsideSign(ctx: ctx, basePoint: CGPoint(x: baseX, y: groundY), signSize: signSize, verticalStackOffset: verticalOffset, kind: s.kind)
+                    draw3DRoadsideSign(ctx: ctx, basePoint: CGPoint(x: baseX, y: groundY), signSize: fixedSize, verticalStackOffset: verticalOffset, kind: s.kind)
                     ctx.restoreGState()
-                    stackedCount += 1
+                    stackIdx += 1
                 }
             }
+        }
+
+        // 10D. Clean Closest-Vehicle Distance Readout in Open Sky Space Above Horizon
+        if let info = leadSkyInfo {
+            let distText: String
+            if let ttc = info.ttc, ttc <= 4.5 {
+                distText = String(format: "%d m • TTC %.1fs", info.meters, ttc)
+            } else {
+                distText = "\(info.meters) m"
+            }
+            let bigFont = UIFont.monospacedDigitSystemFont(ofSize: isLandscape ? 16 : 20, weight: .heavy)
+            let sh = NSShadow()
+            sh.shadowColor = UIColor.black.withAlphaComponent(0.50)
+            sh.shadowBlurRadius = 4
+            sh.shadowOffset = CGSize(width: 0, height: 1)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: bigFont,
+                .foregroundColor: isDark ? UIColor.white : UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1),
+                .shadow: sh
+            ]
+            let sz = (distText as NSString).size(withAttributes: attrs)
+            let skyTop = topInset + (isLandscape ? 8 : 16)
+            let skyBottom = hasGantry ? (horizonY - 38) : (horizonY - 14)
+            let distY = max(skyTop, min(skyBottom - sz.height, skyTop + (skyBottom - skyTop) * 0.35))
+            let distRect = CGRect(x: centerX - sz.width * 0.5, y: distY, width: sz.width, height: sz.height)
+
+            ctx.saveGState()
+            ctx.setAlpha(info.alpha)
+            let pillPadX: CGFloat = 14
+            let pillRect = distRect.insetBy(dx: -pillPadX, dy: -4)
+            ctx.setFillColor(info.color.withAlphaComponent(0.24).cgColor)
+            ctx.setStrokeColor(info.color.withAlphaComponent(0.92).cgColor)
+            ctx.setLineWidth(1.5)
+            let path = UIBezierPath(roundedRect: pillRect, cornerRadius: pillRect.height * 0.5)
+            ctx.addPath(path.cgPath)
+            ctx.drawPath(using: .fillStroke)
+            (distText as NSString).draw(in: distRect, withAttributes: attrs)
+            ctx.restoreGState()
         }
 
         // 11. Compact AI Traffic Light / Vietnam Sign Alert Pill (bounded cleanly between top controls & horizon)
@@ -1277,6 +1238,18 @@ final class AdasRoadView: UIView {
                 let sz = txt.size(withAttributes: attrs)
                 txt.draw(at: CGPoint(x: signCenter.x - sz.width * 0.5, y: signCenter.y - sz.height * 0.5), withAttributes: attrs)
             }
+        case .minSpeedLimit(let v):
+            // Vietnam QCVN 41:2019 R.306: solid blue circle, crisp white outer rim, bold white digits
+            ctx.setFillColor(blueColor.cgColor)
+            ctx.fillEllipse(in: rect)
+            ctx.setStrokeColor(UIColor.white.cgColor)
+            ctx.setLineWidth(max(2.0, signSize * 0.08))
+            ctx.strokeEllipse(in: rect.insetBy(dx: signSize * 0.04, dy: signSize * 0.04))
+            let txt = "\(v)" as NSString
+            let font = UIFont.monospacedDigitSystemFont(ofSize: max(10, signSize * (v >= 100 ? 0.34 : 0.42)), weight: .heavy)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.white]
+            let sz = txt.size(withAttributes: attrs)
+            txt.draw(at: CGPoint(x: signCenter.x - sz.width * 0.5, y: signCenter.y - sz.height * 0.5), withAttributes: attrs)
         case .stop:
             let oct = UIBezierPath()
             for i in 0..<8 {

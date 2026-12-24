@@ -45,6 +45,7 @@ struct DetectedVehicle: Equatable {
 
 enum VnSignVisualKind: Equatable {
     case speedLimit(Int)
+    case minSpeedLimit(Int)
     case stop
     case noEntry
     case noOvertaking
@@ -117,6 +118,8 @@ struct OsmRoadGeometry: Equatable {
 struct TelemetrySnapshot {
     var speedKmh: Int? = nil
     var speedLimitKmh: Int = 60
+    var minSpeedLimitKmh: Int? = nil
+    var lastMinSpeedSignTime: Date? = nil
     var speedLimitSource: String = "Tự động"
     var speedLimitFromSign: Bool = false
     var lastSignTime: Date? = nil
