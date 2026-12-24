@@ -48,6 +48,7 @@ final class AdasRoadView: UIView {
     private struct RenderVehicle {
         let id: Int
         var vehicleType: DetectedVehicleType
+        var discreteLane: Int
         var displayLaneOffset: CGFloat
         var targetLaneOffset: CGFloat
         var displayDepth: CGFloat
@@ -180,9 +181,13 @@ final class AdasRoadView: UIView {
         if snap.aiCameraActive {
             let activeIds = Set(snap.detectedVehicles.map { $0.id })
             for car in snap.detectedVehicles {
+                let rawSway = car.continuousLaneOffset - CGFloat(car.laneOffset)
+                let clampedSway = max(-0.15, min(0.15, rawSway))
+                let magneticTarget = CGFloat(car.laneOffset) + clampedSway
                 if var rv = renderVehicles[car.id] {
                     rv.vehicleType = car.vehicleType
-                    rv.targetLaneOffset = car.continuousLaneOffset
+                    rv.discreteLane = car.laneOffset
+                    rv.targetLaneOffset = magneticTarget
                     rv.targetDepth = car.normalizedDepth
                     rv.isActive = true
                     rv.isBraking = car.isBraking
@@ -191,8 +196,9 @@ final class AdasRoadView: UIView {
                     renderVehicles[car.id] = RenderVehicle(
                         id: car.id,
                         vehicleType: car.vehicleType,
-                        displayLaneOffset: car.continuousLaneOffset,
-                        targetLaneOffset: car.continuousLaneOffset,
+                        discreteLane: car.laneOffset,
+                        displayLaneOffset: magneticTarget,
+                        targetLaneOffset: magneticTarget,
                         displayDepth: car.normalizedDepth,
                         targetDepth: car.normalizedDepth,
                         alpha: 0.0,
@@ -327,7 +333,7 @@ final class AdasRoadView: UIView {
         let snap = TelemetryStore.shared.snapshot
         let isNightGlow = isDark || snap.isNightVisionActive
         let rawLaneCount = max(2, min(4, snap.autoLaneCount))
-        let hasLeftLaneVehicle = snap.aiCameraActive && renderVehicles.values.contains { $0.alpha > 0.05 && $0.displayLaneOffset < -0.55 }
+        let hasLeftLaneVehicle = snap.aiCameraActive && renderVehicles.values.contains { $0.alpha > 0.05 && ($0.discreteLane < 0 || $0.displayLaneOffset < -0.42) }
         let laneCount = (rawLaneCount == 2 && hasLeftLaneVehicle) ? 3 : rawLaneCount
         let speedKmh = snap.speedKmh ?? 0
         let isOverspeed = speedKmh > snap.speedLimitKmh && speedKmh > 0
@@ -699,20 +705,28 @@ final class AdasRoadView: UIView {
             let leadAspect: CGFloat = leadCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.18
             let sortedCars = renderVehicles.values.sorted { $0.displayDepth > $1.displayDepth }
             for car in sortedCars {
-                let continuousLane = CGFloat(egoLaneIndex) + car.displayLaneOffset
-                guard continuousLane >= -1.15 && continuousLane <= CGFloat(laneCount) + 0.15 else { continue }
+                let rawContinuousLane = CGFloat(egoLaneIndex) + car.displayLaneOffset
+                guard rawContinuousLane >= -1.25 && rawContinuousLane <= CGFloat(laneCount) + 0.25 else { continue }
                 guard car.alpha > 0.02 else { continue }
+                let clampedLane = max(0.0, min(CGFloat(laneCount - 1), rawContinuousLane))
+                let laneSlot = clampedLane + 0.5
 
                 let rawT = maxLeadT - car.displayDepth * (maxLeadT - minLeadT)
-                let isSideLane = abs(car.displayLaneOffset) >= 0.55
+                let isSideLane = car.discreteLane != 0 || abs(car.displayLaneOffset) >= 0.45
                 let upperT = isSideLane ? min(egoT + 0.04, 0.82) : maxLeadT
                 let t = max(minLeadT, min(upperT, rawT))
                 let carY = horizonY + roadSpanY * t
-                let carX = laneX(index: continuousLane + 0.5, at: t)
+                let carX = laneX(index: laneSlot, at: t)
                 let laneW = singleLaneWidth(at: t)
 
-                // Upright 3D icons centered cleanly INSIDE their lane (no awkward 2D sideways tilt!)
-                let baseCarW = min(laneW * 0.45, isLandscape ? 54 : 66)
+                // Align vehicle heading straight down its converging 3D lane ray toward the vanishing point
+                let tNear = min(1.0, t + 0.08)
+                let tFar = max(0.0, t - 0.08)
+                let dxRay = laneX(index: laneSlot, at: tFar) - laneX(index: laneSlot, at: tNear)
+                let dyRay = (horizonY + roadSpanY * tFar) - (horizonY + roadSpanY * tNear)
+                let laneHeadingAngle = max(-0.22, min(0.22, atan2(dxRay, -dyRay) * 0.65))
+
+                let baseCarW = min(laneW * 0.44, isLandscape ? 52 : 64)
                 let localW: CGFloat
                 let localH: CGFloat
                 switch car.vehicleType {
@@ -723,43 +737,45 @@ final class AdasRoadView: UIView {
                     localW = max(14, baseCarW * 0.44)
                     localH = localW * 1.42
                 case .truck:
-                    localW = min(laneW * 0.54, isLandscape ? 64 : 78)
+                    localW = min(laneW * 0.52, isLandscape ? 62 : 74)
                     localH = localW * 1.32
                 case .bus:
-                    localW = min(laneW * 0.56, isLandscape ? 66 : 80)
+                    localW = min(laneW * 0.54, isLandscape ? 64 : 76)
                     localH = localW * 1.38
                 }
-                let carRect = CGRect(x: carX - localW * 0.5, y: carY - localH * 0.5, width: localW, height: localH)
+                let localRect = CGRect(x: -localW * 0.5, y: -localH * 0.5, width: localW, height: localH)
 
-                if abs(car.displayLaneOffset) < 0.35, let liveMatch = snap.detectedVehicles.first(where: { $0.id == car.id }) {
+                if car.discreteLane == 0, let liveMatch = snap.detectedVehicles.first(where: { $0.id == car.id }) {
                     if renderedLeadMarker == nil || liveMatch.estimatedMeters < renderedLeadMarker!.meters {
                         let smoothT = hasLeadLineT
                             ? max(minLeadT, min(egoT - 0.03, maxLeadT - displayLeadLineT * (maxLeadT - minLeadT) + (localH * 0.5 + 4) / max(1, roadSpanY)))
-                            : max(minLeadT, min(egoT - 0.03, (carRect.maxY + 4 - horizonY) / max(1, roadSpanY)))
+                            : max(minLeadT, min(egoT - 0.03, (carY + localH * 0.5 + 4 - horizonY) / max(1, roadSpanY)))
                         renderedLeadMarker = (smoothT, horizonY + roadSpanY * smoothT, liveMatch.estimatedMeters, car.alpha)
                     }
                 }
 
                 ctx.saveGState()
                 ctx.setAlpha(car.alpha)
+                ctx.translateBy(x: carX, y: carY)
+                ctx.rotate(by: laneHeadingAngle)
                 switch car.vehicleType {
                 case .car:
-                    drawVehicleShadow(ctx: ctx, rect: carRect, alpha: 0.32)
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.32)
                     if let img = leadCarImage {
-                        img.draw(in: carRect)
+                        img.draw(in: localRect)
                     }
                 case .motorbike, .bicycle:
-                    drawVehicleShadow(ctx: ctx, rect: carRect, alpha: 0.30)
-                    draw3DMotorbike(ctx: ctx, rect: carRect, isBicycle: car.vehicleType == .bicycle)
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.30)
+                    draw3DMotorbike(ctx: ctx, rect: localRect, isBicycle: car.vehicleType == .bicycle)
                 case .truck:
-                    drawVehicleShadow(ctx: ctx, rect: carRect, alpha: 0.38)
-                    draw3DTruck(ctx: ctx, rect: carRect)
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
+                    draw3DTruck(ctx: ctx, rect: localRect)
                 case .bus:
-                    drawVehicleShadow(ctx: ctx, rect: carRect, alpha: 0.38)
-                    draw3DBus(ctx: ctx, rect: carRect)
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
+                    draw3DBus(ctx: ctx, rect: localRect)
                 }
                 if car.isBraking {
-                    drawBrakeLightGlow(ctx: ctx, rect: carRect, kind: car.vehicleType)
+                    drawBrakeLightGlow(ctx: ctx, rect: localRect, kind: car.vehicleType)
                 }
                 ctx.restoreGState()
             }

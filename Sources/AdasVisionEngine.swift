@@ -2773,7 +2773,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let correctedMidX = Double(midX) - curveShiftX
 
         let lateralM = ((correctedMidX - 0.5) * camDistM) / max(0.35, fNormX)
-        let continuousLane = CGFloat(max(-1.50, min(1.50, lateralM / 3.25)))
+        let continuousLane = CGFloat(max(-1.15, min(1.15, lateralM / 3.25)))
 
         // Check if vehicle is actively cutting in toward our lane centerline
         let isCuttingInFromLeft = (lateralM < 0 && lateralVelocityX > 0.004)
