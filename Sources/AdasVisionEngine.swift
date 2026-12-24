@@ -695,6 +695,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var lastLumaTimestamp: CFTimeInterval = 0
     private var smoothedSceneLuma: Double = 128.0
     private var isLowLightScene: Bool = false
+    private var hasLoadedModels: Bool = false
+    private var currentSensorFps: Int32 = 0
+    private var lastSensorFpsCheckTime: CFTimeInterval = 0
+    private var frameCounter: Int = 0
+    private var signTileToggle: Bool = false
 
     private let calibrator = AutoCameraCalibrator()
     private let laneDetector = LaneGeometryDetector()
@@ -854,10 +859,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     private override init() {
         super.init()
-        loadOptionalCoreMLModel()
     }
 
-    private func loadOptionalCoreMLModel() {
+    private func loadOptionalCoreMLModelIfNeeded() {
+        guard !hasLoadedModels else { return }
+        hasLoadedModels = true
         let candidateNames = [
             "YOLO26s", "yolo26s", "YOLO26n", "yolo26n",
             "YOLO11m", "yolo11m", "YOLO11s", "yolo11s", "YOLOv8s", "yolov8s",
@@ -996,11 +1002,15 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
             self.currentTargetZoom = 1.0
             self.lastZoomUpdateTime = 0
+            self.currentSensorFps = 0
+            self.lastSensorFpsCheckTime = 0
             self.isRunning = false
             self.inferenceQueue.async {
                 self.smoothedSceneLuma = 128.0
                 self.isLowLightScene = false
                 self.lastLumaTimestamp = 0
+                self.frameCounter = 0
+                self.signTileToggle = false
                 self.trackedVehicles.removeAll()
                 self.trackedSignSlots.removeAll()
                 self.depthFuser.reset()
@@ -1037,6 +1047,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 $0.neuralDepthActive = false
                 $0.aiZoomFactor = 1.0
                 $0.isNightVisionActive = false
+                $0.thermalStatusLabel = nil
                 $0.fcwWarning = false
                 $0.leadVehicleBraking = false
                 $0.leadTtcSeconds = nil
@@ -1055,6 +1066,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private func startSessionInternal(completion: ((Bool) -> Void)?) {
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
+            self.loadOptionalCoreMLModelIfNeeded()
             if !self.isConfigured {
                 self.configureSession()
             }
@@ -1167,11 +1179,17 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             if device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
             }
-            // Cap sensor capture at 15 fps for cool windshield operation on iPhone 16 Pro
-            let targetDuration = CMTime(value: 1, timescale: 15)
-            if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 15 && $0.maxFrameRate >= 15 }) {
-                device.activeVideoMinFrameDuration = targetDuration
-                device.activeVideoMaxFrameDuration = targetDuration
+            // Cap initial sensor capture at 10 fps (fallback 12 / 15) for cool windshield operation on iPhone 16 Pro
+            let preferredCandidates: [Int32] = [10, 12, 15]
+            let ranges = device.activeFormat.videoSupportedFrameRateRanges
+            for fps in preferredCandidates {
+                if ranges.contains(where: { $0.minFrameRate <= Double(fps) && $0.maxFrameRate >= Double(fps) }) {
+                    let dur = CMTime(value: 1, timescale: fps)
+                    device.activeVideoMinFrameDuration = dur
+                    device.activeVideoMaxFrameDuration = dur
+                    currentSensorFps = fps
+                    break
+                }
             }
             device.unlockForConfiguration()
         }
@@ -1202,22 +1220,69 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         return effRad * 180.0 / .pi
     }
 
-    // MARK: - Frame Processing (~12 fps YOLO11s + ByteTrack, ~6 fps Lane Curve, ~3.5 fps VN Signs)
+    private func adjustCameraSensorFrameRateIfNeeded(for thermal: ProcessInfo.ThermalState, stationary: Bool, now: CFTimeInterval) {
+        guard (now - lastSensorFpsCheckTime) >= 4.0 else { return }
+        lastSensorFpsCheckTime = now
+
+        let targetFps: Int32
+        switch thermal {
+        case .critical: targetFps = 6
+        case .serious: targetFps = 8
+        default:
+            if stationary {
+                targetFps = 8
+            } else {
+                targetFps = AppTheme.coolThermalMode ? 10 : 12
+            }
+        }
+        guard targetFps != currentSensorFps else { return }
+
+        sessionQueue.async { [weak self] in
+            guard let self = self, let dev = self.activeCaptureDevice else { return }
+            let ranges = dev.activeFormat.videoSupportedFrameRateRanges
+            var chosen: Int32? = nil
+            for cand in [targetFps, 8, 10, 12, 15] where cand >= targetFps {
+                if ranges.contains(where: { $0.minFrameRate <= Double(cand) && $0.maxFrameRate >= Double(cand) }) {
+                    chosen = cand
+                    break
+                }
+            }
+            guard let fps = chosen, fps != self.currentSensorFps else { return }
+            if (try? dev.lockForConfiguration()) != nil {
+                let dur = CMTime(value: 1, timescale: fps)
+                dev.activeVideoMinFrameDuration = dur
+                dev.activeVideoMaxFrameDuration = dur
+                dev.unlockForConfiguration()
+                self.currentSensorFps = fps
+            }
+        }
+    }
+
+    // MARK: - Frame Processing (Staggered Time-Sliced ANE Pipeline for Cool Windshield Operation)
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard isRunning, !isProcessingFrame else { return }
         let now = CACurrentMediaTime()
         let thermal = ProcessInfo.processInfo.thermalState
+        let snap = TelemetryStore.shared.snapshot
+        let egoSpeedKmh = snap.speedKmh ?? 0
+        let cool = AppTheme.coolThermalMode
+
+        adjustCameraSensorFrameRateIfNeeded(for: thermal, stationary: egoSpeedKmh <= 2, now: now)
+
         let minInterval: CFTimeInterval
-        let isMediumModel = loadedVehicleModelName.contains("11M")
         switch thermal {
         case .critical:
-            minInterval = 0.45   // ~2.2 fps thermal protection
+            minInterval = 0.55   // ~1.8 fps thermal protection
         case .serious:
-            minInterval = isMediumModel ? 0.25 : 0.22   // ~4.0-4.5 fps cool-down mode
-        case .fair:
-            minInterval = isMediumModel ? 0.18 : 0.16   // ~5.5-6.2 fps
+            minInterval = 0.33   // ~3.0 fps cool-down mode
         default:
-            minInterval = isMediumModel ? 0.15 : ((coreMLModel != nil) ? 0.135 : 0.15) // ~6.6-7.5 fps silky + cool
+            if egoSpeedKmh <= 3 {
+                minInterval = 0.40   // ~2.5 fps stationary (FVSA + pedestrian preserved, ~65% cooler)
+            } else if thermal == .fair {
+                minInterval = cool ? 0.24 : 0.19   // ~4.2 / 5.2 fps
+            } else {
+                minInterval = cool ? 0.18 : 0.145  // ~5.5 / 6.9 fps
+            }
         }
         if now - lastFrameTimestamp < minInterval { return }
         lastFrameTimestamp = now
@@ -1235,7 +1300,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
         let pxW = Double(CVPixelBufferGetWidth(pixelBuffer))
         let pxH = Double(CVPixelBufferGetHeight(pixelBuffer))
-        let egoSpeedKmh = TelemetryStore.shared.snapshot.speedKmh ?? 0
+        let snapNow = TelemetryStore.shared.snapshot
+        let egoSpeedKmh = snapNow.speedKmh ?? 0
+        let currentSpeedLimit = snapNow.speedLimitKmh
+        let cool = AppTheme.coolThermalMode
+        frameCounter &+= 1
 
         if (now - lastLumaTimestamp) >= 0.60 {
             lastLumaTimestamp = now
@@ -1250,24 +1319,55 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         updateOpticalZoomIfNeeded(egoSpeedKmh: egoSpeedKmh, now: now)
 
         let thermalState = ProcessInfo.processInfo.thermalState
-        let laneInterval: CFTimeInterval = (thermalState == .serious || thermalState == .critical) ? 0.45 : 0.28
-        if (now - lastLaneTimestamp) >= laneInterval {
+        let laneInterval: CFTimeInterval
+        switch thermalState {
+        case .serious, .critical: laneInterval = 0.70
+        case .fair: laneInterval = 0.48
+        default: laneInterval = 0.36
+        }
+        if egoSpeedKmh >= 8 && (now - lastLaneTimestamp) >= laneInterval {
             lastLaneTimestamp = now
             laneDetector.analyze(pixelBuffer: pixelBuffer, horizonY: calibrator.horizonY, egoSpeedKmh: egoSpeedKmh, isLowLight: isLowLightScene)
         }
 
+        // Single-Slot Heavy Extra Scheduler: run at most ONE of {VnTrafficSign 1-tile, DepthAnythingV2, Expressway OCR} per frame
+        var didScheduleHeavyExtra = false
+
         let hasVnSignModel = (vnSignCoreMLModel != nil)
-        let vnSignInterval: CFTimeInterval = (thermalState == .serious) ? 0.75 : 0.36
-        let runVnSignModel = hasVnSignModel && (thermalState != .critical) && ((now - lastVnSignTimestamp) >= vnSignInterval)
-        if runVnSignModel { lastVnSignTimestamp = now }
+        let vnSignInterval: CFTimeInterval
+        if egoSpeedKmh <= 2 {
+            vnSignInterval = 1.60
+        } else if thermalState == .serious {
+            vnSignInterval = 0.95
+        } else if thermalState == .fair {
+            vnSignInterval = 0.60
+        } else {
+            vnSignInterval = cool ? 0.42 : 0.34
+        }
+        let runVnSignModel = hasVnSignModel && !didScheduleHeavyExtra && (thermalState != .critical) && ((now - lastVnSignTimestamp) >= vnSignInterval)
+        if runVnSignModel {
+            lastVnSignTimestamp = now
+            didScheduleHeavyExtra = true
+        }
 
         let hasDepthModel = (depthCoreMLModel != nil)
-        let runDepthModel = hasDepthModel && (thermalState == .nominal || thermalState == .fair) && ((now - lastDepthTimestamp) >= 0.32)
-        if runDepthModel { lastDepthTimestamp = now }
+        let depthThermalAllowed = (thermalState == .nominal) || (thermalState == .fair && !cool)
+        let depthInterval: CFTimeInterval = cool ? 0.85 : 0.50
+        let depthNeeded = (!depthFuser.isCalibrated || !trackedVehicles.isEmpty)
+        let runDepthModel = hasDepthModel && !didScheduleHeavyExtra && egoSpeedKmh > 3 && depthThermalAllowed && depthNeeded && ((now - lastDepthTimestamp) >= depthInterval)
+        if runDepthModel {
+            lastDepthTimestamp = now
+            didScheduleHeavyExtra = true
+        }
 
-        let signInterval: CFTimeInterval = (thermalState == .serious) ? 0.85 : 0.48
-        let runSignOcr = (thermalState != .critical) && ((now - lastSignTimestamp) >= signInterval)
-        if runSignOcr { lastSignTimestamp = now }
+        let ocrContextAllowed = (currentSpeedLimit >= 70 || egoSpeedKmh >= 55 || vnSignCoreMLModel == nil)
+        let ocrThermalAllowed = (thermalState == .nominal || thermalState == .fair)
+        let signInterval: CFTimeInterval = (thermalState == .fair) ? 1.35 : 0.90
+        let runSignOcr = !didScheduleHeavyExtra && ocrThermalAllowed && egoSpeedKmh >= 20 && ocrContextAllowed && ((now - lastSignTimestamp) >= signInterval)
+        if runSignOcr {
+            lastSignTimestamp = now
+            didScheduleHeavyExtra = true
+        }
 
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         var stage1Requests: [VNRequest] = []
@@ -1305,8 +1405,18 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             mlReq.imageCropAndScaleOption = .scaleFit
             stage1Requests.append(mlReq)
 
-            // Secondary Road-Band Zoom pass (nominal/fair thermals) sharply magnifies distant motorbikes & adjacent lanes
-            if thermalState == .nominal || thermalState == .fair {
+            // Secondary Road-Band Zoom pass (time-sliced while moving) magnifies distant motorbikes & adjacent lanes
+            let runRoadBandPass: Bool
+            if egoSpeedKmh <= 3 {
+                runRoadBandPass = false
+            } else if thermalState == .nominal {
+                runRoadBandPass = cool ? (frameCounter % 2 == 0) : true
+            } else if thermalState == .fair {
+                runRoadBandPass = (frameCounter % 3 == 0)
+            } else {
+                runRoadBandPass = false
+            }
+            if runRoadBandPass {
                 let roadBandROI = CGRect(x: 0.0, y: 0.14, width: 1.0, height: 0.58)
                 let bandReq = VNCoreMLRequest(model: mlModel) { req, _ in
                     if let objs = req.results as? [VNRecognizedObjectObservation] {
@@ -1349,26 +1459,24 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             stage1Requests.append(dReq)
         }
 
-        // 2A. SAHI-Lite 2-Tile Upper-Roadside Vietnam QCVN 41:2019 Sign Scanner (Right + Left/Center)
+        // 2A. Alternating 1-Tile Upper-Roadside Vietnam QCVN 41:2019 Sign Scanner (Right / Left+Overhead)
         if runVnSignModel, let signModel = vnSignCoreMLModel {
-            let signTiles: [CGRect] = [
-                CGRect(x: 0.42, y: 0.28, width: 0.58, height: 0.70), // Right roadside primary
-                CGRect(x: 0.00, y: 0.28, width: 0.58, height: 0.70)  // Left median & overhead
-            ]
-            for tileROI in signTiles {
-                let signReq = VNCoreMLRequest(model: signModel) { req, _ in
-                    if let objs = req.results as? [VNRecognizedObjectObservation] {
-                        let parsed = self.extractVietnamTrafficSigns(objs, tileROI: tileROI)
-                        rawSignDetections.append(contentsOf: parsed)
-                    }
+            signTileToggle.toggle()
+            let tileROI: CGRect = signTileToggle
+                ? CGRect(x: 0.42, y: 0.28, width: 0.58, height: 0.70) // Right roadside primary
+                : CGRect(x: 0.00, y: 0.28, width: 0.58, height: 0.70) // Left median & overhead
+            let signReq = VNCoreMLRequest(model: signModel) { req, _ in
+                if let objs = req.results as? [VNRecognizedObjectObservation] {
+                    let parsed = self.extractVietnamTrafficSigns(objs, tileROI: tileROI)
+                    rawSignDetections.append(contentsOf: parsed)
                 }
-                signReq.regionOfInterest = tileROI
-                signReq.imageCropAndScaleOption = .scaleFit
-                stage1Requests.append(signReq)
             }
+            signReq.regionOfInterest = tileROI
+            signReq.imageCropAndScaleOption = .scaleFit
+            stage1Requests.append(signReq)
         }
 
-        // 2B. Expressway R.306 Minimum Speed Limit (Blue Disc) + High-Gantry P.127 Backup OCR
+        // 2B. Expressway R.306 Minimum Speed Limit (Blue Disc) + High-Gantry P.127 Backup OCR (.fast full-width scan)
         if runSignOcr {
             let ocrReq = VNRecognizeTextRequest { req, _ in
                 if let obs = req.results as? [VNRecognizedTextObservation] {
@@ -1378,7 +1486,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     detectedMinSpeedBox = parsed.minSpeedBox
                 }
             }
-            ocrReq.recognitionLevel = .accurate
+            ocrReq.recognitionLevel = .fast
             ocrReq.usesLanguageCorrection = false
             ocrReq.minimumTextHeight = 0.014
             ocrReq.regionOfInterest = CGRect(x: 0.04, y: 0.36, width: 0.92, height: 0.56)
@@ -1714,7 +1822,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             activeSignAlert = "Biển STOP"
             activeSignAlertCategory = 2
             activeSignAlertExpiry = nowDate.addingTimeInterval(3.0)
-        } else if runSignOcr, let urbanSign = detectVietnamUrbanZoneSign(in: pixelBuffer) {
+        } else if runSignOcr, egoSpeedKmh >= 15, thermalState != .serious, thermalState != .critical, let urbanSign = detectVietnamUrbanZoneSign(in: pixelBuffer) {
             activeSignAlert = urbanSign
             activeSignAlertCategory = 0
             activeSignAlertExpiry = nowDate.addingTimeInterval(4.0)
@@ -1829,6 +1937,12 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let neuralDepthReady = self.depthFuser.isCalibrated
         let activeZoom = Double(self.currentTargetZoom)
         let nightActive = self.isLowLightScene
+        let thermalLabel: String?
+        switch thermalState {
+        case .critical: thermalLabel = "Quá nhiệt • Bảo vệ"
+        case .serious: thermalLabel = "Máy ấm • Giảm tải"
+        default: thermalLabel = nil
+        }
 
         TelemetryStore.shared.update { snap in
             snap.detectedVehicles = stableVehicles
@@ -1842,6 +1956,7 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             snap.neuralDepthActive = neuralDepthReady
             snap.aiZoomFactor = activeZoom
             snap.isNightVisionActive = nightActive
+            snap.thermalStatusLabel = thermalLabel
             snap.fcwWarning = fcw
             snap.leadVehicleBraking = leadBraking
             snap.leadTtcSeconds = leadTtcSec

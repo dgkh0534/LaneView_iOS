@@ -55,6 +55,7 @@ enum AppTheme {
     private static let avoidHighwaysKey = "lv172_avoid_highways"
     private static let camAlertMetersKey = "lv172_cam_alert_m"
     private static let autoOpticalZoomKey = "lv280_auto_optical_zoom"
+    private static let coolThermalModeKey = "lv281_cool_thermal_mode"
 
     static var mode: AppThemeMode {
         get { AppThemeMode(rawValue: UserDefaults.standard.integer(forKey: modeKey)) ?? .auto }
@@ -106,6 +107,14 @@ enum AppTheme {
             return UserDefaults.standard.bool(forKey: autoOpticalZoomKey)
         }
         set { UserDefaults.standard.set(newValue, forKey: autoOpticalZoomKey) }
+    }
+
+    static var coolThermalMode: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: coolThermalModeKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: coolThermalModeKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: coolThermalModeKey) }
     }
 
     static func dynamic(light: UIColor, dark: UIColor) -> UIColor {

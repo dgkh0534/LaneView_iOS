@@ -143,6 +143,7 @@ struct TelemetrySnapshot {
     var neuralDepthActive: Bool = false
     var aiZoomFactor: Double = 1.0
     var isNightVisionActive: Bool = false
+    var thermalStatusLabel: String? = nil
     var fcwWarning: Bool = false
     var leadVehicleBraking: Bool = false
     /// Live Time-To-Collision (seconds) when rapidly closing on lead vehicle

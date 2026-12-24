@@ -23,6 +23,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private var lastOverspeedBeepTime: Date = .distantPast
     private var lastOverspeedVoiceTime: Date = .distantPast
     private var lastUnderspeedVoiceTime: Date = .distantPast
+    private var lastThermalWarningToastTime: Date = .distantPast
     private var lastOsmNodeIds: [Int64] = []
     private var lastOsmRoadIds: [Int64] = []
     private var osmAnnotations: [RoadAlertAnnotation] = []
@@ -198,6 +199,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let drawerLaneInfoLabel = UILabel()
     private let drawerAiSwitch = UISwitch()
     private let drawerAutoZoomSwitch = UISwitch()
+    private let drawerCoolModeSwitch = UISwitch()
     private let drawerLaneMarkingsSwitch = UISwitch()
     private let drawerPoisSwitch = UISwitch()
     private let drawerTrafficSwitch = UISwitch()
@@ -1660,6 +1662,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
         let aiRow = makeSwitchRow(title: "AI Camera (Xe & Biển báo)", sw: drawerAiSwitch, tint: AppTheme.accentGreen, isOn: false, action: #selector(toggleAiCamera))
         let autoZoomRow = makeSwitchRow(title: "Tự động Zoom cao tốc (16 Pro)", sw: drawerAutoZoomSwitch, tint: AppTheme.accentGreen, isOn: AppTheme.autoOpticalZoom, action: #selector(toggleAutoOpticalZoom))
+        let coolModeRow = makeSwitchRow(title: "Chế độ mát máy (Giảm nóng)", sw: drawerCoolModeSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.coolThermalMode, action: #selector(toggleCoolThermalMode))
         let laneMarkRow = makeSwitchRow(title: "Làn đường & Cầu vượt OSM", sw: drawerLaneMarkingsSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showLaneMarkings, action: #selector(toggleLaneMarkingsOverlay))
         let poisRow = makeSwitchRow(title: "Địa điểm bản đồ (POI)", sw: drawerPoisSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showDrivingPOIs, action: #selector(toggleDrivingPois))
         let trafficRow = makeSwitchRow(title: "Mật độ giao thông Apple", sw: drawerTrafficSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showTraffic, action: #selector(toggleTrafficOverlay))
@@ -1786,7 +1789,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         savedPlacesBtn.contentHorizontalAlignment = .leading
         savedPlacesBtn.addTarget(self, action: #selector(openSavedPlacesFromMenu), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [drawerTopBar, brandHeaderRow, drawerGpsLabel, tripCard, savedPlacesBtn, themeTitle, drawerThemeControl, camDistTitle, drawerCamDistControl, vehicleTitle, drawerVehicleBtn, tollsRow, highwaysRow, aiRow, autoZoomRow, laneMarkRow, poisRow, trafficRow, liveRow, adasMenuBtn])
+        let stack = UIStackView(arrangedSubviews: [drawerTopBar, brandHeaderRow, drawerGpsLabel, tripCard, savedPlacesBtn, themeTitle, drawerThemeControl, camDistTitle, drawerCamDistControl, vehicleTitle, drawerVehicleBtn, tollsRow, highwaysRow, aiRow, autoZoomRow, coolModeRow, laneMarkRow, poisRow, trafficRow, liveRow, adasMenuBtn])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
         stack.spacing = 12
@@ -1910,8 +1913,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             updateTripSummaryLabels(from: snap)
         }
 
-        if snap.aiCameraActive {
+        if snap.aiCameraActive && !aiCameraPip.isHidden {
             aiCameraPip.update(with: snap)
+        }
+
+        if snap.thermalStatusLabel != nil {
+            let nowTh = Date()
+            if nowTh.timeIntervalSince(lastThermalWarningToastTime) >= 90.0 {
+                lastThermalWarningToastTime = nowTh
+                showToast("Máy đang nóng — tự động giảm tải AI để làm mát")
+            }
         }
 
         if lastDisplayedAiActive != snap.aiCameraActive {
@@ -2003,8 +2014,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }
         }
 
-        // Sync OSM road lane markings (solid yellow centerlines + dashed white lane dividers + bridges/tunnels)
-        syncLaneMarkingOverlays(from: snap.osmRoadGeometries, force: false)
+        // Sync OSM road lane markings (pause GPU updates while hidden behind ADAS 3D)
+        if !isAdasMode {
+            syncLaneMarkingOverlays(from: snap.osmRoadGeometries, force: false)
+        }
 
         // Proximity voice + toast warning for real OSM speed / red-light camera within 300m (throttled every 25s)
         if let camDist = snap.nearbyCameraMeters, camDist <= camThresholdM {
@@ -2100,8 +2113,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }
         }
 
-        // Rotate Waze 3D Cyan Chevron Puck smoothly to match live vehicle heading
-        if let puck = mapView.view(for: mapView.userLocation) as? WazeChevronPuckView {
+        // Rotate Waze 3D Cyan Chevron Puck smoothly to match live vehicle heading (skip when map hidden in ADAS 3D)
+        if !isAdasMode, let puck = mapView.view(for: mapView.userLocation) as? WazeChevronPuckView {
             puck.updateHeading(courseDeg: snap.courseDeg, mapHeadingDeg: mapView.camera.heading)
         }
 
@@ -2223,10 +2236,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             syncAdasViewportInsets()
             adasRoadView.isHidden = false
             adasRoadView.startAnimation()
-            UIView.animate(withDuration: 0.25) {
+            UIView.animate(withDuration: 0.25, animations: {
                 self.adasRoadView.alpha = 1
-            }
+            }, completion: { _ in
+                if self.isAdasMode {
+                    self.mapView.isHidden = true
+                }
+            })
         } else {
+            mapView.isHidden = false
+            syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: false)
             adasRoadView.stopAnimation()
             UIView.animate(withDuration: 0.22, animations: {
                 self.adasRoadView.alpha = 0
@@ -2349,6 +2368,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     @objc private func toggleAutoOpticalZoom() {
         AppTheme.autoOpticalZoom = drawerAutoZoomSwitch.isOn
         showToast(drawerAutoZoomSwitch.isOn ? "Đã bật Tự động Zoom cao tốc" : "Đã tắt Tự động Zoom")
+    }
+
+    @objc private func toggleCoolThermalMode() {
+        AppTheme.coolThermalMode = drawerCoolModeSwitch.isOn
+        showToast(drawerCoolModeSwitch.isOn ? "Đã bật Chế độ mát máy (giảm tải AI)" : "Đã chuyển sang Chế độ quét tối đa")
     }
 
     private func loadSavedUserAlerts() {

@@ -118,10 +118,20 @@ final class AdasRoadView: UIView {
 
     private func updatePreferredFrameRate(for link: CADisplayLink) {
         let thermal = ProcessInfo.processInfo.thermalState
-        if thermal == .serious || thermal == .critical {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
-        } else {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        let cool = AppTheme.coolThermalMode
+        switch thermal {
+        case .critical:
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 20, preferred: 20)
+        case .serious:
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 24, preferred: 24)
+        case .fair:
+            link.preferredFrameRateRange = cool
+                ? CAFrameRateRange(minimum: 24, maximum: 36, preferred: 30)
+                : CAFrameRateRange(minimum: 30, maximum: 48, preferred: 45)
+        default:
+            link.preferredFrameRateRange = cool
+                ? CAFrameRateRange(minimum: 30, maximum: 48, preferred: 45)
+                : CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         }
     }
 

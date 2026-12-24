@@ -233,12 +233,19 @@ final class AiCameraPipView: UIView {
     }
 
     func update(with snapshot: TelemetrySnapshot) {
-        statusLabel.text = snapshot.aiStatusText
-        statusDot.backgroundColor = snapshot.fcwWarning
-            ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
-            : (snapshot.aiCameraCalibrated
-                ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
-                : UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 1))
+        if let thermalTxt = snapshot.thermalStatusLabel, !snapshot.fcwWarning && !snapshot.pedestrianWarning {
+            statusLabel.text = thermalTxt
+            statusDot.backgroundColor = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
+        } else {
+            statusLabel.text = snapshot.aiStatusText
+            statusDot.backgroundColor = snapshot.fcwWarning
+                ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+                : (snapshot.thermalStatusLabel != nil
+                    ? UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
+                    : (snapshot.aiCameraCalibrated
+                        ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+                        : UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 1)))
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
