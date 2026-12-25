@@ -562,7 +562,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         adasToggleBtn.layer.shadowRadius = 10
         adasToggleBtn.layer.shadowOffset = CGSize(width: 0, height: 3)
         adasToggleBtn.addTarget(self, action: #selector(toggleAdasMode), for: .touchUpInside)
-        adasToggleBtn.isHidden = true
+        adasToggleBtn.isHidden = false
         styleAdasToggleButton()
         view.addSubview(adasToggleBtn)
 
@@ -808,7 +808,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         cfg.cornerStyle = .capsule
         cfg.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16)
         cfg.imagePadding = 7
-        cfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 15, weight: .semibold, rounded: true)
+        cfg.titleTextAttributesTransformer = AppleFont.buttonTransformer(size: 14.5, weight: .bold, rounded: true)
         let symCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
         if isAdasMode {
             cfg.title = "Bản đồ"
@@ -818,8 +818,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         } else {
             cfg.title = "ADAS 3D"
             cfg.image = UIImage(systemName: "car.rear.waves.up.fill", withConfiguration: symCfg)
-            cfg.baseBackgroundColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.92)
+            cfg.baseBackgroundColor = AppTheme.accentCyan
             cfg.baseForegroundColor = .white
+            cfg.background.strokeColor = UIColor.white.withAlphaComponent(0.45)
+            cfg.background.strokeWidth = 1.0
         }
         adasToggleBtn.configuration = cfg
     }
@@ -1030,6 +1032,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         if !isAdasMode {
             menuBtn.isHidden = showingGuidance
         }
+        adasToggleBtn.isHidden = isAdasMode || showingGuidance
 
         if isAdasMode && showingGuidance {
             pipTopNormalConstraint?.isActive = false
@@ -2411,7 +2414,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let showingGuidance = !laneGuidanceCard.isHidden
         menuBtn.isHidden = isAdasMode || showingGuidance
         adasBackBtn.isHidden = !isAdasMode
-        adasToggleBtn.isHidden = true
+        adasToggleBtn.isHidden = isAdasMode || showingGuidance
         toggle3DBtn.isHidden = isAdasMode
         gofa3DDivider?.isHidden = isAdasMode
         hudMirrorBtn.isHidden = !isAdasMode
@@ -4428,8 +4431,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
         guard mapView === self.mapView else { return }
         if AppTheme.showLaneMarkings && !isAdasMode {
+            let reg = mapView.region
+            let south = reg.center.latitude - reg.span.latitudeDelta * 0.5
+            let north = reg.center.latitude + reg.span.latitudeDelta * 0.5
+            let west = reg.center.longitude - reg.span.longitudeDelta * 0.5
+            let east = reg.center.longitude + reg.span.longitudeDelta * 0.5
             OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(
-                around: mapView.centerCoordinate,
+                south: south,
+                west: west,
+                north: north,
+                east: east,
                 cameraDistanceM: mapView.camera.centerCoordinateDistance
             )
         }

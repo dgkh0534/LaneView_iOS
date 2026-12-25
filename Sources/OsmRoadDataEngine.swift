@@ -178,14 +178,26 @@ final class OsmRoadDataEngine {
         lastQueryTime = now
         isFetching = true
         stateLock.unlock()
-        fetchOsmData(around: location.coordinate, radiusM: 280, updateGpsMetadata: true)
+        fetchOsmData(around: location.coordinate, radiusM: 450, updateGpsMetadata: true, bbox: nil)
     }
 
-    /// Fetch detailed intersection & turn lane borders around the visible map center when zoomed in.
-    /// Does NOT overwrite the vehicle's GPS-snapped speed limit or road name.
-    func fetchViewportRoadsIfNeeded(around center: CLLocationCoordinate2D, cameraDistanceM: Double) {
-        guard cameraDistanceM <= 2600 else { return }
+    /// Fetch full padded viewport bbox so roads NEVER clip mid-screen on any edge!
+    func fetchViewportRoadsIfNeeded(south: Double, west: Double, north: Double, east: Double, cameraDistanceM: Double) {
+        guard cameraDistanceM <= 1800 else { return }
+        let centerLat = (south + north) * 0.5
+        let centerLon = (west + east) * 0.5
+        let center = CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon)
         applyCachedSuperMapTileIfAvailable(around: center)
+
+        let latPad = min(0.006, max(0.0022, (north - south) * 0.55))
+        let lonPad = min(0.006, max(0.0022, (east - west) * 0.55))
+        let halfLat = min(0.0085, (north - south) * 0.5 + latPad)
+        let halfLon = min(0.0085, (east - west) * 0.5 + lonPad)
+        let pS = centerLat - halfLat
+        let pN = centerLat + halfLat
+        let pW = centerLon - halfLon
+        let pE = centerLon + halfLon
+
         let now = Date()
         let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
         stateLock.lock()
@@ -210,8 +222,18 @@ final class OsmRoadDataEngine {
         isFetchingViewport = true
         stateLock.unlock()
 
-        let radius = max(180, min(420, Int((cameraDistanceM * 0.48).rounded())))
-        fetchOsmData(around: center, radiusM: radius, updateGpsMetadata: false)
+        fetchOsmData(around: center, radiusM: 450, updateGpsMetadata: false, bbox: (pS, pW, pN, pE))
+    }
+
+    /// Backwards-compatible center-only helper delegating to padded bbox fetch.
+    func fetchViewportRoadsIfNeeded(around center: CLLocationCoordinate2D, cameraDistanceM: Double) {
+        fetchViewportRoadsIfNeeded(
+            south: center.latitude - 0.0045,
+            west: center.longitude - 0.0045,
+            north: center.latitude + 0.0045,
+            east: center.longitude + 0.0045,
+            cameraDistanceM: cameraDistanceM
+        )
     }
 
     private func bearingDegrees(from a: CLLocationCoordinate2D, to b: CLLocationCoordinate2D) -> Double {
@@ -276,13 +298,25 @@ final class OsmRoadDataEngine {
         }
     }
 
-    private func fetchOsmData(around coord: CLLocationCoordinate2D, radiusM: Int, updateGpsMetadata: Bool) {
+    private func fetchOsmData(around coord: CLLocationCoordinate2D, radiusM: Int, updateGpsMetadata: Bool, bbox: (s: Double, w: Double, n: Double, e: Double)?) {
         let lat = String(format: "%.6f", coord.latitude)
         let lon = String(format: "%.6f", coord.longitude)
-        let geomRadius = max(180, min(420, radiusM))
+        let geomRadius = max(220, min(520, radiusM))
 
         let ql: String
-        if updateGpsMetadata {
+        if let b = bbox, !updateGpsMetadata {
+            let bStr = String(format: "%.6f,%.6f,%.6f,%.6f", b.s, b.w, b.n, b.e)
+            ql = """
+            [out:json][timeout:9];
+            (
+              way["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction|bridleway|corridor|proposed"](\(bStr));
+              node["highway"="crossing"](\(bStr));
+              node["highway"="traffic_signals"](\(bStr));
+              way["footway"="crossing"](\(bStr));
+            );
+            out tags geom;
+            """
+        } else if updateGpsMetadata {
             ql = """
             [out:json][timeout:9];
             (
@@ -539,9 +573,15 @@ final class OsmRoadDataEngine {
             }
         }
 
-        // Take nearest 95 drivable ways, sorted strictly: Tunnel (-1) -> Ground (0) -> Bridge (+1), minor before major
-        let nearestWays = roadGeoms.sorted { $0.1 < $1.1 }.prefix(95).map { $0.0 }
-        let orderedGeoms = nearestWays.sorted { a, b in
+        // Keep up to 220 drivable ways prioritizing major highways so QL.1/XLHN never truncate mid-screen!
+        let prioritizedWays = roadGeoms.sorted { a, b in
+            if a.0.isMajor != b.0.isMajor { return a.0.isMajor && !b.0.isMajor }
+            let pa = highwayPriority(a.0.highwayType)
+            let pb = highwayPriority(b.0.highwayType)
+            if pa != pb { return pa > pb }
+            return a.1 < b.1
+        }.prefix(220).map { $0.0 }
+        let orderedGeoms = prioritizedWays.sorted { a, b in
             if a.isTunnel != b.isTunnel { return a.isTunnel && !b.isTunnel }
             if a.layer != b.layer { return a.layer < b.layer }
             if a.isBridge != b.isBridge { return !a.isBridge && b.isBridge }

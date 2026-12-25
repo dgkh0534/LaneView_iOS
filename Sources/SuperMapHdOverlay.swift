@@ -114,8 +114,8 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         for road in overlay.roads {
             guard road.coordinates.count >= 2 else { continue }
             let pts = road.coordinates.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
-            let laneW: CGFloat = road.isMajor ? 3.35 : 3.05
-            let roadW: CGFloat = max(5.2, CGFloat(max(1, road.lanes)) * laneW)
+            let laneW: CGFloat = road.isMajor ? 3.10 : 2.85
+            let roadW: CGFloat = max(4.8, CGFloat(max(1, road.lanes)) * laneW)
             let firstC = road.coordinates[0]
             let lastC = road.coordinates[road.coordinates.count - 1]
             let kStart = NodeKey(latQ: Int((firstC.latitude * 45000.0).rounded()), lonQ: Int((firstC.longitude * 45000.0).rounded()))
@@ -218,24 +218,24 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         let ptsPerMeter = CGFloat(hypot(ptB.x - ptA.x, ptB.y - ptA.y) / 11.132)
         guard ptsPerMeter > 0.0001 else { return }
         let screenPtsPerMeter = ptsPerMeter * zoomScale
-        guard screenPtsPerMeter >= 0.55 else { return }
+        guard screenPtsPerMeter >= 1.05 else { return }
 
         let isDark = hdOverlay.isDarkMode
-        let hdAlpha = min(1.0, max(0.0, (screenPtsPerMeter - 0.65) / 1.25))
+        let hdAlpha = min(1.0, max(0.0, (screenPtsPerMeter - 1.05) / 1.10))
 
-        // Static RGB palette (strictly thread-safe for background MapKit tile threads)
+        // Static RGB palette (strictly thread-safe, harmonizes with Apple Maps light & dark modes)
         let curbColor = isDark
-            ? UIColor(red: 23/255, green: 32/255, blue: 48/255, alpha: 0.96).cgColor
-            : UIColor(red: 120/255, green: 129/255, blue: 146/255, alpha: 0.95).cgColor
+            ? UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.40).cgColor
+            : UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.32).cgColor
         let edgeWhite = isDark
-            ? UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.78).cgColor
+            ? UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.72).cgColor
             : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.94).cgColor
         let asphaltColor = isDark
-            ? UIColor(red: 46/255, green: 58/255, blue: 76/255, alpha: 1.0).cgColor
+            ? UIColor(red: 49/255, green: 63/255, blue: 84/255, alpha: 1.0).cgColor
             : UIColor(red: 141/255, green: 149/255, blue: 163/255, alpha: 1.0).cgColor
-        let laneWhite = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.90 * hdAlpha).cgColor
-        let centerYellow = UIColor(red: 234/255, green: 179/255, blue: 8/255, alpha: 0.90 * hdAlpha).cgColor
-        let bridgeShadowColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: isDark ? 0.50 : 0.30).cgColor
+        let laneWhite = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.88 * hdAlpha).cgColor
+        let centerYellow = UIColor(red: 234/255, green: 179/255, blue: 8/255, alpha: 0.88 * hdAlpha).cgColor
+        let bridgeShadowColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: isDark ? 0.28 : 0.20).cgColor
 
         // Partition roads by grade separation
         var tunnels: [PreparedRoad] = []
@@ -343,11 +343,11 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             ctx.restoreGState()
         }
 
-        // 2. Ground Roads — 3-Pass Seamless GOFA Cartography (ZERO border lines cutting across junctions!)
+        // 2. Ground Roads — Clean Flat-Capped Seamless Cartography (ZERO black sausage end-caps!)
         let groundPairs = ground.map { ($0, toCG($0.mapPoints)) }
-        strokeRoadList(groundPairs, widthDeltaM: 1.05, color: curbColor, cap: .round)
-        strokeRoadList(groundPairs, widthDeltaM: 0.32, color: edgeWhite, cap: .butt)
-        strokeRoadList(groundPairs, widthDeltaM: -0.46, color: asphaltColor, cap: .round)
+        strokeRoadList(groundPairs, widthDeltaM: 0.28, color: curbColor, cap: .butt)
+        strokeRoadList(groundPairs, widthDeltaM: 0.16, color: edgeWhite, cap: .butt)
+        strokeRoadList(groundPairs, widthDeltaM: -0.34, color: asphaltColor, cap: .butt)
 
         // 3. Internal White Dashed / Yellow Centerlines
         drawInternalMarkings(for: groundPairs)
@@ -473,13 +473,13 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
         }
 
-        // 6. Bridges / Overpasses painted strictly ABOVE ground roads with soft drop shadow
+        // 6. Bridges / Overpasses painted strictly ABOVE ground roads (flat butt caps — seamless ramps!)
         if !bridges.isEmpty {
             let bridgePairs = bridges.map { ($0, toCG($0.mapPoints)) }
-            strokeRoadList(bridgePairs, widthDeltaM: 3.2, color: bridgeShadowColor, cap: .round)
-            strokeRoadList(bridgePairs, widthDeltaM: 1.05, color: curbColor, cap: .round)
-            strokeRoadList(bridgePairs, widthDeltaM: 0.32, color: edgeWhite, cap: .butt)
-            strokeRoadList(bridgePairs, widthDeltaM: -0.46, color: asphaltColor, cap: .round)
+            strokeRoadList(bridgePairs, widthDeltaM: 1.15, color: bridgeShadowColor, cap: .butt)
+            strokeRoadList(bridgePairs, widthDeltaM: 0.28, color: curbColor, cap: .butt)
+            strokeRoadList(bridgePairs, widthDeltaM: 0.16, color: edgeWhite, cap: .butt)
+            strokeRoadList(bridgePairs, widthDeltaM: -0.34, color: asphaltColor, cap: .butt)
             drawInternalMarkings(for: bridgePairs)
         }
     }
