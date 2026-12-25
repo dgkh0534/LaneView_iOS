@@ -108,24 +108,24 @@ struct OsmCameraNode: Codable, Equatable {
     let maxspeed: Int?
 }
 
-struct OsmCoord: Equatable {
+struct OsmCoord: Codable, Equatable {
     let latitude: Double
     let longitude: Double
 }
 
-enum OsmSuperMapFeatureKind: Equatable {
+enum OsmSuperMapFeatureKind: String, Codable, Equatable {
     case crossing
     case trafficSignal
 }
 
-struct OsmSuperMapFeature: Equatable {
+struct OsmSuperMapFeature: Codable, Equatable {
     let id: Int64
     let latitude: Double
     let longitude: Double
     let kind: OsmSuperMapFeatureKind
 }
 
-struct OsmRoadGeometry: Equatable {
+struct OsmRoadGeometry: Codable, Equatable {
     let id: Int64
     let coordinates: [OsmCoord]
     let lanes: Int
@@ -206,6 +206,10 @@ struct TelemetrySnapshot {
     var aiSignAlertCategory: Int = 0
     var liveActivityRunning: Bool = false
     var navVehicleMode: NavigationVehicleMode = .car
+    var navTurnDirection: Int = 0
+    var navTurnDistanceMeters: Int? = nil
+    var navTurnInstruction: String? = nil
+    var sectionAverageSpeedKmh: Int? = nil
     /// Live Trip Telemetry (distance km, max speed, avg moving speed, active drive seconds, overspeed count)
     var tripDistanceMeters: Double = 0
     var tripMaxSpeedKmh: Int = 0
@@ -400,6 +404,12 @@ final class TelemetryStore {
             banner = "Xe trước đang phanh"
         } else if let cam = snap.nearbyCameraMeters, cam <= 500 {
             banner = snap.nearbyCameraIsRedLight ? "Cam đèn đỏ \(cam)m" : "Camera \(cam)m"
+        } else if let minSpd = snap.minSpeedLimitKmh, v > 0 && v < minSpd {
+            banner = "Dưới tối thiểu \(minSpd) km/h"
+        } else if let board = snap.detectedGantryBoards.first {
+            banner = board.title
+        } else if snap.navTurnDirection != 0, let d = snap.navTurnDistanceMeters, d <= 300 {
+            banner = (snap.navTurnDirection < 0 ? "Rẽ trái " : "Rẽ phải ") + "\(d)m"
         }
         return LaneSpeedAttributes.ContentState(
             speedKmh: snap.speedKmh,
@@ -429,12 +439,27 @@ final class TelemetryStore {
 }
 
 
+enum EgoVehicleBodyStyle: Equatable {
+    case sedan
+    case suv
+    case pickup
+    case motorbike
+}
+
 enum VehiclePreset: String, CaseIterable {
     case hondaCityRS = "Honda City RS"
     case mazdaCX8Deluxe = "Mazda CX-8 Deluxe"
     case fordRangerXLS = "Ford Ranger XLS"
     case hondaCivicRS = "Honda Civic RS"
     case custom = "Tự nhập"
+
+    var bodyStyle: EgoVehicleBodyStyle {
+        switch self {
+        case .mazdaCX8Deluxe: return .suv
+        case .fordRangerXLS: return .pickup
+        case .hondaCityRS, .hondaCivicRS, .custom: return .sedan
+        }
+    }
 
     var defaultCameraToBumperM: Double {
         switch self {

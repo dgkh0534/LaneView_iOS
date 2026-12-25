@@ -836,6 +836,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var lastSpokenSignLimit: Int? = nil
     private var lastSpokenMinSpeedLimit: Int? = nil
     private var lastSpokenSignText: String? = nil
+    private var lastSpokenGantryKey: String? = nil
+    private var lastSpokenGantryTime: Date = .distantPast
 
     private let validVnLimits: Set<Int> = [20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
     private let validVnMinLimits: Set<Int> = [50, 60, 70, 80, 90]
@@ -1069,6 +1071,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 self.visualLaneHits = 0
                 self.activeGantryBoards.removeAll()
                 self.lastGantryBoardTime = .distantPast
+                self.lastSpokenGantryKey = nil
+                self.lastSpokenGantryTime = .distantPast
                 self.depthFuser.reset()
                 self.smoothedCenterWidth = 0
                 self.prevCenterWidth = 0
@@ -1986,6 +1990,19 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         } else if let alert = signAlert, alert != lastSpokenSignText, (signCategory == 2 || alert.contains("Khu đông dân cư") || alert.contains("Hết")) {
             lastSpokenSignText = alert
             tryEmitVoice(key: "sign_\(alert)", text: "Phía trước \(alert)", priority: 1, cooldown: 14.0)
+        } else if !activeGantryBoards.isEmpty {
+            let actionableKeys = ["LỐI RA", "LOI RA", "EXIT", "TRẠM", "TRAM", "ETC", "CAO TỐC", "CAO TOC", "RẼ TRÁI", "RẼ PHẢI", "QUAY ĐẦU", "CẦU", "HẦM"]
+            if let board = activeGantryBoards.first(where: { b in
+                let up = b.title.uppercased()
+                return actionableKeys.contains { up.contains($0) }
+            }) {
+                let gKey = "gantry_\(board.title.uppercased())"
+                if gKey != lastSpokenGantryKey || nowDate.timeIntervalSince(lastSpokenGantryTime) >= 25.0 {
+                    lastSpokenGantryKey = gKey
+                    lastSpokenGantryTime = nowDate
+                    tryEmitVoice(key: gKey, text: "Phía trước, \(board.title)", priority: 2, cooldown: 25.0)
+                }
+            }
         }
 
         var emitCueId: Int? = nil

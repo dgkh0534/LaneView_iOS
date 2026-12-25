@@ -145,6 +145,12 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private let gofaCameraBadge = UIView()
     private let gofaCameraDistLabel = UILabel()
     private let gofaCameraSubLabel = UILabel()
+    private let gofaCameraProgressTrack = UIView()
+    private let gofaCameraProgressFill = UIView()
+    private var gofaCameraProgressWidthConstraint: NSLayoutConstraint?
+    private var camZoneSpeedSum: Double = 0
+    private var camZoneSpeedSamples: Int = 0
+    private let drawerAntiGlareSwitch = UISwitch()
     private let roadNamePill = UIVisualEffectView()
     private let roadNameLabel = UILabel()
     private let roadNameIcon = UIImageView()
@@ -669,6 +675,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
         gofaCameraBadge.addSubview(camIconBg)
         gofaCameraBadge.addSubview(camTextCol)
+        gofaCameraProgressTrack.translatesAutoresizingMaskIntoConstraints = false
+        gofaCameraProgressTrack.backgroundColor = UIColor.white.withAlphaComponent(0.18)
+        gofaCameraProgressTrack.layer.cornerRadius = 1.5
+        gofaCameraProgressTrack.clipsToBounds = true
+        gofaCameraProgressFill.translatesAutoresizingMaskIntoConstraints = false
+        gofaCameraProgressFill.backgroundColor = AppTheme.accentRed
+        gofaCameraProgressFill.layer.cornerRadius = 1.5
+        gofaCameraProgressTrack.addSubview(gofaCameraProgressFill)
+        gofaCameraBadge.addSubview(gofaCameraProgressTrack)
         view.addSubview(gofaCameraBadge)
 
         let cbNormalTop = gofaCameraBadge.topAnchor.constraint(equalTo: menuBtn.bottomAnchor, constant: 10)
@@ -722,8 +737,20 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             camIcon.centerYAnchor.constraint(equalTo: camIconBg.centerYAnchor),
             camTextCol.leadingAnchor.constraint(equalTo: camIconBg.trailingAnchor, constant: 8),
             camTextCol.trailingAnchor.constraint(equalTo: gofaCameraBadge.trailingAnchor, constant: -12),
-            camTextCol.centerYAnchor.constraint(equalTo: gofaCameraBadge.centerYAnchor)
+            camTextCol.centerYAnchor.constraint(equalTo: gofaCameraBadge.centerYAnchor, constant: -2),
+
+            gofaCameraProgressTrack.leadingAnchor.constraint(equalTo: gofaCameraBadge.leadingAnchor, constant: 10),
+            gofaCameraProgressTrack.trailingAnchor.constraint(equalTo: gofaCameraBadge.trailingAnchor, constant: -10),
+            gofaCameraProgressTrack.bottomAnchor.constraint(equalTo: gofaCameraBadge.bottomAnchor, constant: -4),
+            gofaCameraProgressTrack.heightAnchor.constraint(equalToConstant: 3),
+
+            gofaCameraProgressFill.leadingAnchor.constraint(equalTo: gofaCameraProgressTrack.leadingAnchor),
+            gofaCameraProgressFill.topAnchor.constraint(equalTo: gofaCameraProgressTrack.topAnchor),
+            gofaCameraProgressFill.bottomAnchor.constraint(equalTo: gofaCameraProgressTrack.bottomAnchor)
         ])
+        let pWidth = gofaCameraProgressFill.widthAnchor.constraint(equalTo: gofaCameraProgressTrack.widthAnchor, multiplier: 0.25)
+        pWidth.isActive = true
+        gofaCameraProgressWidthConstraint = pWidth
 
         // Compact AI Camera PiP Preview (top-left dynamically below Menu / Guidance / Camera Badge, tap to toggle size)
         aiCameraPip.translatesAutoresizingMaskIntoConstraints = false
@@ -1087,6 +1114,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         }
         turnRoadLabel.text = localizeNavigationTextToVietnamese(instructions)
         rebuildLaneArrows(for: parsed.intent, isMoto: isMoto)
+        publishNavTurnTelemetry(intent: parsed.intent, distM: distM, instruction: instructions)
 
         laneGuidanceCard.isHidden = false
         updatePipPositionForGuidance()
@@ -1783,6 +1811,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let aiRow = makeSwitchRow(title: "AI Camera (Xe & Biển báo)", sw: drawerAiSwitch, tint: AppTheme.accentGreen, isOn: false, action: #selector(toggleAiCamera))
         let autoZoomRow = makeSwitchRow(title: "Tự động Zoom cao tốc (16 Pro)", sw: drawerAutoZoomSwitch, tint: AppTheme.accentGreen, isOn: AppTheme.autoOpticalZoom, action: #selector(toggleAutoOpticalZoom))
         let coolModeRow = makeSwitchRow(title: "Chế độ mát máy (Giảm nóng)", sw: drawerCoolModeSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.coolThermalMode, action: #selector(toggleCoolThermalMode))
+        let antiGlareRow = makeSwitchRow(title: "Dịu mắt ban đêm / hầm", sw: drawerAntiGlareSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.nightAntiGlareDimming, action: #selector(toggleNightAntiGlare))
         let laneMarkRow = makeSwitchRow(title: "SuperMap HD (Làn & Mũi tên)", sw: drawerLaneMarkingsSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showLaneMarkings, action: #selector(toggleLaneMarkingsOverlay))
         let poisRow = makeSwitchRow(title: "Địa điểm bản đồ (POI)", sw: drawerPoisSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showDrivingPOIs, action: #selector(toggleDrivingPois))
         let trafficRow = makeSwitchRow(title: "Mật độ giao thông Apple", sw: drawerTrafficSwitch, tint: AppTheme.accentCyan, isOn: AppTheme.showTraffic, action: #selector(toggleTrafficOverlay))
@@ -1913,7 +1942,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         savedPlacesBtn.contentHorizontalAlignment = .leading
         savedPlacesBtn.addTarget(self, action: #selector(openSavedPlacesFromMenu), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [brandHeaderRow, drawerGpsLabel, tripCard, savedPlacesBtn, themeTitle, drawerThemeControl, camDistTitle, drawerCamDistControl, vehicleTitle, drawerVehicleBtn, tollsRow, highwaysRow, aiRow, autoZoomRow, coolModeRow, drawerDashcamBtn, laneMarkRow, poisRow, trafficRow, liveRow, adasMenuBtn])
+        let stack = UIStackView(arrangedSubviews: [brandHeaderRow, drawerGpsLabel, tripCard, savedPlacesBtn, themeTitle, drawerThemeControl, camDistTitle, drawerCamDistControl, vehicleTitle, drawerVehicleBtn, tollsRow, highwaysRow, aiRow, autoZoomRow, coolModeRow, antiGlareRow, drawerDashcamBtn, laneMarkRow, poisRow, trafficRow, liveRow, adasMenuBtn])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
         stack.spacing = 12
@@ -2081,29 +2110,61 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             })
         }
 
-        // Update GOFA Camera Countdown Badge (show when OSM speed or red-light camera within 500m)
+        // Update GOFA Camera Countdown Badge + Progress Bar + Section Average Speed
         let camThresholdM = AppTheme.cameraAlertMeters
-        if let camDist = snap.nearbyCameraMeters, camDist <= camThresholdM, !isAdasMode {
-            gofaCameraDistLabel.text = "\(camDist)m"
-            if snap.nearbyCameraIsRedLight {
-                gofaCameraSubLabel.text = camDist <= 150 ? "Đèn đỏ ngay trước!" : "Camera đèn đỏ"
-                gofaCameraBadge.layer.borderColor = UIColor(red: 249/255, green: 115/255, blue: 22/255, alpha: 1).cgColor
-            } else {
-                gofaCameraSubLabel.text = camDist <= 150 ? "Camera ngay trước!" : "Camera tốc độ"
-                gofaCameraBadge.layer.borderColor = AppTheme.accentRed.cgColor
+        if let camDist = snap.nearbyCameraMeters, camDist <= camThresholdM {
+            if speed >= 15 {
+                camZoneSpeedSum += Double(speed)
+                camZoneSpeedSamples += 1
             }
-            if gofaCameraBadge.isHidden {
-                gofaCameraBadge.isHidden = false
-                updatePipPositionForGuidance(animated: true)
-                UIView.animate(withDuration: 0.22) {
-                    self.gofaCameraBadge.alpha = 1
+            let sectionAvg = camZoneSpeedSamples > 0 ? Int((camZoneSpeedSum / Double(camZoneSpeedSamples)).rounded()) : nil
+            if snap.sectionAverageSpeedKmh != sectionAvg {
+                TelemetryStore.shared.update { $0.sectionAverageSpeedKmh = sectionAvg }
+            }
+            if !isAdasMode {
+                let frac = max(0.08, min(1.0, 1.0 - Double(camDist) / Double(max(1, camThresholdM))))
+                if let oldW = gofaCameraProgressWidthConstraint {
+                    oldW.isActive = false
+                }
+                let nw = gofaCameraProgressFill.widthAnchor.constraint(equalTo: gofaCameraProgressTrack.widthAnchor, multiplier: CGFloat(frac))
+                nw.isActive = true
+                gofaCameraProgressWidthConstraint = nw
+
+                let fillColor: UIColor = camDist <= 150
+                    ? AppTheme.accentRed
+                    : (snap.nearbyCameraIsRedLight ? UIColor(red: 249/255, green: 115/255, blue: 22/255, alpha: 1) : AppTheme.accentCyan)
+                gofaCameraProgressFill.backgroundColor = fillColor
+                gofaCameraBadge.layer.borderColor = fillColor.cgColor
+
+                gofaCameraDistLabel.text = "\(camDist)m"
+                let baseSub = snap.nearbyCameraIsRedLight
+                    ? (camDist <= 150 ? "Đèn đỏ gần!" : "Cam đèn đỏ")
+                    : (camDist <= 150 ? "Camera gần!" : "Cam tốc độ")
+                gofaCameraSubLabel.text = sectionAvg.map { "\(baseSub) • TB \($0)" } ?? baseSub
+                if gofaCameraBadge.isHidden {
+                    gofaCameraBadge.isHidden = false
+                    updatePipPositionForGuidance(animated: true)
+                    UIView.animate(withDuration: 0.22) {
+                        self.gofaCameraBadge.alpha = 1
+                    }
                 }
             }
-        } else if !gofaCameraBadge.isHidden {
-            gofaCameraBadge.isHidden = true
-            gofaCameraBadge.alpha = 0
-            updatePipPositionForGuidance(animated: true)
+        } else {
+            if camZoneSpeedSamples > 0 {
+                camZoneSpeedSum = 0
+                camZoneSpeedSamples = 0
+            }
+            if snap.sectionAverageSpeedKmh != nil {
+                TelemetryStore.shared.update { $0.sectionAverageSpeedKmh = nil }
+            }
+            if !gofaCameraBadge.isHidden {
+                gofaCameraBadge.isHidden = true
+                gofaCameraBadge.alpha = 0
+                updatePipPositionForGuidance(animated: true)
+            }
         }
+
+        syncMiniMapNightAppearance(snap: snap)
 
         if snap.speedLimitFromSign, let st = snap.lastSignTime, st != lastAnnouncedSignTime {
             lastAnnouncedSignTime = st
@@ -2382,6 +2443,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         if isAdasMode {
             syncMiniMapTopConstraint()
             syncMiniMapRouteOverlay()
+            syncMiniMapNightAppearance(snap: TelemetryStore.shared.snapshot)
             miniMapContainer.isHidden = isHudMirrorMode
             if let loc = TelemetryStore.shared.snapshot.currentLocation {
                 updateMiniMapCamera(location: loc, headingDeg: TelemetryStore.shared.snapshot.courseDeg, force: true)
@@ -3387,9 +3449,56 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         speakVietnamese("Bắt đầu dẫn đường. \(firstInstr)")
     }
 
+    @objc private func toggleNightAntiGlare() {
+        AppTheme.nightAntiGlareDimming = drawerAntiGlareSwitch.isOn
+        syncMiniMapNightAppearance(snap: TelemetryStore.shared.snapshot)
+        adasRoadView.setNeedsDisplay()
+    }
+
+    private func syncMiniMapNightAppearance(snap: TelemetrySnapshot) {
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: Date())
+        let mins = (comps.hour ?? 12) * 60 + (comps.minute ?? 0)
+        let isNightClock = (mins >= 17 * 60 + 45) || (mins < 6 * 60)
+        let isDarkNow = isNightClock || (traitCollection.userInterfaceStyle == .dark) || snap.isNightVisionActive
+        miniMapView.overrideUserInterfaceStyle = isDarkNow ? .dark : .light
+        if isDarkNow {
+            miniMapContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.32).cgColor
+            if isAdasMode && !isHudMirrorMode {
+                miniMapContainer.alpha = AppTheme.nightAntiGlareDimming ? 0.84 : 1.0
+            }
+        } else {
+            miniMapContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.75).cgColor
+            if isAdasMode && !isHudMirrorMode {
+                miniMapContainer.alpha = 1.0
+            }
+        }
+    }
+
+    private func publishNavTurnTelemetry(intent: TurnIntent, distM: Int, instruction: String) {
+        let dir: Int
+        switch intent {
+        case .left, .uTurn: dir = -1
+        case .right: dir = 1
+        case .straight: dir = 0
+        }
+        let cur = TelemetryStore.shared.snapshot
+        if cur.navTurnDirection != dir || cur.navTurnDistanceMeters != distM || cur.navTurnInstruction != instruction {
+            TelemetryStore.shared.update { snap in
+                snap.navTurnDirection = dir
+                snap.navTurnDistanceMeters = distM
+                snap.navTurnInstruction = instruction
+            }
+        }
+    }
+
     private func stopInAppNavigation(announce: Bool) {
         if !isNavigating { return }
         isNavigating = false
+        TelemetryStore.shared.update { snap in
+            snap.navTurnDirection = 0
+            snap.navTurnDistanceMeters = nil
+            snap.navTurnInstruction = nil
+        }
         speechSynthesizer.stopSpeaking(at: .immediate)
         laneGuidanceCard.isHidden = true
         nextTurnStrip.isHidden = true
@@ -3500,6 +3609,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         turnDistLabel.text = distM >= 1000 ? String(format: "%.1f km", Double(distM) / 1000.0) : "\(distM) m"
         turnRoadLabel.text = localizeNavigationTextToVietnamese(instructions)
         rebuildLaneArrows(for: parsed.intent, isMoto: currentNavMode == .motorbike)
+        publishNavTurnTelemetry(intent: parsed.intent, distM: distM, instruction: instructions)
 
         if let next = nextInstructions, !next.isEmpty {
             let nextSym = maneuverSymbolName(for: next)

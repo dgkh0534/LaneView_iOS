@@ -30,20 +30,94 @@ final class OsmRoadDataEngine {
         var cameras: [OsmCameraNode]
     }
 
+    private struct CachedSuperMapTile: Codable {
+        let key: String
+        var updatedAt: Date
+        let roads: [OsmRoadGeometry]
+        let features: [OsmSuperMapFeature]
+    }
+
+    private struct CachedSuperMapStore: Codable {
+        var tiles: [String: CachedSuperMapTile]
+    }
+
     private var cachedCameras: [OsmCameraNode] = []
+    private var superMapTiles: [String: CachedSuperMapTile] = [:]
     private let cacheLock = NSLock()
+    private let cacheWriteQueue = DispatchQueue(label: "vn.laneview.osm.cache", qos: .utility)
     private var cacheFileURL: URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("laneview_osm_cameras_v1.json")
+    }
+    private var superMapCacheURL: URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("laneview_supermap_tiles_v1.json")
     }
 
     private init() {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 14
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/1.7.3 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/3.3.0 (iOS)"]
         session = URLSession(configuration: cfg)
         loadCameraCache()
+        loadSuperMapTileCache()
+    }
+
+    private func tileKey(for coord: CLLocationCoordinate2D) -> String {
+        let latBin = Int((coord.latitude * 200.0).rounded())
+        let lonBin = Int((coord.longitude * 200.0).rounded())
+        return "\(latBin)_\(lonBin)"
+    }
+
+    private func loadSuperMapTileCache() {
+        guard let url = superMapCacheURL,
+              let data = try? Data(contentsOf: url),
+              let store = try? JSONDecoder().decode(CachedSuperMapStore.self, from: data) else { return }
+        let now = Date()
+        let fresh = store.tiles.filter { now.timeIntervalSince($0.value.updatedAt) <= 7 * 24 * 3600 }
+        cacheLock.lock()
+        superMapTiles = fresh
+        cacheLock.unlock()
+    }
+
+    @discardableResult
+    private func applyCachedSuperMapTileIfAvailable(around coord: CLLocationCoordinate2D) -> Bool {
+        let key = tileKey(for: coord)
+        cacheLock.lock()
+        let tile = superMapTiles[key]
+        cacheLock.unlock()
+        guard let hit = tile, !hit.roads.isEmpty else { return false }
+        let cur = TelemetryStore.shared.snapshot
+        if cur.osmRoadGeometries.first?.id != hit.roads.first?.id || cur.osmRoadGeometries.isEmpty {
+            TelemetryStore.shared.update { snap in
+                snap.osmDataReady = true
+                snap.osmRoadGeometries = hit.roads
+                snap.osmSuperMapFeatures = hit.features
+            }
+        }
+        return true
+    }
+
+    private func persistSuperMapTile(for coord: CLLocationCoordinate2D, roads: [OsmRoadGeometry], features: [OsmSuperMapFeature]) {
+        guard !roads.isEmpty else { return }
+        let key = tileKey(for: coord)
+        cacheLock.lock()
+        superMapTiles[key] = CachedSuperMapTile(key: key, updatedAt: Date(), roads: roads, features: features)
+        if superMapTiles.count > 48 {
+            let sortedKeys = superMapTiles.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(48).map { $0.key }
+            let keep = Set(sortedKeys)
+            superMapTiles = superMapTiles.filter { keep.contains($0.key) }
+        }
+        let snapshot = CachedSuperMapStore(tiles: superMapTiles)
+        cacheLock.unlock()
+
+        guard let url = superMapCacheURL else { return }
+        cacheWriteQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
     }
 
     private func loadCameraCache() {
@@ -76,6 +150,7 @@ final class OsmRoadDataEngine {
 
     func updateIfNeeded(for location: CLLocation) {
         updateNearbyCameraDistance(from: location)
+        applyCachedSuperMapTileIfAvailable(around: location.coordinate)
 
         // Reject noisy fixes (> 26m) for road snapping so we never snap onto a parallel highway
         if location.horizontalAccuracy < 0 || location.horizontalAccuracy > 26.0 {
@@ -110,6 +185,7 @@ final class OsmRoadDataEngine {
     /// Does NOT overwrite the vehicle's GPS-snapped speed limit or road name.
     func fetchViewportRoadsIfNeeded(around center: CLLocationCoordinate2D, cameraDistanceM: Double) {
         guard cameraDistanceM <= 2600 else { return }
+        applyCachedSuperMapTileIfAvailable(around: center)
         let now = Date()
         let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
         stateLock.lock()
@@ -475,6 +551,7 @@ final class OsmRoadDataEngine {
             return a.id < b.id
         }
         let orderedFeatures = superMapFeaturesById.values.sorted { $0.1 < $1.1 }.prefix(80).map { $0.0 }
+        persistSuperMapTile(for: centerCoord, roads: orderedGeoms, features: orderedFeatures)
 
         TelemetryStore.shared.update { snap in
             snap.osmDataReady = true

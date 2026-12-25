@@ -74,6 +74,17 @@ final class SpeedWidgetView: UIView {
         } else if let cam = snap.nearbyCameraMeters, cam <= 500 {
             alertBanner = snap.nearbyCameraIsRedLight ? "Camera đèn đỏ • \(cam)m" : "Camera tốc độ • \(cam)m"
             alertColor = UIColor(red: 249/255, green: 115/255, blue: 22/255, alpha: 1)
+        } else if let minSpd = snap.minSpeedLimitKmh, let cur = activeSpeedKmh, cur > 0 && cur < minSpd {
+            alertBanner = "Dưới tốc độ tối thiểu \(minSpd) km/h"
+            alertColor = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
+        } else if let board = snap.detectedGantryBoards.first {
+            alertBanner = board.isExpresswayGreen ? "Cao tốc: \(board.title)" : "Chỉ dẫn: \(board.title)"
+            alertColor = board.isExpresswayGreen
+                ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+                : UIColor(red: 14/255, green: 165/255, blue: 233/255, alpha: 1)
+        } else if snap.navTurnDirection != 0, let d = snap.navTurnDistanceMeters, d <= 300 {
+            alertBanner = (snap.navTurnDirection < 0 ? "Rẽ trái • " : "Rẽ phải • ") + "\(d)m"
+            alertColor = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
         }
 
         ctx.saveGState()
@@ -106,7 +117,7 @@ final class SpeedWidgetView: UIView {
         let speedStr = activeSpeedKmh.map { "\($0)" } ?? "—"
         let speedMuted = (activeSpeedKmh == nil || activeSpeedKmh == 0)
         let distValueStr = minSafeM.map { "\($0) m" } ?? "—"
-        let distTitle = "Khoảng cách tối thiểu"
+        let distTitle = snap.sectionAverageSpeedKmh.map { "TB đoạn: \($0) km/h" } ?? "Khoảng cách tối thiểu"
 
         let speedColor: UIColor = (isOverspeed || isCriticalAlert)
             ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)

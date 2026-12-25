@@ -576,7 +576,20 @@ final class AdasRoadView: UIView {
             )
         }
 
-        // 5. 3D Outer Road Shoulder Curbs + Solid Edge Lines (curved) + LDW Departure Glow
+        // 5. 3D Navigation Target Lane Highlight + Curved 3D Turn Arrow (when approaching turn <= 250m)
+        if snap.navTurnDirection != 0, let turnDist = snap.navTurnDistanceMeters, turnDist <= 250 {
+            draw3DNavigationGuidance(
+                ctx: ctx,
+                horizonY: horizonY,
+                roadSpanY: roadSpanY,
+                laneCount: laneCount,
+                egoLaneIndex: egoLaneIndex,
+                direction: snap.navTurnDirection,
+                laneX: laneX
+            )
+        }
+
+        // 5B. 3D Outer Road Shoulder Curbs + Solid Edge Lines (curved) + LDW Departure Glow
         ctx.saveGState()
         let curbColor = isDark
             ? UIColor(red: 36/255, green: 47/255, blue: 66/255, alpha: 0.85)
@@ -1025,8 +1038,16 @@ final class AdasRoadView: UIView {
             leadSkyInfo = (marker.meters, lineColor, snap.leadTtcSeconds, marker.alpha)
         }
 
-        // 10. Studio 3D Ego Sedan Sprite (Ambient underbody aura + true aspect ratio, compact inside lane)
+        // 10. Studio 3D Ego Vehicle (matches selected Sedan / SUV / Pickup / Motorbike + auto turn signals)
+        let egoStyle: EgoVehicleBodyStyle = isMotorbike ? .motorbike : VehicleProfileStore.shared.selectedPreset.bodyStyle
         let egoRect = CGRect(x: egoCenterX - egoW * 0.5, y: egoY - egoH * 0.5, width: egoW, height: egoH)
+        if AppTheme.nightAntiGlareDimming && isNightGlow && !isHudMirrorMode {
+            ctx.saveGState()
+            let veilAlpha: CGFloat = snap.isNightVisionActive ? 0.22 : 0.12
+            ctx.setFillColor(UIColor(red: 4/255, green: 8/255, blue: 18/255, alpha: veilAlpha).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: horizonY + roadSpanY * 0.16))
+            ctx.restoreGState()
+        }
         if !isHudMirrorMode {
             ctx.saveGState()
             let isBrkAura = displayEgoBrakeGlow > 0.10
@@ -1050,21 +1071,43 @@ final class AdasRoadView: UIView {
         ctx.fillEllipse(in: CGRect(x: egoRect.minX + egoW * 0.12, y: egoRect.maxY - egoH * 0.14, width: egoW * 0.76, height: egoH * 0.16))
         ctx.restoreGState()
 
-        if let egoImg = egoCarImage {
-            ctx.saveGState()
-            ctx.translateBy(x: egoRect.midX, y: egoRect.midY)
-            ctx.rotate(by: displayCurvature * 0.04)
-            let localEgoRect = CGRect(x: -egoW * 0.5, y: -egoH * 0.5, width: egoW, height: egoH)
-            egoImg.draw(in: localEgoRect)
-            drawEgoRearLights(
-                ctx: ctx,
-                localRect: localEgoRect,
-                nightAlpha: max(isNightGlow ? 0.55 : 0.0, displayLowBeamAlpha * 0.72),
-                brakeGlow: displayEgoBrakeGlow,
-                isHardBraking: snap.egoHardBraking
-            )
-            ctx.restoreGState()
+        ctx.saveGState()
+        ctx.translateBy(x: egoRect.midX, y: egoRect.midY)
+        ctx.rotate(by: displayCurvature * 0.03)
+        let localEgoRect: CGRect
+        switch egoStyle {
+        case .sedan:
+            localEgoRect = CGRect(x: -egoW * 0.5, y: -egoH * 0.5, width: egoW, height: egoH)
+            if let egoImg = egoCarImage {
+                egoImg.draw(in: localEgoRect)
+            }
+        case .suv:
+            let suvW = egoW * 1.06
+            let suvH = egoH * 1.04
+            localEgoRect = CGRect(x: -suvW * 0.5, y: -suvH * 0.5, width: suvW, height: suvH)
+            draw3DEgoSUV(ctx: ctx, rect: localEgoRect)
+        case .pickup:
+            let pkW = egoW * 1.08
+            let pkH = egoH * 1.12
+            localEgoRect = CGRect(x: -pkW * 0.5, y: -pkH * 0.5, width: pkW, height: pkH)
+            draw3DEgoPickup(ctx: ctx, rect: localEgoRect)
+        case .motorbike:
+            let mbW = max(24, egoW * 0.48)
+            let mbH = mbW * 1.50
+            localEgoRect = CGRect(x: -mbW * 0.5, y: -mbH * 0.5, width: mbW, height: mbH)
+            draw3DEgoMotorbike(ctx: ctx, rect: localEgoRect)
         }
+        drawEgoRearLights(
+            ctx: ctx,
+            localRect: localEgoRect,
+            nightAlpha: max(isNightGlow ? 0.55 : 0.0, displayLowBeamAlpha * 0.72),
+            brakeGlow: displayEgoBrakeGlow,
+            isHardBraking: snap.egoHardBraking
+        )
+        if snap.navTurnDirection != 0, let d = snap.navTurnDistanceMeters, d <= 220 {
+            drawEgoTurnSignals(ctx: ctx, localRect: localEgoRect, direction: snap.navTurnDirection)
+        }
+        ctx.restoreGState()
 
         // 10B. 3D Overhead Traffic Light Gantry & Highway Directional Gantry (Giá long môn)
         let hasGantryBoards = snap.aiCameraActive && !snap.detectedGantryBoards.isEmpty
@@ -1326,6 +1369,161 @@ final class AdasRoadView: UIView {
             ctx.strokePath()
         }
         ctx.restoreGState()
+    }
+
+    /// 3D In-Lane Navigation Highlight & Curved Turn Arrow painted on ADAS 3D road when approaching maneuver (<= 250m)
+    private func draw3DNavigationGuidance(
+        ctx: CGContext,
+        horizonY: CGFloat,
+        roadSpanY: CGFloat,
+        laneCount: Int,
+        egoLaneIndex: Int,
+        direction: Int,
+        laneX: (CGFloat, CGFloat) -> CGFloat
+    ) {
+        let targetLane = direction < 0 ? 0 : (laneCount - 1)
+        let pulse = 0.20 + 0.12 * (0.5 + 0.5 * sin(ambientPhase * 3.8))
+        let navColor = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: pulse)
+
+        // Pulsing emerald-cyan target lane ribbon
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: laneX(CGFloat(targetLane) + 0.06, 0.08), y: horizonY + roadSpanY * 0.08))
+        path.addLine(to: CGPoint(x: laneX(CGFloat(targetLane + 1) - 0.06, 0.08), y: horizonY + roadSpanY * 0.08))
+        path.addLine(to: CGPoint(x: laneX(CGFloat(targetLane + 1) - 0.06, 0.85), y: horizonY + roadSpanY * 0.85))
+        path.addLine(to: CGPoint(x: laneX(CGFloat(targetLane) + 0.06, 0.85), y: horizonY + roadSpanY * 0.85))
+        path.close()
+        ctx.saveGState()
+        ctx.setFillColor(navColor.cgColor)
+        ctx.addPath(path.cgPath)
+        ctx.fillPath()
+
+        // Bold glowing curved 3D turn arrow bending from ego lane into exit/turn direction
+        let startT: CGFloat = 0.54
+        let midT: CGFloat = 0.34
+        let dirSign: CGFloat = direction < 0 ? -1.0 : 1.0
+        let sx = laneX(CGFloat(egoLaneIndex) + 0.5, startT)
+        let sy = horizonY + roadSpanY * startT
+        let mx = laneX(CGFloat(egoLaneIndex) + 0.5, midT)
+        let my = horizonY + roadSpanY * midT
+        let ex = mx + dirSign * 44.0
+        let ey = my - 10.0
+
+        ctx.setStrokeColor(UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.90).cgColor)
+        ctx.setLineWidth(7.0)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.move(to: CGPoint(x: sx, y: sy))
+        ctx.addQuadCurve(to: CGPoint(x: ex, y: ey), control: CGPoint(x: mx, y: my - 4))
+        ctx.strokePath()
+
+        // Arrowhead
+        ctx.setFillColor(UIColor(red: 52/255, green: 211/255, blue: 153/255, alpha: 0.98).cgColor)
+        let tip = CGPoint(x: ex + dirSign * 14, y: ey - 2)
+        let wing1 = CGPoint(x: ex - dirSign * 4, y: ey - 13)
+        let wing2 = CGPoint(x: ex - dirSign * 2, y: ey + 11)
+        ctx.beginPath()
+        ctx.move(to: tip)
+        ctx.addLine(to: wing1)
+        ctx.addLine(to: wing2)
+        ctx.closePath()
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    /// Auto 2Hz blinking amber turn signal LED blooms on Ego Car when approaching a turn (<= 220m)
+    private func drawEgoTurnSignals(ctx: CGContext, localRect: CGRect, direction: Int) {
+        let blinkOn = sin(ambientPhase * 7.5) > 0
+        guard blinkOn else { return }
+        let sideX: CGFloat = direction < 0 ? (localRect.minX + localRect.width * 0.14) : (localRect.maxX - localRect.width * 0.14)
+        let rearPt = CGPoint(x: sideX, y: localRect.minY + localRect.height * 0.72)
+        let frontPt = CGPoint(x: sideX, y: localRect.minY + localRect.height * 0.14)
+        let cols: [CGColor] = [
+            UIColor(red: 253/255, green: 224/255, blue: 71/255, alpha: 0.98).cgColor,
+            UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.55).cgColor,
+            UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.0).cgColor
+        ]
+        guard let g = CGGradient(colorsSpace: rgbColorSpace, colors: cols as CFArray, locations: [0, 0.42, 1]) else { return }
+        ctx.saveGState()
+        ctx.setBlendMode(.screen)
+        let r = max(10, localRect.width * 0.22)
+        ctx.drawRadialGradient(g, startCenter: rearPt, startRadius: 1, endCenter: rearPt, endRadius: r, options: [])
+        ctx.drawRadialGradient(g, startCenter: frontPt, startRadius: 1, endCenter: frontPt, endRadius: r * 0.75, options: [])
+        ctx.restoreGState()
+    }
+
+    /// Studio pearl-white elevated SUV 3D Ego model (Mazda CX-8 style)
+    private func draw3DEgoSUV(ctx: CGContext, rect: CGRect) {
+        let w = rect.width, h = rect.height
+        ctx.saveGState()
+        // Tires
+        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.04, y: rect.maxY - h * 0.28, width: w * 0.16, height: h * 0.24), cornerRadius: 3).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.20, y: rect.maxY - h * 0.28, width: w * 0.16, height: h * 0.24), cornerRadius: 3).cgPath)
+        ctx.fillPath()
+        // Wide pearl SUV body
+        ctx.setFillColor(UIColor(red: 241/255, green: 245/255, blue: 249/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.05, y: rect.minY + h * 0.05, width: w * 0.90, height: h * 0.85), cornerRadius: w * 0.19).cgPath)
+        ctx.fillPath()
+        // Rear glass + elevated roof + dual roof rails
+        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.92).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.15, y: rect.minY + h * 0.36, width: w * 0.70, height: h * 0.22), cornerRadius: 5).cgPath)
+        ctx.fillPath()
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.16, y: rect.minY + h * 0.12, width: w * 0.68, height: h * 0.32), cornerRadius: 7).cgPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.85).cgColor)
+        ctx.setLineWidth(2.0)
+        ctx.move(to: CGPoint(x: rect.minX + w * 0.22, y: rect.minY + h * 0.14))
+        ctx.addLine(to: CGPoint(x: rect.minX + w * 0.22, y: rect.minY + h * 0.42))
+        ctx.move(to: CGPoint(x: rect.maxX - w * 0.22, y: rect.minY + h * 0.14))
+        ctx.addLine(to: CGPoint(x: rect.maxX - w * 0.22, y: rect.minY + h * 0.42))
+        ctx.strokePath()
+        // LED rear lightbar
+        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.92).cgColor)
+        ctx.fill(CGRect(x: rect.minX + w * 0.14, y: rect.minY + h * 0.70, width: w * 0.72, height: max(3, h * 0.05)))
+        ctx.restoreGState()
+    }
+
+    /// Studio pearl-white/titanium Pickup 3D Ego model (Ford Ranger XLS style)
+    private func draw3DEgoPickup(ctx: CGContext, rect: CGRect) {
+        let w = rect.width, h = rect.height
+        ctx.saveGState()
+        // Muscular tires
+        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.02, y: rect.maxY - h * 0.26, width: w * 0.18, height: h * 0.22), cornerRadius: 3).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.20, y: rect.maxY - h * 0.26, width: w * 0.18, height: h * 0.22), cornerRadius: 3).cgPath)
+        ctx.fillPath()
+        // Body shell
+        ctx.setFillColor(UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.06, y: rect.minY + h * 0.04, width: w * 0.88, height: h * 0.88), cornerRadius: w * 0.14).cgPath)
+        ctx.fillPath()
+        // Cab roof + rear cab window
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.13, y: rect.minY + h * 0.12, width: w * 0.74, height: h * 0.26), cornerRadius: 6).cgPath)
+        ctx.fillPath()
+        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.92).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.16, y: rect.minY + h * 0.36, width: w * 0.68, height: h * 0.08), cornerRadius: 2).cgPath)
+        ctx.fillPath()
+        // Dark open cargo bed + metallic sport bar
+        let bed = CGRect(x: rect.minX + w * 0.13, y: rect.minY + h * 0.46, width: w * 0.74, height: h * 0.32)
+        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.95).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: bed, cornerRadius: 3).cgPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.95).cgColor)
+        ctx.setLineWidth(2.4)
+        ctx.move(to: CGPoint(x: bed.minX + 3, y: bed.minY + 4))
+        ctx.addLine(to: CGPoint(x: bed.maxX - 3, y: bed.minY + 4))
+        ctx.strokePath()
+        // Vertical Ranger taillights
+        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.95).cgColor)
+        ctx.fill(CGRect(x: rect.minX + w * 0.09, y: rect.minY + h * 0.64, width: w * 0.10, height: h * 0.16))
+        ctx.fill(CGRect(x: rect.maxX - w * 0.19, y: rect.minY + h * 0.64, width: w * 0.10, height: h * 0.16))
+        ctx.restoreGState()
+    }
+
+    /// Crisp 3D white-and-cyan sport motorbike/scooter Ego model
+    private func draw3DEgoMotorbike(ctx: CGContext, rect: CGRect) {
+        draw3DMotorbike(ctx: ctx, rect: rect, isBicycle: false)
     }
 
     /// 3D Overhead Highway Gantry (Giá long môn) displaying scanned Vietnamese blue/green lane & exit boards

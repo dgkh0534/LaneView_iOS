@@ -87,6 +87,7 @@ enum AppTheme {
     private static let dashcamLastProtoKey = "lv292_dashcam_last_proto"
     private static let dashcamLastUrlKey = "lv292_dashcam_last_url"
     private static let headlightModeKey = "lv300_headlight_mode"
+    private static let nightAntiGlareKey = "lv330_night_anti_glare"
 
     static var mode: AppThemeMode {
         get { AppThemeMode(rawValue: UserDefaults.standard.integer(forKey: modeKey)) ?? .auto }
@@ -179,6 +180,14 @@ enum AppTheme {
     static var headlightMode: HeadlightBeamMode {
         get { HeadlightBeamMode(rawValue: UserDefaults.standard.integer(forKey: headlightModeKey)) ?? .auto }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: headlightModeKey) }
+    }
+
+    static var nightAntiGlareDimming: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: nightAntiGlareKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: nightAntiGlareKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: nightAntiGlareKey) }
     }
 
     static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
