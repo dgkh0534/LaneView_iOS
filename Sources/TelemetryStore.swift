@@ -89,6 +89,16 @@ struct DetectedTrafficSign: Equatable {
     let visionBox: CGRect
 }
 
+struct DetectedGantrySign: Equatable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    /// true = expressway green (IE.414), false = highway blue (R.412 / R.415 / I.414)
+    let isExpresswayGreen: Bool
+    /// -1 = left lane panel, 0 = center panel, +1 = right lane panel
+    let slot: Int
+}
+
 struct OsmCameraNode: Codable, Equatable {
     let id: Int64
     let latitude: Double
@@ -143,6 +153,7 @@ struct TelemetrySnapshot {
     var accuracyM: Double = -1
     var hasValidGpsFix: Bool = false
     var autoLaneCount: Int = 3
+    var visualLaneCount: Int? = nil
     var osmTurnLanes: [String] = []
     var currentRoadName: String = ""
     var osmDataReady: Bool = false
@@ -155,6 +166,7 @@ struct TelemetrySnapshot {
     var aiStatusText: String = "AI Camera tắt"
     var detectedVehicles: [DetectedVehicle] = []
     var detectedSigns: [DetectedTrafficSign] = []
+    var detectedGantryBoards: [DetectedGantrySign] = []
     var neuralDepthActive: Bool = false
     var aiZoomFactor: Double = 1.0
     var isNightVisionActive: Bool = false

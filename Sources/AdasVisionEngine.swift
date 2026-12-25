@@ -784,6 +784,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         var lastSeen: Date
     }
     private var trackedSignSlots: [TrackedSignSlot] = []
+    private var smoothedVisualLanes: Int? = nil
+    private var visualLaneCandidate: Int = 0
+    private var visualLaneHits: Int = 0
+    private var activeGantryBoards: [DetectedGantrySign] = []
+    private var lastGantryBoardTime: Date = .distantPast
 
     // FCW, Traffic Light & VN Speed/Urban Sign temporal state
     private var smoothedCenterWidth: CGFloat = 0
@@ -1059,6 +1064,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 self.signTileToggle = false
                 self.trackedVehicles.removeAll()
                 self.trackedSignSlots.removeAll()
+                self.smoothedVisualLanes = nil
+                self.visualLaneCandidate = 0
+                self.visualLaneHits = 0
+                self.activeGantryBoards.removeAll()
+                self.lastGantryBoardTime = .distantPast
                 self.depthFuser.reset()
                 self.smoothedCenterWidth = 0
                 self.prevCenterWidth = 0
@@ -1408,10 +1418,9 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             didScheduleHeavyExtra = true
         }
 
-        let ocrContextAllowed = (currentSpeedLimit >= 70 || egoSpeedKmh >= 55 || vnSignCoreMLModel == nil)
         let ocrThermalAllowed = (thermalState == .nominal || thermalState == .fair)
-        let signInterval: CFTimeInterval = (thermalState == .fair) ? 1.35 : 0.90
-        let runSignOcr = !didScheduleHeavyExtra && ocrThermalAllowed && egoSpeedKmh >= 20 && ocrContextAllowed && ((now - lastSignTimestamp) >= signInterval)
+        let signInterval: CFTimeInterval = (thermalState == .fair) ? 1.65 : (cool ? 1.25 : 0.90)
+        let runSignOcr = !didScheduleHeavyExtra && ocrThermalAllowed && ((now - lastSignTimestamp) >= signInterval)
         if runSignOcr {
             lastSignTimestamp = now
             didScheduleHeavyExtra = true
@@ -1524,7 +1533,8 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             stage1Requests.append(signReq)
         }
 
-        // 2B. Expressway R.306 Minimum Speed Limit (Blue Disc) + High-Gantry P.127 Backup OCR (.fast full-width scan)
+        // 2B. Expressway R.306 Minimum Speed + High-Gantry P.127 + Overhead Guide Boards (Giá long môn)
+        var detectedGantryCandidates: [DetectedGantrySign] = []
         if runSignOcr {
             let ocrReq = VNRecognizeTextRequest { req, _ in
                 if let obs = req.results as? [VNRecognizedTextObservation] {
@@ -1532,12 +1542,14 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     ocrBackupMaxLimit = parsed.maxSpeed
                     recognizedMinLimit = parsed.minSpeed
                     detectedMinSpeedBox = parsed.minSpeedBox
+                    detectedGantryCandidates = self.parseOverheadGantryBoards(obs, pixelBuffer: pixelBuffer)
                 }
             }
             ocrReq.recognitionLevel = .fast
+            ocrReq.recognitionLanguages = ["vi-VN", "en-US"]
             ocrReq.usesLanguageCorrection = false
             ocrReq.minimumTextHeight = 0.014
-            ocrReq.regionOfInterest = CGRect(x: 0.04, y: 0.36, width: 0.92, height: 0.56)
+            ocrReq.regionOfInterest = CGRect(x: 0.03, y: 0.38, width: 0.94, height: 0.58)
             stage1Requests.append(ocrReq)
         }
 
@@ -1992,9 +2004,19 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         default: thermalLabel = nil
         }
 
+        if !detectedGantryCandidates.isEmpty {
+            activeGantryBoards = detectedGantryCandidates
+            lastGantryBoardTime = nowDate
+        } else if nowDate.timeIntervalSince(lastGantryBoardTime) > 4.5 {
+            activeGantryBoards.removeAll()
+        }
+        let latestVisualLaneCount = estimateVisualLaneCount(in: pixelBuffer, vehicles: stableVehicles)
+
         TelemetryStore.shared.update { snap in
             snap.detectedVehicles = stableVehicles
             snap.detectedSigns = activeRoadsideSigns
+            snap.detectedGantryBoards = activeGantryBoards
+            snap.visualLaneCount = latestVisualLaneCount
             if let minLim = confirmedMinLimit {
                 snap.minSpeedLimitKmh = minLim
                 snap.lastMinSpeedSignTime = nowDate
@@ -2772,17 +2794,27 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let curveShiftX = laneDetector.smoothedCurvature * (depthNorm * depthNorm) * 0.16
         let correctedMidX = Double(midX) - curveShiftX
 
-        let lateralM = ((correctedMidX - 0.5) * camDistM) / max(0.35, fNormX)
-        let continuousLane = CGFloat(max(-1.15, min(1.15, lateralM / 3.25)))
+        let normOffset = correctedMidX - 0.5
+        let hardSideByAngle = (estimatedBumperMeters <= 18.0) && (abs(normOffset) >= 0.21)
+        let lateralM = (normOffset * camDistM) / max(0.35, fNormX)
+        let continuousLane: CGFloat
+        if hardSideByAngle {
+            let angleLane = normOffset / 0.24
+            continuousLane = CGFloat(max(-1.15, min(1.15, angleLane)))
+        } else {
+            continuousLane = CGFloat(max(-1.15, min(1.15, lateralM / 3.25)))
+        }
 
         // Check if vehicle is actively cutting in toward our lane centerline
         let isCuttingInFromLeft = (lateralM < 0 && lateralVelocityX > 0.004)
         let isCuttingInFromRight = (lateralM > 0 && lateralVelocityX < -0.004)
-        let egoHalfWidth: Double = (isCuttingInFromLeft || isCuttingInFromRight) ? 1.85 : 1.55
-        let exitHalfWidth: Double = 1.90 // hysteresis before releasing an ego-lane vehicle
+        let egoHalfWidth: Double = (isCuttingInFromLeft || isCuttingInFromRight) ? 1.62 : 1.36
+        let exitHalfWidth: Double = 1.68 // tight hysteresis so adjacent-lane cars stay out of ego lane
 
         let discrete: Int
-        if previousLane == 0 {
+        if hardSideByAngle {
+            discrete = normOffset < 0 ? -1 : 1
+        } else if previousLane == 0 {
             if abs(lateralM) <= exitHalfWidth { discrete = 0 }
             else { discrete = lateralM < 0 ? -1 : 1 }
         } else {
@@ -3432,6 +3464,178 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             return nil
         }
         return (redSlash >= 4) ? "Hết khu đông dân cư" : "Khu đông dân cư"
+    }
+
+    /// Visual lane-count fusion from bright road-divider peaks + multi-lane vehicle spread (3-frame hysteresis).
+    private func estimateVisualLaneCount(in pixelBuffer: CVPixelBuffer, vehicles: [DetectedVehicle]) -> Int? {
+        let hasLeft = vehicles.contains { $0.laneOffset < 0 }
+        let hasRight = vehicles.contains { $0.laneOffset > 0 }
+
+        var dividerPeakCount = 0
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let height = CVPixelBufferGetHeight(pixelBuffer)
+            let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let xStart = max(0, Int(Double(width) * 0.08))
+            let xEnd = min(width - 1, Int(Double(width) * 0.92))
+            let minGap = max(24, Int(Double(width) * 0.14))
+
+            if xEnd > xStart + 40 && height > 40 {
+                var bestRowPeaks = 0
+                for rowFrac in [0.70, 0.78] {
+                    let y = min(height - 1, max(0, Int(Double(height) * rowFrac)))
+                    let row = ptr + y * bpr
+                    var lumSum = 0.0
+                    var samples = 0
+                    for x in stride(from: xStart, through: xEnd, by: 4) {
+                        let o = x * 4
+                        lumSum += (Double(row[o]) + Double(row[o + 1]) + Double(row[o + 2])) / 3.0
+                        samples += 1
+                    }
+                    let rowAvg = samples > 0 ? lumSum / Double(samples) : 120.0
+                    let thresh = rowAvg + 30.0
+                    var peaks = 0
+                    var inRun = false
+                    var runStart = 0
+                    var lastPeakX = -minGap
+                    for x in xStart...xEnd {
+                        let o = x * 4
+                        let lum = (Double(row[o]) + Double(row[o + 1]) + Double(row[o + 2])) / 3.0
+                        if lum >= thresh {
+                            if !inRun {
+                                inRun = true
+                                runStart = x
+                            }
+                        } else if inRun {
+                            let runW = x - runStart
+                            let center = (runStart + x) / 2
+                            if runW >= 2 && runW <= 18 && (center - lastPeakX) >= minGap {
+                                peaks += 1
+                                lastPeakX = center
+                            }
+                            inRun = false
+                        }
+                    }
+                    if peaks > bestRowPeaks { bestRowPeaks = peaks }
+                }
+                dividerPeakCount = bestRowPeaks
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+
+        var rawCandidate = dividerPeakCount >= 3 ? 4 : (dividerPeakCount == 2 ? 3 : (dividerPeakCount == 1 ? 2 : 0))
+        if hasLeft && hasRight && rawCandidate < 3 {
+            rawCandidate = 3
+        }
+        guard rawCandidate >= 2 else { return smoothedVisualLanes }
+
+        if rawCandidate == visualLaneCandidate {
+            visualLaneHits = min(10, visualLaneHits + 1)
+        } else {
+            visualLaneCandidate = rawCandidate
+            visualLaneHits = 1
+        }
+        if visualLaneHits >= 3 {
+            smoothedVisualLanes = rawCandidate
+        }
+        return smoothedVisualLanes
+    }
+
+    /// Scans upper highway gantries (Giá long môn) & blue/green directional guide boards.
+    private func parseOverheadGantryBoards(
+        _ observations: [VNRecognizedTextObservation],
+        pixelBuffer: CVPixelBuffer
+    ) -> [DetectedGantrySign] {
+        let keywords = [
+            "XE CON", "Ô TÔ", "O TO", "XE TẢI", "XE TAI", "XE KHÁCH", "XE KHACH",
+            "XE MÁY", "XE MAY", "MÔ TÔ", "MO TO", "LÀN", "LAN ", "CAO TỐC", "CAO TOC",
+            "LỐI RA", "LOI RA", "EXIT", "TRẠM", "TRAM", "ETC", "ĐI THẲNG", "DI THANG",
+            "RẼ", "RE ", "QUAY ĐẦU", "CẦU", "HẦM", "QL", "CT", "HCM", "HÀ NỘI",
+            "ĐỒNG NAI", "BIÊN HÒA", "VŨNG TÀU", "SÂN BAY", "KM", "500M", "1000M"
+        ]
+        var slotBest: [Int: (sign: DetectedGantrySign, conf: Float)] = [:]
+
+        for obs in observations {
+            let box = obs.boundingBox
+            guard box.midY >= 0.44 else { continue }
+            guard let cand = obs.topCandidates(1).first, cand.confidence >= 0.40 else { continue }
+            let collapsed = cand.string
+                .replacingOccurrences(of: "\n", with: " ")
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard collapsed.count >= 2 && collapsed.count <= 28 else { continue }
+
+            // Skip standalone speed limit numbers already handled by P.127 / R.306 OCR
+            let digitsOnly = collapsed.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+            if digitsOnly.count == collapsed.count && digitsOnly.count <= 3 { continue }
+
+            guard let isGreen = classifyGantryBoardColor(around: box, in: pixelBuffer) else { continue }
+            let upper = collapsed.uppercased()
+            let hasKeyword = keywords.contains { upper.contains($0) }
+            let highConfClean = (cand.confidence >= 0.55 && box.midY >= 0.50 && collapsed.count >= 3 && collapsed.count <= 26)
+            guard hasKeyword || highConfClean else { continue }
+
+            let slot: Int = box.midX < 0.36 ? -1 : (box.midX > 0.64 ? 1 : 0)
+            let displayTitle = collapsed.count > 18 ? String(collapsed.prefix(17)) + "…" : collapsed
+            let board = DetectedGantrySign(
+                id: "gantry_\(slot)_\(upper.prefix(8))",
+                title: displayTitle,
+                subtitle: isGreen ? "Cao tốc" : "Chỉ dẫn",
+                isExpresswayGreen: isGreen,
+                slot: slot
+            )
+            if let prev = slotBest[slot], prev.conf >= cand.confidence {
+                continue
+            }
+            slotBest[slot] = (board, cand.confidence)
+        }
+        return [-1, 0, 1].compactMap { slotBest[$0]?.sign }
+    }
+
+    /// Returns `true` for expressway green (IE.414), `false` for highway blue (R.412/I.414), or `nil`.
+    private func classifyGantryBoardColor(around normBox: CGRect, in pixelBuffer: CVPixelBuffer) -> Bool? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        let padX = max(0.012, normBox.width * 0.25)
+        let padY = max(0.012, normBox.height * 0.35)
+        let x0 = max(0, Int((normBox.minX - padX) * CGFloat(width)))
+        let x1 = min(width - 1, Int((normBox.maxX + padX) * CGFloat(width)))
+        let y0 = max(0, Int((1.0 - min(1.0, normBox.maxY + padY)) * CGFloat(height)))
+        let y1 = min(height - 1, Int((1.0 - max(0.0, normBox.minY - padY)) * CGFloat(height)))
+        let stepX = max(1, (x1 - x0) / 10)
+        let stepY = max(1, (y1 - y0) / 8)
+
+        var greenHits = 0
+        var blueHits = 0
+        var total = 0
+        for y in stride(from: y0, through: y1, by: stepY) {
+            let row = ptr + y * bpr
+            for x in stride(from: x0, through: x1, by: stepX) {
+                let o = x * 4
+                let b = Double(row[o])
+                let g = Double(row[o + 1])
+                let r = Double(row[o + 2])
+                total += 1
+                if g > 95 && g > r * 1.28 && g > b * 1.15 {
+                    greenHits += 1
+                } else if b > 105 && b > r * 1.38 && b >= g * 1.05 {
+                    blueHits += 1
+                }
+            }
+        }
+        guard total >= 6 else { return nil }
+        if greenHits >= 4 && greenHits > blueHits { return true }
+        if blueHits >= 4 && blueHits >= greenHits { return false }
+        return nil
     }
 
     /// Expressway Speed Sign OCR: detects Vietnam QCVN 41:2019 R.306 minimum speed signs (solid blue circle)

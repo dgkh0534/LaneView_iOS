@@ -271,25 +271,14 @@ final class AdasRoadView: UIView {
         let posLerp = CGFloat(1.0 - exp(-dt * 8.5))
         let lightLerp = CGFloat(1.0 - exp(-dt * 8.0))
 
-        // Smooth 60fps Matrix LED Headlights (Auto / Low Beam Cốt / High Beam Pha / Off DRL)
-        let isLowLightScene = (traitCollection.userInterfaceStyle == .dark) || snap.isNightVisionActive || isHudMirrorMode
-        let hasCloseLeadCar = snap.aiCameraActive && snap.detectedVehicles.contains { $0.estimatedMeters <= 35 }
-        let targetLowBeam: CGFloat
-        let targetHighBeam: CGFloat
-        switch AppTheme.headlightMode {
-        case .off:
-            targetLowBeam = 0.0
-            targetHighBeam = 0.0
-        case .lowBeam:
-            targetLowBeam = 1.0
-            targetHighBeam = 0.0
-        case .highBeam:
-            targetLowBeam = 1.0
-            targetHighBeam = 1.0
-        case .auto:
-            targetLowBeam = isLowLightScene ? 1.0 : 0.0
-            targetHighBeam = (isLowLightScene && (snap.speedKmh ?? 0) >= 75 && !hasCloseLeadCar) ? 1.0 : 0.0
-        }
+        // Smooth 60fps Automatic Matrix LED Headlights driven by real clock time + low-light AI + speed
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: Date())
+        let minutesNow = (comps.hour ?? 12) * 60 + (comps.minute ?? 0)
+        let isNightClock = (minutesNow >= 17 * 60 + 45) || (minutesNow < 6 * 60)
+        let isLowLightScene = isNightClock || (snap.aiCameraActive && snap.isNightVisionActive) || isHudMirrorMode
+        let hasCloseLeadCar = snap.aiCameraActive && snap.detectedVehicles.contains { $0.estimatedMeters <= 38 }
+        let targetLowBeam: CGFloat = isLowLightScene ? 1.0 : 0.0
+        let targetHighBeam: CGFloat = (isLowLightScene && (snap.speedKmh ?? 0) >= 75 && !hasCloseLeadCar) ? 1.0 : 0.0
         if abs(targetLowBeam - displayLowBeamAlpha) > 0.004 {
             displayLowBeamAlpha += (targetLowBeam - displayLowBeamAlpha) * lightLerp
             needsRedraw = true
@@ -402,8 +391,12 @@ final class AdasRoadView: UIView {
         let snap = TelemetryStore.shared.snapshot
         let isNightGlow = isDark || snap.isNightVisionActive
         let rawLaneCount = max(2, min(4, snap.autoLaneCount))
+        let mapLaneCount = max(2, min(4, snap.autoLaneCount))
+        let visualCount = snap.aiCameraActive ? (snap.visualLaneCount ?? 0) : 0
         let hasLeftLaneVehicle = snap.aiCameraActive && renderVehicles.values.contains { $0.alpha > 0.05 && ($0.discreteLane < 0 || $0.displayLaneOffset < -0.42) }
-        let laneCount = (rawLaneCount == 2 && hasLeftLaneVehicle) ? 3 : rawLaneCount
+        let hasRightLaneVehicle = snap.aiCameraActive && renderVehicles.values.contains { $0.alpha > 0.05 && ($0.discreteLane > 0 || $0.displayLaneOffset > 0.42) }
+        let minNeededLanes = (hasLeftLaneVehicle && hasRightLaneVehicle) ? 3 : (hasLeftLaneVehicle ? 3 : 2)
+        let laneCount = max(2, min(4, max(mapLaneCount, max(visualCount, minNeededLanes))))
         let speedKmh = snap.speedKmh ?? 0
         let isOverspeed = speedKmh > snap.speedLimitKmh && speedKmh > 0
         let isDanger = isOverspeed || snap.fcwWarning
@@ -724,6 +717,11 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
+        // Precompute road-name side so night streetlights never collide with the street name text
+        let rawRoadName = snap.currentRoadName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let roadNameRightShoulder = (w - laneX(index: CGFloat(laneCount), at: 0.50)) >= laneX(index: 0, at: 0.50)
+        let avoidLightSide: Int? = rawRoadName.isEmpty ? nil : (roadNameRightShoulder ? 1 : -1)
+
         // 6D. Scrolling Highway Streetlights with warm amber asphalt light pools (Night/Dark mode)
         if isNightGlow && !isHudMirrorMode {
             drawHighwayStreetlights(
@@ -732,6 +730,7 @@ final class AdasRoadView: UIView {
                 horizonY: horizonY,
                 roadSpanY: roadSpanY,
                 laneCount: laneCount,
+                avoidSide: avoidLightSide,
                 laneX: laneX
             )
         }
@@ -800,16 +799,13 @@ final class AdasRoadView: UIView {
         }
         ctx.restoreGState()
 
-        // 7A. 3D Perspective Roadside Street Name (auto-placed on wider outer shoulder, never inside lanes)
-        let rawRoadName = snap.currentRoadName.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 7A. 3D Perspective Roadside Street Name (hugs outer curb, clear of streetlight poles)
         if !rawRoadName.isEmpty {
             let displayRoad = rawRoadName.count > 28 ? String(rawRoadName.prefix(27)) + "…" : rawRoadName
-            let leftMarginMid = laneX(index: 0, at: 0.50)
-            let rightMarginMid = w - laneX(index: CGFloat(laneCount), at: 0.50)
-            let useRightShoulder = (rightMarginMid >= leftMarginMid)
+            let useRightShoulder = roadNameRightShoulder
 
-            // Offset cleanly outside the outer road edge line (never on the asphalt/lanes)
-            let shoulderOffset: CGFloat = 0.17
+            // Hug cleanly right beside the outer curb line so text never hits outer streetlights
+            let shoulderOffset: CGFloat = 0.11
             let shoulderSlot: CGFloat = useRightShoulder ? (CGFloat(laneCount) + shoulderOffset) : -shoulderOffset
 
             let pBottom = CGPoint(x: laneX(index: shoulderSlot, at: 1.0), y: h)
@@ -934,12 +930,8 @@ final class AdasRoadView: UIView {
                 let carX = laneX(index: laneSlot, at: t)
                 let laneW = singleLaneWidth(at: t)
 
-                // Align vehicle heading straight down its converging 3D lane ray toward the vanishing point
-                let tNear = min(1.0, t + 0.08)
-                let tFar = max(0.0, t - 0.08)
-                let dxRay = laneX(index: laneSlot, at: tFar) - laneX(index: laneSlot, at: tNear)
-                let dyRay = (horizonY + roadSpanY * tFar) - (horizonY + roadSpanY * tNear)
-                let laneHeadingAngle = max(-0.22, min(0.22, atan2(dxRay, -dyRay) * 0.65))
+                // True upright 1-point perspective (NO crooked side tilt — bumpers stay horizontal!)
+                let perspectiveSkew = max(-1.0, min(1.0, (centerX - carX) / max(115.0, w * 0.46)))
 
                 let baseCarW = min(laneW * 0.44, isLandscape ? 52 : 64)
                 let localW: CGFloat
@@ -972,7 +964,7 @@ final class AdasRoadView: UIView {
                 ctx.saveGState()
                 ctx.setAlpha(car.alpha)
                 ctx.translateBy(x: carX, y: carY)
-                ctx.rotate(by: laneHeadingAngle)
+                ctx.rotate(by: displayCurvature * 0.025)
                 switch car.vehicleType {
                 case .car:
                     drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.32)
@@ -984,10 +976,10 @@ final class AdasRoadView: UIView {
                     draw3DMotorbike(ctx: ctx, rect: localRect, isBicycle: car.vehicleType == .bicycle)
                 case .truck:
                     drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
-                    draw3DTruck(ctx: ctx, rect: localRect)
+                    draw3DTruck(ctx: ctx, rect: localRect, perspectiveSkew: perspectiveSkew)
                 case .bus:
                     drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
-                    draw3DBus(ctx: ctx, rect: localRect)
+                    draw3DBus(ctx: ctx, rect: localRect, perspectiveSkew: perspectiveSkew)
                 }
                 if car.isBraking {
                     drawBrakeLightGlow(ctx: ctx, rect: localRect, kind: car.vehicleType)
@@ -1074,9 +1066,23 @@ final class AdasRoadView: UIView {
             ctx.restoreGState()
         }
 
-        // 10B. 3D Overhead Traffic Light Gantry (appears above horizon when Red/Yellow/Green detected)
-        let hasGantry = snap.aiCameraActive && snap.aiTrafficLightState != nil
-        if snap.aiCameraActive, let tlState = snap.aiTrafficLightState {
+        // 10B. 3D Overhead Traffic Light Gantry & Highway Directional Gantry (Giá long môn)
+        let hasGantryBoards = snap.aiCameraActive && !snap.detectedGantryBoards.isEmpty
+        let hasGantry = snap.aiCameraActive && (snap.aiTrafficLightState != nil || hasGantryBoards)
+        if hasGantryBoards {
+            let gantryLeftX = max(22, laneX(index: 0, at: 0.06) - 18)
+            let gantryRightX = min(w - 22, laneX(index: CGFloat(laneCount), at: 0.06) + 18)
+            let gantryY = max(topInset + 38, horizonY - 12)
+            draw3DOverheadGantry(
+                ctx: ctx,
+                leftX: gantryLeftX,
+                rightX: gantryRightX,
+                beamY: gantryY,
+                groundY: horizonY + 8,
+                boards: snap.detectedGantryBoards,
+                isLandscape: isLandscape
+            )
+        } else if snap.aiCameraActive, let tlState = snap.aiTrafficLightState {
             let gantryX = laneX(index: CGFloat(laneCount) * 0.5, at: 0.04)
             let gantryY = max(topInset + 56, horizonY - 12)
             draw3DTrafficLightGantry(ctx: ctx, center: CGPoint(x: gantryX, y: gantryY), state: tlState, isLandscape: isLandscape)
@@ -1105,7 +1111,7 @@ final class AdasRoadView: UIView {
             }
         }
 
-        // 10D. Clean Closest-Vehicle Distance Readout in Open Sky Space Above Horizon
+        // 10D. Frameless Closest-Vehicle Distance Number (directly under Mini Map, NO pill frame!)
         if let info = leadSkyInfo {
             let distText: String
             if let ttc = info.ttc, ttc <= 4.5 {
@@ -1113,32 +1119,27 @@ final class AdasRoadView: UIView {
             } else {
                 distText = "\(info.meters) m"
             }
-            let bigFont = UIFont.monospacedDigitSystemFont(ofSize: isLandscape ? 16 : 20, weight: .heavy)
+            let bigFont = UIFont.monospacedDigitSystemFont(ofSize: isLandscape ? 19 : 24, weight: .heavy)
             let sh = NSShadow()
-            sh.shadowColor = UIColor.black.withAlphaComponent(0.50)
-            sh.shadowBlurRadius = 4
-            sh.shadowOffset = CGSize(width: 0, height: 1)
+            sh.shadowColor = UIColor.black.withAlphaComponent(isDark ? 0.65 : 0.25)
+            sh.shadowBlurRadius = 6
+            sh.shadowOffset = CGSize(width: 0, height: 1.5)
+            let textColor = (snap.fcwWarning || isTooClose)
+                ? info.color
+                : (isDark ? UIColor.white : UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1))
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: bigFont,
-                .foregroundColor: isDark ? UIColor.white : UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1),
+                .foregroundColor: textColor,
                 .shadow: sh
             ]
             let sz = (distText as NSString).size(withAttributes: attrs)
-            let skyTop = topInset + (isLandscape ? 8 : 16)
-            let skyBottom = hasGantry ? (horizonY - 38) : (horizonY - 14)
-            let distY = max(skyTop, min(skyBottom - sz.height, skyTop + (skyBottom - skyTop) * 0.35))
+            let skyTop = topInset + 4
+            let skyBottom = hasGantry ? (horizonY - 38) : (horizonY - 10)
+            let distY = max(skyTop, min(skyBottom - sz.height, skyTop + 2))
             let distRect = CGRect(x: centerX - sz.width * 0.5, y: distY, width: sz.width, height: sz.height)
 
             ctx.saveGState()
             ctx.setAlpha(info.alpha)
-            let pillPadX: CGFloat = 14
-            let pillRect = distRect.insetBy(dx: -pillPadX, dy: -4)
-            ctx.setFillColor(info.color.withAlphaComponent(0.24).cgColor)
-            ctx.setStrokeColor(info.color.withAlphaComponent(0.92).cgColor)
-            ctx.setLineWidth(1.5)
-            let path = UIBezierPath(roundedRect: pillRect, cornerRadius: pillRect.height * 0.5)
-            ctx.addPath(path.cgPath)
-            ctx.drawPath(using: .fillStroke)
             (distText as NSString).draw(in: distRect, withAttributes: attrs)
             ctx.restoreGState()
         }
@@ -1327,6 +1328,69 @@ final class AdasRoadView: UIView {
         ctx.restoreGState()
     }
 
+    /// 3D Overhead Highway Gantry (Giá long môn) displaying scanned Vietnamese blue/green lane & exit boards
+    private func draw3DOverheadGantry(
+        ctx: CGContext,
+        leftX: CGFloat,
+        rightX: CGFloat,
+        beamY: CGFloat,
+        groundY: CGFloat,
+        boards: [DetectedGantrySign],
+        isLandscape: Bool
+    ) {
+        let span = max(120, rightX - leftX)
+        ctx.saveGState()
+        // Metallic side pillars & horizontal truss crossbar
+        ctx.setStrokeColor(UIColor(red: 71/255, green: 85/255, blue: 105/255, alpha: 0.90).cgColor)
+        ctx.setLineWidth(3.2)
+        ctx.setLineCap(.round)
+        ctx.move(to: CGPoint(x: leftX, y: groundY))
+        ctx.addLine(to: CGPoint(x: leftX, y: beamY))
+        ctx.addLine(to: CGPoint(x: rightX, y: beamY))
+        ctx.addLine(to: CGPoint(x: rightX, y: groundY))
+        ctx.strokePath()
+
+        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.72).cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.move(to: CGPoint(x: leftX, y: beamY + 4))
+        ctx.addLine(to: CGPoint(x: rightX, y: beamY + 4))
+        ctx.strokePath()
+
+        let sorted = boards.sorted { $0.slot < $1.slot }.prefix(3)
+        let panelCount = max(1, sorted.count)
+        let panelW = min(span / CGFloat(panelCount) - 8, isLandscape ? 88 : 96)
+        let panelH: CGFloat = isLandscape ? 22 : 26
+        let font = UIFont.systemFont(ofSize: isLandscape ? 8.5 : 9.5, weight: .bold)
+
+        for board in sorted {
+            let slotFrac: CGFloat = board.slot < 0 ? 0.20 : (board.slot > 0 ? 0.80 : 0.50)
+            let cx = leftX + span * slotFrac
+            let rect = CGRect(x: cx - panelW * 0.5, y: beamY - panelH * 0.62, width: panelW, height: panelH)
+            let bg = board.isExpresswayGreen
+                ? UIColor(red: 4/255, green: 120/255, blue: 87/255, alpha: 0.96)
+                : UIColor(red: 3/255, green: 105/255, blue: 161/255, alpha: 0.96)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: 3.5)
+            ctx.setFillColor(bg.cgColor)
+            ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.92).cgColor)
+            ctx.setLineWidth(1.3)
+            ctx.addPath(path.cgPath)
+            ctx.drawPath(using: .fillStroke)
+
+            let pStyle = NSMutableParagraphStyle()
+            pStyle.alignment = .center
+            pStyle.lineBreakMode = .byTruncatingTail
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: UIColor.white,
+                .paragraphStyle: pStyle
+            ]
+            let sz = (board.title as NSString).size(withAttributes: attrs)
+            let txRect = CGRect(x: rect.minX + 3, y: rect.midY - sz.height * 0.5, width: rect.width - 6, height: sz.height)
+            (board.title as NSString).draw(in: txRect, withAttributes: attrs)
+        }
+        ctx.restoreGState()
+    }
+
     /// Scrolling curved highway streetlights casting warm amber light pools onto outer asphalt edges (Night)
     private func drawHighwayStreetlights(
         ctx: CGContext,
@@ -1334,6 +1398,7 @@ final class AdasRoadView: UIView {
         horizonY: CGFloat,
         roadSpanY: CGFloat,
         laneCount: Int,
+        avoidSide: Int?,
         laneX: (CGFloat, CGFloat) -> CGFloat
     ) {
         let poleCount = 4
@@ -1348,7 +1413,11 @@ final class AdasRoadView: UIView {
             let poleW = max(1.3, 1.1 + t * 2.6)
 
             for isRight in [false, true] {
-                let sideSlot: CGFloat = isRight ? (CGFloat(laneCount) + 0.24) : -0.24
+                let sideId = isRight ? 1 : -1
+                if let av = avoidSide, av == sideId && t >= 0.16 && t <= 0.62 {
+                    continue
+                }
+                let sideSlot: CGFloat = isRight ? (CGFloat(laneCount) + 0.34) : -0.34
                 let baseX = laneX(sideSlot, t)
                 guard baseX > -40 && baseX < w + 40 else { continue }
                 let dir: CGFloat = isRight ? -1.0 : 1.0
@@ -1400,8 +1469,8 @@ final class AdasRoadView: UIView {
         }
     }
 
-    /// Soft feathered volumetric automotive lighting: DRL corner accents + Cốt (Low Beam) + Pha (High Beam Matrix LED)
-    /// Uses layered elongated radial gradients with `.screen` blending — ZERO hard polygonal triangle edges or X-seams!
+    /// Soft feathered volumetric automotive lighting with ZERO clipping cut lines:
+    /// DRL corner points + Cốt (Low Beam) + Pha (High Beam Matrix LED) built strictly from stepped soft radial puffs.
     private func drawEgoHeadlights(
         ctx: CGContext,
         egoCenterX: CGFloat,
@@ -1414,127 +1483,107 @@ final class AdasRoadView: UIView {
         highBeamAlpha: CGFloat,
         curvature: CGFloat
     ) {
-        let drlY = egoY - egoH * 0.42
+        let drlY = egoY - egoH * 0.41
         ctx.saveGState()
-        // Clip ONLY behind the front bumper so glow never bleeds onto the rear trunk while all forward edges stay 100% soft
-        ctx.clip(to: CGRect(x: -500, y: -500, width: bounds.width + 1000, height: drlY + 506))
         ctx.setBlendMode(.screen)
 
         // Crisp DRL LED signature points always softly lit
         for sign in [CGFloat(-1), CGFloat(1)] {
-            let lx = egoCenterX + sign * egoW * 0.30
+            let lx = egoCenterX + sign * egoW * 0.29
             let drlColors: [CGColor] = [
-                UIColor(red: 240/255, green: 249/255, blue: 255/255, alpha: 0.78).cgColor,
+                UIColor(red: 240/255, green: 249/255, blue: 255/255, alpha: 0.76).cgColor,
                 UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.0).cgColor
             ]
             if let dGrad = CGGradient(colorsSpace: rgbColorSpace, colors: drlColors as CFArray, locations: [0, 1]) {
                 let pt = CGPoint(x: lx, y: drlY)
-                ctx.drawRadialGradient(dGrad, startCenter: pt, startRadius: 1, endCenter: pt, endRadius: 11, options: [])
+                ctx.drawRadialGradient(dGrad, startCenter: pt, startRadius: 1, endCenter: pt, endRadius: 10, options: [])
             }
         }
 
-        // Low Beam (Cốt): unified soft feathered wide daylight carpet + twin outward throws (no X overlap!)
+        // Low Beam (Cốt): expanding stepped soft puffs + zero-cut central elliptical carpet
         if lowBeamAlpha > 0.02 {
-            let lowReach = max(112, egoLaneW * 1.58)
-            let lowSpread = max(egoW * 1.95, egoLaneW * 1.02)
+            let lowReach = max(118, egoLaneW * 1.56)
             let curveShift = curvature * 26.0
 
-            // Layer 1: Unified wide low-beam road wash
+            // Central soft road carpet whose bottom edge naturally hits alpha 0 right at drlY
             let carpetCols: [CGColor] = [
-                UIColor(red: 255/255, green: 250/255, blue: 232/255, alpha: 0.44 * lowBeamAlpha).cgColor,
-                UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.22 * lowBeamAlpha).cgColor,
+                UIColor(red: 255/255, green: 251/255, blue: 235/255, alpha: 0.34 * lowBeamAlpha).cgColor,
+                UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.16 * lowBeamAlpha).cgColor,
                 UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
             ]
-            if let g = CGGradient(colorsSpace: rgbColorSpace, colors: carpetCols as CFArray, locations: [0, 0.45, 1]) {
+            if let cg = CGGradient(colorsSpace: rgbColorSpace, colors: carpetCols as CFArray, locations: [0, 0.45, 1]) {
                 ctx.saveGState()
-                ctx.translateBy(x: egoCenterX + curveShift * 0.65, y: drlY - lowReach * 0.44)
-                ctx.scaleBy(x: max(0.05, lowSpread / 100.0), y: max(0.05, (lowReach * 0.62) / 100.0))
-                ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
+                ctx.translateBy(x: egoCenterX + curveShift * 0.55, y: drlY - lowReach * 0.56)
+                ctx.scaleBy(x: max(0.05, max(egoW * 1.70, egoLaneW * 0.92) / 100.0), y: max(0.05, (lowReach * 0.54) / 100.0))
+                ctx.drawRadialGradient(cg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
                 ctx.restoreGState()
             }
 
-            // Layer 2: Twin soft feathered asymmetric lamp throws angled slightly OUTWARD (never crossing)
-            let throwCols: [CGColor] = [
-                UIColor(red: 255/255, green: 252/255, blue: 238/255, alpha: 0.36 * lowBeamAlpha).cgColor,
-                UIColor(red: 224/255, green: 242/255, blue: 254/255, alpha: 0.13 * lowBeamAlpha).cgColor,
-                UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
+            // Twin smoothly expanding radial puff fans ahead of each headlamp (no hard horizontal cut!)
+            let lowSteps: [(CGFloat, CGFloat, CGFloat)] = [
+                (0.10, 12, 0.30), (0.26, 22, 0.24), (0.48, 36, 0.17), (0.74, 52, 0.11), (1.00, 68, 0.05)
             ]
-            if let tg = CGGradient(colorsSpace: rgbColorSpace, colors: throwCols as CFArray, locations: [0, 0.48, 1]) {
-                for sign in [CGFloat(-1), CGFloat(1)] {
-                    ctx.saveGState()
-                    ctx.translateBy(x: egoCenterX + sign * egoW * 0.28 + curveShift * 0.45, y: drlY - lowReach * 0.30)
-                    ctx.rotate(by: sign * 0.14)
-                    ctx.scaleBy(x: max(0.05, (egoW * 0.80) / 100.0), y: max(0.05, (lowReach * 0.55) / 100.0))
-                    ctx.drawRadialGradient(tg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
-                    ctx.restoreGState()
+            for sign in [CGFloat(-1), CGFloat(1)] {
+                for (s, rad, a) in lowSteps {
+                    let px = egoCenterX + sign * (egoW * 0.29 + s * egoW * 0.36) + curveShift * s
+                    let py = (drlY - 2) - s * lowReach
+                    let cols: [CGColor] = [
+                        UIColor(red: 255/255, green: 252/255, blue: 238/255, alpha: a * lowBeamAlpha).cgColor,
+                        UIColor(red: 186/255, green: 230/255, blue: 253/255, alpha: a * 0.42 * lowBeamAlpha).cgColor,
+                        UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 0.0).cgColor
+                    ]
+                    if let g = CGGradient(colorsSpace: rgbColorSpace, colors: cols as CFArray, locations: [0, 0.48, 1]) {
+                        let pt = CGPoint(x: px, y: py)
+                        ctx.drawRadialGradient(g, startCenter: pt, startRadius: 0.5, endCenter: pt, endRadius: rad, options: [])
+                    }
                 }
-            }
-
-            // Layer 3: Bright soft near-hood spill
-            let hoodCols: [CGColor] = [
-                UIColor(red: 255/255, green: 252/255, blue: 240/255, alpha: 0.42 * lowBeamAlpha).cgColor,
-                UIColor(red: 255/255, green: 250/255, blue: 232/255, alpha: 0.0).cgColor
-            ]
-            if let ng = CGGradient(colorsSpace: rgbColorSpace, colors: hoodCols as CFArray, locations: [0, 1]) {
-                ctx.saveGState()
-                ctx.translateBy(x: egoCenterX, y: drlY - 12)
-                ctx.scaleBy(x: max(0.05, (egoW * 0.72) / 100.0), y: 0.28)
-                ctx.drawRadialGradient(ng, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
-                ctx.restoreGState()
             }
         }
 
-        // High Beam (Pha): long-range soft volumetric Matrix LED corridor piercing toward horizon
+        // High Beam (Pha): tall volumetric soft corridor + twin expanding long-range shafts (zero cut line!)
         if highBeamAlpha > 0.02 {
-            let highReach = max(210, (drlY - horizonY) * 0.94)
+            let reach = max(210, (drlY - horizonY) * 0.92)
             let curveShift = curvature * 54.0
 
-            // Layer 1: Wide outer ice-blue atmospheric bloom corridor
-            let outerCols: [CGColor] = [
-                UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.44 * highBeamAlpha).cgColor,
-                UIColor(red: 147/255, green: 197/255, blue: 253/255, alpha: 0.24 * highBeamAlpha).cgColor,
+            let corridorCols: [CGColor] = [
+                UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.36 * highBeamAlpha).cgColor,
+                UIColor(red: 147/255, green: 197/255, blue: 253/255, alpha: 0.18 * highBeamAlpha).cgColor,
                 UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 0.0).cgColor
             ]
-            if let og = CGGradient(colorsSpace: rgbColorSpace, colors: outerCols as CFArray, locations: [0, 0.48, 1]) {
+            if let og = CGGradient(colorsSpace: rgbColorSpace, colors: corridorCols as CFArray, locations: [0, 0.48, 1]) {
                 ctx.saveGState()
-                ctx.translateBy(x: egoCenterX + curveShift * 0.55, y: drlY - highReach * 0.48)
-                ctx.scaleBy(x: max(0.05, max(egoW * 1.55, egoLaneW * 0.92) / 100.0), y: max(0.05, (highReach * 0.64) / 100.0))
+                ctx.translateBy(x: egoCenterX + curveShift * 0.52, y: drlY - reach * 0.54)
+                ctx.scaleBy(x: max(0.05, max(egoW * 1.48, egoLaneW * 0.86) / 100.0), y: max(0.05, (reach * 0.52) / 100.0))
                 ctx.drawRadialGradient(og, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
                 ctx.restoreGState()
             }
 
-            // Layer 2: Twin intense pure-white Matrix LED projector shafts converging down the highway
-            let shaftCols: [CGColor] = [
-                UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.58 * highBeamAlpha).cgColor,
-                UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.22 * highBeamAlpha).cgColor,
-                UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 0.0).cgColor
+            let highSteps: [(CGFloat, CGFloat, CGFloat)] = [
+                (0.08, 11, 0.36), (0.22, 18, 0.30), (0.38, 28, 0.23),
+                (0.58, 40, 0.17), (0.78, 52, 0.11), (0.98, 64, 0.06)
             ]
-            if let sg = CGGradient(colorsSpace: rgbColorSpace, colors: shaftCols as CFArray, locations: [0, 0.45, 1]) {
-                for sign in [CGFloat(-1), CGFloat(1)] {
-                    ctx.saveGState()
-                    ctx.translateBy(x: egoCenterX + sign * egoW * 0.22 + curveShift * 0.52, y: drlY - highReach * 0.44)
-                    ctx.rotate(by: -sign * 0.04 + curvature * 0.12)
-                    ctx.scaleBy(x: max(0.05, (egoW * 0.44) / 100.0), y: max(0.05, (highReach * 0.58) / 100.0))
-                    ctx.drawRadialGradient(sg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
-                    ctx.restoreGState()
+            for sign in [CGFloat(-1), CGFloat(1)] {
+                for (s, rad, a) in highSteps {
+                    let px = egoCenterX + sign * (egoW * 0.27 * (1.0 - s * 0.18)) + curveShift * s
+                    let py = (drlY - 2) - s * reach
+                    let cols: [CGColor] = [
+                        UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: a * highBeamAlpha).cgColor,
+                        UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: a * 0.40 * highBeamAlpha).cgColor,
+                        UIColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 0.0).cgColor
+                    ]
+                    if let g = CGGradient(colorsSpace: rgbColorSpace, colors: cols as CFArray, locations: [0, 0.45, 1]) {
+                        let pt = CGPoint(x: px, y: py)
+                        ctx.drawRadialGradient(g, startCenter: pt, startRadius: 0.5, endCenter: pt, endRadius: rad, options: [])
+                    }
                 }
-            }
-
-            // Layer 3: Crisp headlamp lens flare bloom + thin horizontal anamorphic streak
-            let flareCols: [CGColor] = [
-                UIColor.white.withAlphaComponent(0.92 * highBeamAlpha).cgColor,
-                UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.35 * highBeamAlpha).cgColor,
-                UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.0).cgColor
-            ]
-            if let fg = CGGradient(colorsSpace: rgbColorSpace, colors: flareCols as CFArray, locations: [0, 0.35, 1]) {
-                for sign in [CGFloat(-1), CGFloat(1)] {
-                    let pt = CGPoint(x: egoCenterX + sign * egoW * 0.29, y: drlY)
-                    ctx.drawRadialGradient(fg, startCenter: pt, startRadius: 0.5, endCenter: pt, endRadius: 18, options: [])
-                    ctx.saveGState()
-                    ctx.translateBy(x: pt.x, y: pt.y)
-                    ctx.scaleBy(x: 0.24, y: 0.028)
-                    ctx.drawRadialGradient(fg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
-                    ctx.restoreGState()
+                let pt = CGPoint(x: egoCenterX + sign * egoW * 0.29, y: drlY)
+                let flareCols: [CGColor] = [
+                    UIColor.white.withAlphaComponent(0.90 * highBeamAlpha).cgColor,
+                    UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.30 * highBeamAlpha).cgColor,
+                    UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.0).cgColor
+                ]
+                if let fg = CGGradient(colorsSpace: rgbColorSpace, colors: flareCols as CFArray, locations: [0, 0.35, 1]) {
+                    ctx.drawRadialGradient(fg, startCenter: pt, startRadius: 0.5, endCenter: pt, endRadius: 15, options: [])
                 }
             }
         }
@@ -1739,49 +1788,80 @@ final class AdasRoadView: UIView {
         ctx.restoreGState()
     }
 
-    /// 3D rear-perspective Box / Cargo Truck
-    private func draw3DTruck(ctx: CGContext, rect: CGRect) {
+    /// Upright 1-point perspective Box / Cargo Truck (flat horizontal bumper + receding inner side wall)
+    private func draw3DTruck(ctx: CGContext, rect: CGRect, perspectiveSkew: CGFloat) {
         ctx.saveGState()
         let w = rect.width
         let h = rect.height
+        let cargoRect = CGRect(x: rect.minX + w * 0.04, y: rect.minY + h * 0.17, width: w * 0.92, height: h * 0.64)
+        let roofDepthY = -h * 0.16
+        let sideDepthX = perspectiveSkew * w * 0.28
 
-        // Lower chassis & dual rear tires
+        // Tires (always horizontal & grounded)
         ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 1).cgColor)
         let wheelW = w * 0.17
-        let wheelH = h * 0.18
+        let wheelH = h * 0.16
         ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.08, y: rect.maxY - wheelH, width: wheelW, height: wheelH), cornerRadius: 2).cgPath)
         ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.08 - wheelW, y: rect.maxY - wheelH, width: wheelW, height: wheelH), cornerRadius: 2).cgPath)
         ctx.fillPath()
 
-        // 3D top roof bevel (perspective foreshortened)
+        // Receding inner side wall (shaded darker metallic gray for crisp 3D depth)
+        if abs(sideDepthX) > 1.5 {
+            let sidePath = UIBezierPath()
+            if sideDepthX > 0 {
+                // Vehicle is left of center -> show inner RIGHT side wall converging toward vanishing point
+                let frontX = cargoRect.maxX - abs(sideDepthX) * 0.62
+                sidePath.move(to: CGPoint(x: cargoRect.maxX, y: cargoRect.minY))
+                sidePath.addLine(to: CGPoint(x: cargoRect.maxX, y: cargoRect.maxY))
+                sidePath.addLine(to: CGPoint(x: frontX, y: cargoRect.maxY + roofDepthY * 0.72))
+                sidePath.addLine(to: CGPoint(x: frontX, y: cargoRect.minY + roofDepthY))
+            } else {
+                // Vehicle is right of center -> show inner LEFT side wall converging toward vanishing point
+                let frontX = cargoRect.minX + abs(sideDepthX) * 0.62
+                sidePath.move(to: CGPoint(x: cargoRect.minX, y: cargoRect.minY))
+                sidePath.addLine(to: CGPoint(x: cargoRect.minX, y: cargoRect.maxY))
+                sidePath.addLine(to: CGPoint(x: frontX, y: cargoRect.maxY + roofDepthY * 0.72))
+                sidePath.addLine(to: CGPoint(x: frontX, y: cargoRect.minY + roofDepthY))
+            }
+            sidePath.close()
+            ctx.setFillColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 1).cgColor)
+            ctx.addPath(sidePath.cgPath)
+            ctx.fillPath()
+        }
+
+        // True 1-point perspective foreshortened roof angled toward vanishing point
         let roofPath = UIBezierPath()
-        roofPath.move(to: CGPoint(x: rect.minX + w * 0.10, y: rect.minY))
-        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.10, y: rect.minY))
-        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.04, y: rect.minY + h * 0.18))
-        roofPath.addLine(to: CGPoint(x: rect.minX + w * 0.04, y: rect.minY + h * 0.18))
+        let roofShift = sideDepthX * 0.45
+        roofPath.move(to: CGPoint(x: cargoRect.minX + w * 0.05 + roofShift, y: cargoRect.minY + roofDepthY))
+        roofPath.addLine(to: CGPoint(x: cargoRect.maxX - w * 0.05 + roofShift, y: cargoRect.minY + roofDepthY))
+        roofPath.addLine(to: CGPoint(x: cargoRect.maxX, y: cargoRect.minY + 1))
+        roofPath.addLine(to: CGPoint(x: cargoRect.minX, y: cargoRect.minY + 1))
         roofPath.close()
-        ctx.setFillColor(UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 1).cgColor)
+        ctx.setFillColor(UIColor(red: 236/255, green: 241/255, blue: 247/255, alpha: 1).cgColor)
         ctx.addPath(roofPath.cgPath)
         ctx.fillPath()
 
-        // Main cargo box rear face (metallic silver-white with amber accent stripe)
-        let cargoRect = CGRect(x: rect.minX + w * 0.04, y: rect.minY + h * 0.17, width: w * 0.92, height: h * 0.64)
+        // Main upright cargo box rear face
         ctx.setFillColor(UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: cargoRect, cornerRadius: 4).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: cargoRect, cornerRadius: 3.5).cgPath)
         ctx.fillPath()
+        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.75).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addPath(UIBezierPath(roundedRect: cargoRect, cornerRadius: 3.5).cgPath)
+        ctx.strokePath()
 
         // Center cargo door seam
-        ctx.setStrokeColor(UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.7).cgColor)
+        ctx.setStrokeColor(UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.72).cgColor)
         ctx.setLineWidth(1.0)
         ctx.move(to: CGPoint(x: rect.midX, y: cargoRect.minY + 3))
         ctx.addLine(to: CGPoint(x: rect.midX, y: cargoRect.maxY - 3))
         ctx.strokePath()
 
         // Amber reflective safety strip across rear cargo doors
-        ctx.setFillColor(UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.92).cgColor)
+        ctx.setFillColor(UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.94).cgColor)
         ctx.fill(CGRect(x: cargoRect.minX + 3, y: cargoRect.maxY - h * 0.09, width: cargoRect.width - 6, height: max(2.5, h * 0.05)))
 
-        // Dark rear bumper + twin red taillights
+        // Dark horizontal rear bumper + twin red taillights
         let bumperRect = CGRect(x: rect.minX + w * 0.06, y: cargoRect.maxY, width: w * 0.88, height: h * 0.10)
         ctx.setFillColor(UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 1).cgColor)
         ctx.addPath(UIBezierPath(roundedRect: bumperRect, cornerRadius: 2).cgPath)
@@ -1795,11 +1875,14 @@ final class AdasRoadView: UIView {
         ctx.restoreGState()
     }
 
-    /// 3D rear-perspective Passenger Bus / Coach
-    private func draw3DBus(ctx: CGContext, rect: CGRect) {
+    /// Upright 1-point perspective Passenger Bus / Coach (flat rear + receding inner side windows)
+    private func draw3DBus(ctx: CGContext, rect: CGRect, perspectiveSkew: CGFloat) {
         ctx.saveGState()
         let w = rect.width
         let h = rect.height
+        let bodyRect = CGRect(x: rect.minX + w * 0.04, y: rect.minY + h * 0.20, width: w * 0.92, height: h * 0.70)
+        let roofDepthY = -h * 0.17
+        let sideDepthX = perspectiveSkew * w * 0.28
 
         // Tires
         ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 1).cgColor)
@@ -1809,27 +1892,69 @@ final class AdasRoadView: UIView {
         ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.08 - wheelW, y: rect.maxY - wheelH, width: wheelW, height: wheelH), cornerRadius: 2).cgPath)
         ctx.fillPath()
 
-        // 3D coach roof + A/C pod
+        // Receding inner side body + tinted window band
+        if abs(sideDepthX) > 1.5 {
+            let sidePath = UIBezierPath()
+            if sideDepthX > 0 {
+                let frontX = bodyRect.maxX - abs(sideDepthX) * 0.62
+                sidePath.move(to: CGPoint(x: bodyRect.maxX, y: bodyRect.minY))
+                sidePath.addLine(to: CGPoint(x: bodyRect.maxX, y: bodyRect.maxY))
+                sidePath.addLine(to: CGPoint(x: frontX, y: bodyRect.maxY + roofDepthY * 0.68))
+                sidePath.addLine(to: CGPoint(x: frontX, y: bodyRect.minY + roofDepthY))
+            } else {
+                let frontX = bodyRect.minX + abs(sideDepthX) * 0.62
+                sidePath.move(to: CGPoint(x: bodyRect.minX, y: bodyRect.minY))
+                sidePath.addLine(to: CGPoint(x: bodyRect.minX, y: bodyRect.maxY))
+                sidePath.addLine(to: CGPoint(x: frontX, y: bodyRect.maxY + roofDepthY * 0.68))
+                sidePath.addLine(to: CGPoint(x: frontX, y: bodyRect.minY + roofDepthY))
+            }
+            sidePath.close()
+            ctx.setFillColor(UIColor(red: 168/255, green: 139/255, blue: 215/255, alpha: 1).cgColor)
+            ctx.addPath(sidePath.cgPath)
+            ctx.fillPath()
+
+            let winPath = UIBezierPath()
+            let winTopY = bodyRect.minY + h * 0.07
+            let winBotY = bodyRect.minY + h * 0.34
+            if sideDepthX > 0 {
+                let frontX = bodyRect.maxX - abs(sideDepthX) * 0.54
+                winPath.move(to: CGPoint(x: bodyRect.maxX - 1, y: winTopY))
+                winPath.addLine(to: CGPoint(x: bodyRect.maxX - 1, y: winBotY))
+                winPath.addLine(to: CGPoint(x: frontX, y: winBotY + roofDepthY * 0.72))
+                winPath.addLine(to: CGPoint(x: frontX, y: winTopY + roofDepthY * 0.85))
+            } else {
+                let frontX = bodyRect.minX + abs(sideDepthX) * 0.54
+                winPath.move(to: CGPoint(x: bodyRect.minX + 1, y: winTopY))
+                winPath.addLine(to: CGPoint(x: bodyRect.minX + 1, y: winBotY))
+                winPath.addLine(to: CGPoint(x: frontX, y: winBotY + roofDepthY * 0.72))
+                winPath.addLine(to: CGPoint(x: frontX, y: winTopY + roofDepthY * 0.85))
+            }
+            winPath.close()
+            ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.88).cgColor)
+            ctx.addPath(winPath.cgPath)
+            ctx.fillPath()
+        }
+
+        // True 1-point perspective roof + A/C pod
+        let roofShift = sideDepthX * 0.45
         let roofPath = UIBezierPath()
-        roofPath.move(to: CGPoint(x: rect.minX + w * 0.12, y: rect.minY))
-        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.12, y: rect.minY))
-        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.04, y: rect.minY + h * 0.22))
-        roofPath.addLine(to: CGPoint(x: rect.minX + w * 0.04, y: rect.minY + h * 0.22))
+        roofPath.move(to: CGPoint(x: bodyRect.minX + w * 0.06 + roofShift, y: bodyRect.minY + roofDepthY))
+        roofPath.addLine(to: CGPoint(x: bodyRect.maxX - w * 0.06 + roofShift, y: bodyRect.minY + roofDepthY))
+        roofPath.addLine(to: CGPoint(x: bodyRect.maxX, y: bodyRect.minY + 1))
+        roofPath.addLine(to: CGPoint(x: bodyRect.minX, y: bodyRect.minY + 1))
         roofPath.close()
         ctx.setFillColor(UIColor(red: 233/255, green: 213/255, blue: 255/255, alpha: 1).cgColor)
         ctx.addPath(roofPath.cgPath)
         ctx.fillPath()
 
-        // Roof A/C unit
         ctx.setFillColor(UIColor(red: 192/255, green: 132/255, blue: 252/255, alpha: 0.95).cgColor)
-        let acRect = CGRect(x: rect.midX - w * 0.22, y: rect.minY + h * 0.04, width: w * 0.44, height: h * 0.10)
+        let acRect = CGRect(x: rect.midX - w * 0.20 + roofShift * 0.5, y: bodyRect.minY + roofDepthY * 0.75, width: w * 0.40, height: h * 0.09)
         ctx.addPath(UIBezierPath(roundedRect: acRect, cornerRadius: 3).cgPath)
         ctx.fillPath()
 
-        // Main bus rear body
-        let bodyRect = CGRect(x: rect.minX + w * 0.04, y: rect.minY + h * 0.20, width: w * 0.92, height: h * 0.70)
+        // Main upright bus rear body
         ctx.setFillColor(UIColor(red: 216/255, green: 180/255, blue: 254/255, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: bodyRect, cornerRadius: 5).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: bodyRect, cornerRadius: 4.5).cgPath)
         ctx.fillPath()
 
         // Dark panoramic rear windshield
@@ -1838,7 +1963,7 @@ final class AdasRoadView: UIView {
         ctx.addPath(UIBezierPath(roundedRect: glassRect, cornerRadius: 3).cgPath)
         ctx.fillPath()
 
-        // Twin wide coach taillights
+        // Twin wide horizontal coach taillights
         ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1).cgColor)
         let tlW = w * 0.20
         let tlH = max(3.0, h * 0.06)
