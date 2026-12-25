@@ -160,6 +160,11 @@ struct TelemetrySnapshot {
     var osmNodes: [OsmCameraNode] = []
     var osmRoadGeometries: [OsmRoadGeometry] = []
     var osmSuperMapFeatures: [OsmSuperMapFeature] = []
+    var hdTiles: [PrecomputedHdTile] = []
+    var hdTileRevision: Int = 0
+    var snappedCoordinate: CLLocationCoordinate2D? = nil
+    var snappedLaneIndex: Int? = nil
+    var snappedTurnPermissions: [String] = []
     var nearbyCameraMeters: Int? = nil
     var nearbyCameraIsRedLight: Bool = false
     var aiCameraActive: Bool = false

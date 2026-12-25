@@ -58,7 +58,7 @@ final class OsmRoadDataEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 14
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/3.3.0 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/3.4.0 (iOS)"]
         session = URLSession(configuration: cfg)
         loadCameraCache()
         loadSuperMapTileCache()
@@ -83,6 +83,23 @@ final class OsmRoadDataEngine {
 
     @discardableResult
     private func applyCachedSuperMapTileIfAvailable(around coord: CLLocationCoordinate2D) -> Bool {
+        // 1. Fast-path: serve precomputed Slippy Map Z15 tiles directly from RAM NSCache / Z15 Disk Cache
+        let z15Tiles = LaneTileCacheManager.shared.cachedTiles(around: coord)
+        if !z15Tiles.isEmpty {
+            let cur = TelemetryStore.shared.snapshot
+            let curKeys = Set(cur.hdTiles.map { $0.tileKey })
+            let newKeys = Set(z15Tiles.map { $0.tileKey })
+            if cur.hdTiles.isEmpty || curKeys != newKeys {
+                TelemetryStore.shared.update { snap in
+                    snap.osmDataReady = true
+                    snap.hdTiles = z15Tiles
+                    snap.hdTileRevision += 1
+                }
+            }
+            return true
+        }
+
+        // 2. Fallback: upgrade legacy cached raw roads asynchronously via LaneTileCacheManager
         let key = tileKey(for: coord)
         cacheLock.lock()
         let tile = superMapTiles[key]
@@ -94,6 +111,12 @@ final class OsmRoadDataEngine {
                 snap.osmDataReady = true
                 snap.osmRoadGeometries = hit.roads
                 snap.osmSuperMapFeatures = hit.features
+            }
+            LaneTileCacheManager.shared.buildAndCacheTilesAsync(roads: hit.roads, features: hit.features, center: coord) { built in
+                TelemetryStore.shared.update { snap in
+                    snap.hdTiles = built
+                    snap.hdTileRevision += 1
+                }
             }
         }
         return true
@@ -187,7 +210,28 @@ final class OsmRoadDataEngine {
         let centerLat = (south + north) * 0.5
         let centerLon = (west + east) * 0.5
         let center = CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon)
-        applyCachedSuperMapTileIfAvailable(around: center)
+
+        // Serve cached Slippy Z15 tiles covering the visible viewport immediately (0ms pan/zoom latency!)
+        let neededKeys = SlippyTileKey.tileKeysCovering(south: south, west: west, north: north, east: east, zoom: 15)
+        let cachedRegionTiles = LaneTileCacheManager.shared.cachedTiles(coveringSouth: south, west: west, north: north, east: east)
+        if !cachedRegionTiles.isEmpty {
+            let cur = TelemetryStore.shared.snapshot
+            let curKeys = Set(cur.hdTiles.map { $0.tileKey })
+            let hitKeys = Set(cachedRegionTiles.map { $0.tileKey })
+            if cur.hdTiles.isEmpty || !hitKeys.isSubset(of: curKeys) {
+                TelemetryStore.shared.update { snap in
+                    snap.osmDataReady = true
+                    snap.hdTiles = cachedRegionTiles
+                    snap.hdTileRevision += 1
+                }
+            }
+            // If every Slippy Z15 tile covering this viewport is already cached, skip redundant Overpass fetch!
+            if cachedRegionTiles.count >= neededKeys.count {
+                return
+            }
+        } else {
+            applyCachedSuperMapTileIfAvailable(around: center)
+        }
 
         let latPad = min(0.006, max(0.0022, (north - south) * 0.55))
         let lonPad = min(0.006, max(0.0022, (east - west) * 0.55))
@@ -592,6 +636,19 @@ final class OsmRoadDataEngine {
         }
         let orderedFeatures = superMapFeaturesById.values.sorted { $0.1 < $1.1 }.prefix(80).map { $0.0 }
         persistSuperMapTile(for: centerCoord, roads: orderedGeoms, features: orderedFeatures)
+
+        // Compile & cache Slippy Z15 precomputed HD tiles off-main-thread (`Task.detached`), then publish to UI
+        LaneTileCacheManager.shared.buildAndCacheTilesAsync(
+            roads: orderedGeoms,
+            features: orderedFeatures,
+            center: centerCoord
+        ) { builtTiles in
+            TelemetryStore.shared.update { snap in
+                snap.osmDataReady = true
+                snap.hdTiles = builtTiles
+                snap.hdTileRevision += 1
+            }
+        }
 
         TelemetryStore.shared.update { snap in
             snap.osmDataReady = true

@@ -1,50 +1,61 @@
 import UIKit
 import MapKit
 import CoreLocation
+import CoreText
 
-// MARK: - GOFA SuperMap HD Overlay (Thread-Safe Value Snapshot)
-/// High-definition lane-level vector road overlay rendered directly on MKMapView.
-/// All data is snapshotted as immutable values on the main thread because
-/// MKOverlayRenderer.draw(_:zoomScale:in:) executes on background MapKit tile threads.
+// MARK: - GOFA SuperMap HD Overlay (Precomputed Z15 Tiles, Thread-Safe Snapshot)
+/// High-definition lane-level vector overlay backed by precomputed Slippy Map Z15 tiles
+/// from `LaneTileCacheManager`. Zero heavy geometry/offset computation happens on draw().
 final class SuperMapHdOverlay: NSObject, MKOverlay {
-    let roads: [OsmRoadGeometry]
-    let features: [OsmSuperMapFeature]
+    let tiles: [PrecomputedHdTile]
     let isDarkMode: Bool
+    let navTurnDirection: Int
+    let navTurnDistanceMeters: Int?
+    let userCoordinate: CLLocationCoordinate2D?
+    let userCourseDeg: Double
     let boundingMapRect: MKMapRect
     let coordinate: CLLocationCoordinate2D
 
-    init(roads: [OsmRoadGeometry], features: [OsmSuperMapFeature], isDarkMode: Bool) {
-        self.roads = roads
-        self.features = features
+    init(
+        tiles: [PrecomputedHdTile],
+        isDarkMode: Bool,
+        navTurnDirection: Int = 0,
+        navTurnDistanceMeters: Int? = nil,
+        userCoordinate: CLLocationCoordinate2D? = nil,
+        userCourseDeg: Double = 0
+    ) {
+        self.tiles = tiles
         self.isDarkMode = isDarkMode
+        self.navTurnDirection = navTurnDirection
+        self.navTurnDistanceMeters = navTurnDistanceMeters
+        self.userCoordinate = userCoordinate
+        self.userCourseDeg = userCourseDeg
 
         var unionRect = MKMapRect.null
-        var refLat: Double = 10.8231
+        var refLat: Double = userCoordinate?.latitude ?? 10.8231
         var hasRefLat = false
 
-        for road in roads {
-            for c in road.coordinates {
-                if !hasRefLat {
-                    refLat = c.latitude
-                    hasRefLat = true
+        for tile in tiles {
+            for surf in tile.roadSurfaces {
+                for c in surf.coordinates {
+                    if !hasRefLat {
+                        refLat = c.latitude
+                        hasRefLat = true
+                    }
+                    let pt = MKMapPoint(CLLocationCoordinate2D(latitude: c.latitude, longitude: c.longitude))
+                    let r = MKMapRect(x: pt.x, y: pt.y, width: 0, height: 0)
+                    unionRect = unionRect.isNull ? r : unionRect.union(r)
                 }
-                let pt = MKMapPoint(CLLocationCoordinate2D(latitude: c.latitude, longitude: c.longitude))
+            }
+            for cw in tile.crosswalks {
+                let pt = MKMapPoint(CLLocationCoordinate2D(latitude: cw.coordinate.latitude, longitude: cw.coordinate.longitude))
                 let r = MKMapRect(x: pt.x, y: pt.y, width: 0, height: 0)
                 unionRect = unionRect.isNull ? r : unionRect.union(r)
             }
         }
-        for f in features {
-            if !hasRefLat {
-                refLat = f.latitude
-                hasRefLat = true
-            }
-            let pt = MKMapPoint(CLLocationCoordinate2D(latitude: f.latitude, longitude: f.longitude))
-            let r = MKMapRect(x: pt.x, y: pt.y, width: 0, height: 0)
-            unionRect = unionRect.isNull ? r : unionRect.union(r)
-        }
 
         if unionRect.isNull {
-            let fallback = CLLocationCoordinate2D(latitude: 10.8231, longitude: 106.6297)
+            let fallback = userCoordinate ?? CLLocationCoordinate2D(latitude: 10.8231, longitude: 106.6297)
             let pt = MKMapPoint(fallback)
             unionRect = MKMapRect(x: pt.x - 1000, y: pt.y - 1000, width: 2000, height: 2000)
             self.boundingMapRect = unionRect
@@ -59,157 +70,272 @@ final class SuperMapHdOverlay: NSObject, MKOverlay {
     }
 }
 
-// MARK: - GOFA SuperMap HD Renderer
+// MARK: - GOFA SuperMap HD 60 FPS Renderer
+/// Renders strictly ordered Z-Index layers from precomputed Slippy Z15 tiles:
+/// Base Map -> Monolithic Asphalt (#2A303C, butt caps + 20m taper polygons)
+/// -> Detailed Lane Dividers (zoomLevel >= 16.5)
+/// -> Crosswalks, Stop Lines & Painted Lane Arrows (zoomLevel >= 16.5)
+/// -> Glowing Cyan Guidance Path (< 200m to maneuver)
+/// -> Road Name Labels (2.0pt #1C2029 CoreText halo)
+/// -> MapKit Vehicle Puck Annotation (rendered above overlay).
 final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
     private let hdOverlay: SuperMapHdOverlay
 
-    private struct PreparedRoad {
-        let road: OsmRoadGeometry
+    private struct RenderSurface {
         let mapPoints: [MKMapPoint]
-        let laneWidthM: CGFloat
-        let roadWidthM: CGFloat
-        let startIsIntersection: Bool
-        let endIsIntersection: Bool
-        let refLat: Double
+        let taperPolygonMapPoints: [MKMapPoint]
+        let widthM: CGFloat
+        let layer: Int
+        let isBridge: Bool
+        let isTunnel: Bool
     }
 
-    private struct SnappedFeature {
-        let feature: OsmSuperMapFeature
-        let roadIndex: Int
+    private struct RenderDivider {
+        let mapPoints: [MKMapPoint]
+        let kind: LaneDividerKind
+        let layer: Int
+        let isBridge: Bool
+        let isTunnel: Bool
+    }
+
+    private struct RenderArrow {
         let mapPoint: MKMapPoint
-        let segStart: MKMapPoint
-        let segEnd: MKMapPoint
-        let distFromEndM: Double
-        let metersPerMapPt: Double
-        let road: OsmRoadGeometry
+        let headingRad: CGFloat
+        let token: String
+        let layer: Int
+        let isBridge: Bool
+    }
+
+    private struct RenderCrosswalk {
+        let mapPoint: MKMapPoint
+        let angleRad: CGFloat
         let roadWidthM: CGFloat
-        let laneWidthM: CGFloat
+        let isOneWay: Bool
+        let isTrafficSignal: Bool
+        let layer: Int
+        let isBridge: Bool
     }
 
-    private struct NodeKey: Hashable {
-        let latQ: Int
-        let lonQ: Int
+    private struct RenderLabel {
+        let mapPoint: MKMapPoint
+        let text: String
+        let tangentDeg: Double
+        let layer: Int
+        let isBridge: Bool
+        let isMajor: Bool
     }
 
-    private let preparedRoads: [PreparedRoad]
-    private let snappedFeatures: [SnappedFeature]
+    private struct RenderGuidanceLane {
+        let mapPoints: [MKMapPoint]
+        let layer: Int
+        let isBridge: Bool
+    }
+
+    private let sortedLayerBuckets: [Int]
+    private let surfacesByLayer: [Int: [RenderSurface]]
+    private let dividersByLayer: [Int: [RenderDivider]]
+    private let arrowsByLayer: [Int: [RenderArrow]]
+    private let crosswalksByLayer: [Int: [RenderCrosswalk]]
+    private let labelsByLayer: [Int: [RenderLabel]]
+    private let guidanceLanesByLayer: [Int: [RenderGuidanceLane]]
 
     init(overlay: SuperMapHdOverlay) {
         self.hdOverlay = overlay
 
-        // Count endpoint/vertex occurrences to detect real intersections for clean dash trimming
-        var nodeCounts: [NodeKey: Int] = [:]
-        for road in overlay.roads {
-            var seenInWay = Set<NodeKey>()
-            for c in road.coordinates {
-                let key = NodeKey(latQ: Int((c.latitude * 45000.0).rounded()), lonQ: Int((c.longitude * 45000.0).rounded()))
-                if seenInWay.insert(key).inserted {
-                    nodeCounts[key, default: 0] += 1
+        var seenSurfaceIds = Set<Int64>()
+        var seenArrowKeys = Set<String>()
+        var seenCrosswalkIds = Set<Int64>()
+        var seenLabelIds = Set<Int64>()
+        var seenCenterlineKeys = Set<String>()
+
+        var surfMap: [Int: [RenderSurface]] = [:]
+        var divMap: [Int: [RenderDivider]] = [:]
+        var arrMap: [Int: [RenderArrow]] = [:]
+        var cwMap: [Int: [RenderCrosswalk]] = [:]
+        var lblMap: [Int: [RenderLabel]] = [:]
+        var guideMap: [Int: [RenderGuidanceLane]] = [:]
+        var allLayers = Set<Int>()
+
+        let shouldComputeGuidance = (overlay.navTurnDirection != 0)
+            && ((overlay.navTurnDistanceMeters ?? 999) <= 200)
+            && (overlay.userCoordinate != nil)
+
+        var candidateCenterlines: [PrecomputedLaneCenterline] = []
+
+        for tile in overlay.tiles {
+            var tileAcceptedRoadIds = Set<Int64>()
+
+            for s in tile.roadSurfaces where s.coordinates.count >= 2 {
+                if !seenSurfaceIds.insert(s.roadId).inserted { continue }
+                tileAcceptedRoadIds.insert(s.roadId)
+                let grade = Self.effectiveGrade(layer: s.layer, isBridge: s.isBridge, isTunnel: s.isTunnel)
+                allLayers.insert(grade)
+                let mps = s.coordinates.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+                let taperMps = s.taperPolygonCoords.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+                surfMap[grade, default: []].append(RenderSurface(
+                    mapPoints: mps,
+                    taperPolygonMapPoints: taperMps,
+                    widthM: CGFloat(max(3.5, s.widthM)),
+                    layer: grade,
+                    isBridge: s.isBridge || grade > 0,
+                    isTunnel: s.isTunnel || grade < 0
+                ))
+            }
+
+            for d in tile.laneDividers where d.coordinates.count >= 2 {
+                guard tileAcceptedRoadIds.contains(d.roadId) else { continue }
+                let grade = Self.effectiveGrade(layer: d.layer, isBridge: d.isBridge, isTunnel: d.isTunnel)
+                allLayers.insert(grade)
+                let mps = d.coordinates.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+                divMap[grade, default: []].append(RenderDivider(
+                    mapPoints: mps,
+                    kind: d.kind,
+                    layer: grade,
+                    isBridge: d.isBridge || grade > 0,
+                    isTunnel: d.isTunnel || grade < 0
+                ))
+            }
+
+            for a in tile.laneArrows {
+                let aKey = "\(a.roadId)_\(a.laneIndex)_\(Int((a.coordinate.latitude * 10000).rounded()))"
+                if !seenArrowKeys.insert(aKey).inserted { continue }
+                let grade = Self.effectiveGrade(layer: a.layer, isBridge: a.isBridge, isTunnel: false)
+                allLayers.insert(grade)
+                arrMap[grade, default: []].append(RenderArrow(
+                    mapPoint: MKMapPoint(CLLocationCoordinate2D(latitude: a.coordinate.latitude, longitude: a.coordinate.longitude)),
+                    headingRad: CGFloat(a.headingDeg * .pi / 180.0),
+                    token: a.token,
+                    layer: grade,
+                    isBridge: a.isBridge || grade > 0
+                ))
+            }
+
+            for cw in tile.crosswalks {
+                if !seenCrosswalkIds.insert(cw.id).inserted { continue }
+                let grade = Self.effectiveGrade(layer: cw.layer, isBridge: cw.isBridge, isTunnel: false)
+                allLayers.insert(grade)
+                // Compass bearing (0=N, 90=E) to CoreGraphics screen angle (0=+X East, +pi/2=+Y South)
+                let screenAngleRad = CGFloat((cw.tangentDeg - 90.0) * .pi / 180.0)
+                cwMap[grade, default: []].append(RenderCrosswalk(
+                    mapPoint: MKMapPoint(CLLocationCoordinate2D(latitude: cw.coordinate.latitude, longitude: cw.coordinate.longitude)),
+                    angleRad: screenAngleRad,
+                    roadWidthM: CGFloat(max(3.5, cw.roadWidthM)),
+                    isOneWay: cw.isOneWay,
+                    isTrafficSignal: cw.isTrafficSignal,
+                    layer: grade,
+                    isBridge: cw.isBridge || grade > 0
+                ))
+            }
+
+            for lbl in tile.roadLabels {
+                if !seenLabelIds.insert(lbl.roadId).inserted { continue }
+                let grade = Self.effectiveGrade(layer: lbl.layer, isBridge: lbl.isBridge, isTunnel: false)
+                allLayers.insert(grade)
+                lblMap[grade, default: []].append(RenderLabel(
+                    mapPoint: MKMapPoint(CLLocationCoordinate2D(latitude: lbl.coordinate.latitude, longitude: lbl.coordinate.longitude)),
+                    text: lbl.text,
+                    tangentDeg: lbl.tangentDeg,
+                    layer: grade,
+                    isBridge: lbl.isBridge || grade > 0,
+                    isMajor: lbl.isMajor
+                ))
+            }
+
+            if shouldComputeGuidance {
+                for cl in tile.laneCenterlines where cl.coordinates.count >= 2 && !cl.isTunnel {
+                    let clKey = "\(cl.roadId)_\(cl.laneIndex)"
+                    if seenCenterlineKeys.insert(clKey).inserted {
+                        candidateCenterlines.append(cl)
+                    }
                 }
             }
         }
 
-        var prep: [PreparedRoad] = []
-        prep.reserveCapacity(overlay.roads.count)
-        for road in overlay.roads {
-            guard road.coordinates.count >= 2 else { continue }
-            let pts = road.coordinates.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
-            let laneW: CGFloat = road.isMajor ? 3.10 : 2.85
-            let roadW: CGFloat = max(4.8, CGFloat(max(1, road.lanes)) * laneW)
-            let firstC = road.coordinates[0]
-            let lastC = road.coordinates[road.coordinates.count - 1]
-            let kStart = NodeKey(latQ: Int((firstC.latitude * 45000.0).rounded()), lonQ: Int((firstC.longitude * 45000.0).rounded()))
-            let kEnd = NodeKey(latQ: Int((lastC.latitude * 45000.0).rounded()), lonQ: Int((lastC.longitude * 45000.0).rounded()))
-            prep.append(PreparedRoad(
-                road: road,
-                mapPoints: pts,
-                laneWidthM: laneW,
-                roadWidthM: roadW,
-                startIsIntersection: (nodeCounts[kStart] ?? 0) >= 2,
-                endIsIntersection: (nodeCounts[kEnd] ?? 0) >= 2,
-                refLat: firstC.latitude
-            ))
-        }
-        self.preparedRoads = prep
-
-        // Pre-snap crossings & traffic signals to nearest ground road segment within 20m
-        var snapped: [SnappedFeature] = []
-        var placedCrossingPoints: [MKMapPoint] = []
-        for f in overlay.features {
-            let fMp = MKMapPoint(CLLocationCoordinate2D(latitude: f.latitude, longitude: f.longitude))
-            let mPerMapPt = max(1e-6, 1.0 / MKMapPointsPerMeterAtLatitude(f.latitude))
-            var bestDistM = 20.0
-            var bestResult: SnappedFeature? = nil
-
-            for (rIdx, pr) in prep.enumerated() {
-                if pr.road.isTunnel || pr.road.layer < 0 { continue }
-                guard pr.mapPoints.count >= 2 else { continue }
-                var totalRemainingM = 0.0
-                var segLengthsM: [Double] = []
-                segLengthsM.reserveCapacity(pr.mapPoints.count - 1)
-                for i in 0..<(pr.mapPoints.count - 1) {
-                    let dx = pr.mapPoints[i + 1].x - pr.mapPoints[i].x
-                    let dy = pr.mapPoints[i + 1].y - pr.mapPoints[i].y
-                    let l = hypot(dx, dy) * mPerMapPt
-                    segLengthsM.append(l)
-                    totalRemainingM += l
-                }
-                var walkedM = 0.0
-                for i in 0..<(pr.mapPoints.count - 1) {
-                    let a = pr.mapPoints[i]
-                    let b = pr.mapPoints[i + 1]
-                    let dx = b.x - a.x
-                    let dy = b.y - a.y
-                    let len2 = dx * dx + dy * dy
-                    if len2 < 1e-6 {
-                        walkedM += segLengthsM[i]
-                        continue
-                    }
-                    let t = max(0.0, min(1.0, ((fMp.x - a.x) * dx + (fMp.y - a.y) * dy) / len2))
-                    let px = a.x + t * dx
-                    let py = a.y + t * dy
-                    let distM = hypot(fMp.x - px, fMp.y - py) * mPerMapPt
-                    if distM < bestDistM {
-                        bestDistM = distM
-                        let distEnd = max(0.0, totalRemainingM - (walkedM + t * segLengthsM[i]))
-                        bestResult = SnappedFeature(
-                            feature: f,
-                            roadIndex: rIdx,
-                            mapPoint: MKMapPoint(x: px, y: py),
-                            segStart: a,
-                            segEnd: b,
-                            distFromEndM: distEnd,
-                            metersPerMapPt: mPerMapPt,
-                            road: pr.road,
-                            roadWidthM: pr.roadWidthM,
-                            laneWidthM: pr.laneWidthM
-                        )
-                    }
-                    walkedM += segLengthsM[i]
-                }
-            }
-
-            if let hit = bestResult {
-                // Deduplicate overlapping crosswalks within 13m (signals still draw even near a crosswalk)
-                if hit.feature.kind == .crossing {
-                    let tooClose = placedCrossingPoints.contains { other in
-                        hypot(hit.mapPoint.x - other.x, hit.mapPoint.y - other.y) * hit.metersPerMapPt < 13.0
-                    }
-                    if tooClose { continue }
-                    placedCrossingPoints.append(hit.mapPoint)
-                }
-                snapped.append(hit)
+        // Select matching target lane for Glowing Cyan Guidance Path (< 200m to maneuver)
+        if shouldComputeGuidance, let userCoord = overlay.userCoordinate {
+            let matching = Self.selectGuidanceCenterlines(
+                from: candidateCenterlines,
+                userCoord: userCoord,
+                userCourseDeg: overlay.userCourseDeg,
+                turnDirection: overlay.navTurnDirection
+            )
+            for cl in matching {
+                let grade = Self.effectiveGrade(layer: cl.layer, isBridge: cl.isBridge, isTunnel: cl.isTunnel)
+                allLayers.insert(grade)
+                let mps = cl.coordinates.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+                guideMap[grade, default: []].append(RenderGuidanceLane(
+                    mapPoints: mps,
+                    layer: grade,
+                    isBridge: cl.isBridge || grade > 0
+                ))
             }
         }
-        self.snappedFeatures = snapped
 
+        self.sortedLayerBuckets = allLayers.sorted()
+        self.surfacesByLayer = surfMap
+        self.dividersByLayer = divMap
+        self.arrowsByLayer = arrMap
+        self.crosswalksByLayer = cwMap
+        self.labelsByLayer = lblMap
+        self.guidanceLanesByLayer = guideMap
         super.init(overlay: overlay)
     }
 
-    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in ctx: CGContext) {
-        guard !preparedRoads.isEmpty else { return }
+    private static func effectiveGrade(layer: Int, isBridge: Bool, isTunnel: Bool) -> Int {
+        if isTunnel { return min(-1, layer) }
+        if isBridge { return max(1, layer) }
+        return layer
+    }
 
-        // Compute exact renderer points-per-meter at overlay reference latitude
+    private static func selectGuidanceCenterlines(
+        from centerlines: [PrecomputedLaneCenterline],
+        userCoord: CLLocationCoordinate2D,
+        userCourseDeg: Double,
+        turnDirection: Int
+    ) -> [PrecomputedLaneCenterline] {
+        let cosLat = max(0.2, cos(userCoord.latitude * .pi / 180.0))
+        var scored: [(PrecomputedLaneCenterline, Double)] = []
+
+        for cl in centerlines {
+            // Check turn_permissions compatibility with upcoming maneuver
+            let matchesTurn: Bool
+            if turnDirection < 0 {
+                matchesTurn = cl.turnPermissions.contains { $0.contains("left") || $0 == "reverse" }
+            } else if turnDirection > 0 {
+                matchesTurn = cl.turnPermissions.contains { $0.contains("right") }
+            } else {
+                matchesTurn = cl.turnPermissions.contains { $0 == "through" || $0 == "none" }
+            }
+            guard matchesTurn else { continue }
+
+            // Check heading alignment (< 52 deg)
+            var hDiff = abs(cl.bearingDeg - userCourseDeg).truncatingRemainder(dividingBy: 360.0)
+            if hDiff > 180.0 { hDiff = 360.0 - hDiff }
+            guard hDiff <= 52.0 else { continue }
+
+            // Find min distance to user coordinate (within 150m guidance corridor)
+            var minDistM = Double.greatestFiniteMagnitude
+            for c in cl.coordinates {
+                let dx = (c.longitude - userCoord.longitude) * 111320.0 * cosLat
+                let dy = (c.latitude - userCoord.latitude) * 111320.0
+                let d = hypot(dx, dy)
+                if d < minDistM { minDistM = d }
+            }
+            if minDistM <= 150.0 {
+                scored.append((cl, minDistM))
+            }
+        }
+        return scored.sorted { $0.1 < $1.1 }.prefix(2).map { $0.0 }
+    }
+
+    // MARK: - 60 FPS CoreGraphics / CoreText Draw Pass
+    override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in ctx: CGContext) {
+        guard !sortedLayerBuckets.isEmpty else { return }
+
+        // Exact Mercator Zoom Level from MKZoomScale (spec gate: zoomLevel >= 16.5 for detailed lane markings)
+        let zoomLevel = log2(max(1e-9, Double(zoomScale) * MKMapSize.world.width / 256.0))
+        guard zoomLevel >= 15.0 else { return }
+
         let refCoord = hdOverlay.coordinate
         let mpA = MKMapPoint(refCoord)
         let mpB = MKMapPoint(CLLocationCoordinate2D(latitude: refCoord.latitude + 0.0001, longitude: refCoord.longitude))
@@ -217,282 +343,303 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         let ptB = point(for: mpB)
         let ptsPerMeter = CGFloat(hypot(ptB.x - ptA.x, ptB.y - ptA.y) / 11.132)
         guard ptsPerMeter > 0.0001 else { return }
-        let screenPtsPerMeter = ptsPerMeter * zoomScale
-        guard screenPtsPerMeter >= 1.05 else { return }
 
         let isDark = hdOverlay.isDarkMode
-        let hdAlpha = min(1.0, max(0.0, (screenPtsPerMeter - 1.05) / 1.10))
+        let showDetailedLanes = (zoomLevel >= 16.5)
+        let detailAlpha: CGFloat = showDetailedLanes
+            ? CGFloat(min(1.0, max(0.35, (zoomLevel - 16.3) / 0.65)))
+            : 0.0
+        let surfaceAlpha: CGFloat = CGFloat(min(1.0, max(0.0, (zoomLevel - 15.0) / 0.75)))
 
-        // Static RGB palette (strictly thread-safe, harmonizes with Apple Maps light & dark modes)
-        let curbColor = isDark
-            ? UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.40).cgColor
-            : UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.32).cgColor
-        let edgeWhite = isDark
-            ? UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.72).cgColor
-            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.94).cgColor
+        // Exact spec palette: Monolithic Asphalt `#2A303C` (dark) / clean cartographic slate (light)
         let asphaltColor = isDark
-            ? UIColor(red: 49/255, green: 63/255, blue: 84/255, alpha: 1.0).cgColor
-            : UIColor(red: 141/255, green: 149/255, blue: 163/255, alpha: 1.0).cgColor
-        let laneWhite = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.88 * hdAlpha).cgColor
-        let centerYellow = UIColor(red: 234/255, green: 179/255, blue: 8/255, alpha: 0.88 * hdAlpha).cgColor
-        let bridgeShadowColor = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: isDark ? 0.28 : 0.20).cgColor
+            ? UIColor(red: 42/255, green: 48/255, blue: 60/255, alpha: surfaceAlpha).cgColor
+            : UIColor(red: 141/255, green: 149/255, blue: 163/255, alpha: surfaceAlpha).cgColor
+        let bridgeShadowColor = UIColor(red: 10/255, green: 14/255, blue: 24/255, alpha: (isDark ? 0.36 : 0.24) * surfaceAlpha).cgColor
+        let edgeSolidWhite = isDark
+            ? UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.78 * detailAlpha).cgColor
+            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.94 * detailAlpha).cgColor
+        let dashedWhite = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.90 * detailAlpha).cgColor
+        let doubleYellow = UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 0.92 * detailAlpha).cgColor
+        let tunnelAsphalt = UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 0.22 * surfaceAlpha).cgColor
+        let tunnelDash = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.72 * surfaceAlpha).cgColor
 
-        // Partition roads by grade separation
-        var tunnels: [PreparedRoad] = []
-        var ground: [PreparedRoad] = []
-        var bridges: [PreparedRoad] = []
-        for pr in preparedRoads {
-            if pr.road.isTunnel || pr.road.layer < 0 {
-                tunnels.append(pr)
-            } else if pr.road.isBridge || pr.road.layer > 0 {
-                bridges.append(pr)
-            } else {
-                ground.append(pr)
-            }
-        }
-
-        // Convert MKMapPoints into CGPoints once per tile draw
         func toCG(_ mps: [MKMapPoint]) -> [CGPoint] {
             mps.map { point(for: $0) }
         }
 
-        func strokeRoadList(_ list: [(PreparedRoad, [CGPoint])], widthDeltaM: CGFloat, color: CGColor, cap: CGLineCap) {
-            ctx.saveGState()
-            ctx.setStrokeColor(color)
-            ctx.setLineCap(cap)
-            ctx.setLineJoin(.round)
-            for (pr, pts) in list where pts.count >= 2 {
-                ctx.setLineWidth(max(1.0, (pr.roadWidthM + widthDeltaM) * ptsPerMeter))
-                ctx.beginPath()
-                ctx.move(to: pts[0])
-                for i in 1..<pts.count {
-                    ctx.addLine(to: pts[i])
-                }
-                ctx.strokePath()
-            }
-            ctx.restoreGState()
-        }
-
-        func drawInternalMarkings(for list: [(PreparedRoad, [CGPoint])]) {
-            guard hdAlpha > 0.05 else { return }
-            let trimPts = 6.5 * ptsPerMeter
-            let dashW = max(0.7, 0.24 * ptsPerMeter)
-            ctx.saveGState()
-            ctx.setLineCap(.butt)
-            ctx.setLineJoin(.round)
-            ctx.setLineWidth(dashW)
-
-            for (pr, rawPts) in list where rawPts.count >= 2 {
-                let pts = trimPolylineEnds(
-                    rawPts,
-                    trimStart: pr.startIsIntersection ? trimPts : 0,
-                    trimEnd: pr.endIsIntersection ? trimPts : 0
-                )
-                guard pts.count >= 2 else { continue }
-                let lanes = max(1, pr.road.lanes)
-
-                if pr.road.isOneWay && lanes >= 2 {
-                    ctx.setStrokeColor(laneWhite)
-                    ctx.setLineDash(phase: 0, lengths: [3.4 * ptsPerMeter, 4.8 * ptsPerMeter])
-                    for k in 1..<lanes {
-                        let offPts = (-CGFloat(lanes) * 0.5 + CGFloat(k)) * pr.laneWidthM * ptsPerMeter
-                        let offPath = offsetPoints(pts, by: offPts)
-                        strokePolyline(offPath, in: ctx)
-                    }
-                } else if !pr.road.isOneWay {
-                    if lanes <= 2 {
-                        ctx.setStrokeColor(centerYellow)
-                        ctx.setLineDash(phase: 0, lengths: [3.2 * ptsPerMeter, 4.6 * ptsPerMeter])
+        // Strict Bottom-to-Top Z-Index by OSM `layer` / `bridge=yes`
+        // Order per layer: Asphalt -> Lane Dividers -> Crosswalks -> Arrows -> Glowing Cyan Guidance -> Road Labels
+        for grade in sortedLayerBuckets {
+            // 1. MONOLITHIC ROAD ASPHALT SURFACE (`road-asphalt-surface`: butt caps, round joins, zero pill artifacts!)
+            if let surfaces = surfacesByLayer[grade], !surfaces.isEmpty {
+                // Soft drop shadow beneath elevated bridges/overpasses
+                if grade > 0 {
+                    ctx.saveGState()
+                    ctx.setStrokeColor(bridgeShadowColor)
+                    ctx.setLineCap(.butt)
+                    ctx.setLineJoin(.round)
+                    for surf in surfaces {
+                        let pts = toCG(surf.mapPoints)
+                        guard pts.count >= 2 else { continue }
+                        ctx.setLineWidth(max(1.0, (surf.widthM + 1.35) * ptsPerMeter))
                         strokePolyline(pts, in: ctx)
-                    } else {
-                        // Solid double-yellow median on wide two-way boulevards + white dashed half-lanes
-                        ctx.setStrokeColor(centerYellow)
-                        ctx.setLineDash(phase: 0, lengths: [])
-                        let sep = max(0.5, 0.28 * ptsPerMeter)
-                        strokePolyline(offsetPoints(pts, by: -sep), in: ctx)
-                        strokePolyline(offsetPoints(pts, by: sep), in: ctx)
-
-                        let halfLanes = max(1, lanes / 2)
-                        if halfLanes >= 2 {
-                            ctx.setStrokeColor(laneWhite)
-                            ctx.setLineDash(phase: 0, lengths: [3.4 * ptsPerMeter, 4.8 * ptsPerMeter])
-                            for k in 1..<halfLanes {
-                                let d = CGFloat(k) * pr.laneWidthM * ptsPerMeter
-                                strokePolyline(offsetPoints(pts, by: d), in: ctx)
-                                strokePolyline(offsetPoints(pts, by: -d), in: ctx)
-                            }
-                        }
                     }
+                    ctx.restoreGState()
                 }
-            }
-            ctx.restoreGState()
-        }
 
-        // 1. Tunnels (dashed purple-indigo underpass corridor)
-        if !tunnels.isEmpty {
-            let tunnelPairs = tunnels.map { ($0, toCG($0.mapPoints)) }
-            strokeRoadList(tunnelPairs, widthDeltaM: 0.4, color: UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 0.22).cgColor, cap: .round)
-            ctx.saveGState()
-            ctx.setStrokeColor(UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.72).cgColor)
-            ctx.setLineDash(phase: 0, lengths: [4.2 * ptsPerMeter, 3.6 * ptsPerMeter])
-            ctx.setLineCap(.butt)
-            for (pr, pts) in tunnelPairs where pts.count >= 2 {
-                ctx.setLineWidth(max(1.2, 0.45 * ptsPerMeter))
-                strokePolyline(pts, in: ctx)
-            }
-            ctx.restoreGState()
-        }
-
-        // 2. Ground Roads — Clean Flat-Capped Seamless Cartography (ZERO black sausage end-caps!)
-        let groundPairs = ground.map { ($0, toCG($0.mapPoints)) }
-        strokeRoadList(groundPairs, widthDeltaM: 0.28, color: curbColor, cap: .butt)
-        strokeRoadList(groundPairs, widthDeltaM: 0.16, color: edgeWhite, cap: .butt)
-        strokeRoadList(groundPairs, widthDeltaM: -0.34, color: asphaltColor, cap: .butt)
-
-        // 3. Internal White Dashed / Yellow Centerlines
-        drawInternalMarkings(for: groundPairs)
-
-        // 4. Zebra Crosswalks + Solid White Stop Lines + Mini 3D Traffic Signal Poles
-        var drawnCrosswalkCenters: [CGPoint] = []
-        var signalAnchorsByRoad: [Int: [SnappedFeature]] = [:]
-        if screenPtsPerMeter >= 1.25 {
-            for sf in snappedFeatures {
-                signalAnchorsByRoad[sf.roadIndex, default: []].append(sf)
-                let p = point(for: sf.mapPoint)
-                let a = point(for: sf.segStart)
-                let b = point(for: sf.segEnd)
-                let dx = b.x - a.x
-                let dy = b.y - a.y
-                let len = hypot(dx, dy)
-                guard len > 0.001 else { continue }
-                let tx = dx / len
-                let ty = dy / len
-                let rx = -ty
-                let ry = tx
-                let angle = atan2(ty, tx)
-                let roadW = sf.roadWidthM * ptsPerMeter
-
-                // Asphalt backing patch so dashed lane dividers do not cut through the zebra bars
                 ctx.saveGState()
-                ctx.translateBy(x: p.x, y: p.y)
-                ctx.rotate(by: angle)
-                ctx.setFillColor(asphaltColor)
-                let patchLen = 5.0 * ptsPerMeter
-                let patchW = max(2.0, (sf.roadWidthM - 0.55) * ptsPerMeter)
-                ctx.fill(CGRect(x: -patchLen * 0.5, y: -patchW * 0.5, width: patchLen, height: patchW))
+                let fillCol = (grade < 0) ? tunnelAsphalt : asphaltColor
+                ctx.setStrokeColor(fillCol)
+                ctx.setFillColor(fillCol)
+                ctx.setLineCap(.butt)
+                ctx.setLineJoin(.round)
 
-                // Crisp white Zebra Crosswalk bars spanning carriageway width
-                let usableW = max(1.6, (sf.roadWidthM - 1.1) * ptsPerMeter)
-                let barLen = 3.8 * ptsPerMeter
-                let barW = max(0.8, 0.48 * ptsPerMeter)
-                let step = 0.92 * ptsPerMeter
-                let barCount = max(3, Int((usableW / max(0.5, step)).rounded()))
-                let actualSpan = CGFloat(barCount - 1) * step
-                ctx.setFillColor(UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.94 * hdAlpha).cgColor)
-                for i in 0..<barCount {
-                    let yOff = -actualSpan * 0.5 + CGFloat(i) * step
-                    ctx.fill(CGRect(x: -barLen * 0.5, y: yOff - barW * 0.5, width: barLen, height: barW))
-                }
-
-                // Crisp solid white Stop Line upstream of crosswalk
-                let stopThick = max(0.9, 0.52 * ptsPerMeter)
-                let stopX = -3.1 * ptsPerMeter
-                if sf.road.isOneWay {
-                    ctx.fill(CGRect(x: stopX - stopThick * 0.5, y: -patchW * 0.48, width: stopThick, height: patchW * 0.96))
-                } else {
-                    // Two-way road: stop bar on the right-hand approach half
-                    ctx.fill(CGRect(x: stopX - stopThick * 0.5, y: 0.05 * ptsPerMeter, width: stopThick, height: patchW * 0.46))
+                for surf in surfaces {
+                    if !surf.taperPolygonMapPoints.isEmpty {
+                        // Smooth 20m tapered asphalt polygon (eliminates rectangular step jumps!)
+                        let polyPts = toCG(surf.taperPolygonMapPoints)
+                        if polyPts.count >= 3 {
+                            ctx.beginPath()
+                            ctx.move(to: polyPts[0])
+                            for i in 1..<polyPts.count {
+                                ctx.addLine(to: polyPts[i])
+                            }
+                            ctx.closePath()
+                            ctx.fillPath()
+                        }
+                    } else {
+                        let pts = toCG(surf.mapPoints)
+                        guard pts.count >= 2 else { continue }
+                        ctx.setLineWidth(max(1.0, surf.widthM * ptsPerMeter))
+                        strokePolyline(pts, in: ctx)
+                    }
                 }
                 ctx.restoreGState()
-
-                drawnCrosswalkCenters.append(p)
-
-                // Miniature 3D-style roadside traffic signal & camera pole (GOFA screenshot 2!)
-                if sf.feature.kind == .trafficSignal {
-                    let poleX = p.x - tx * (2.8 * ptsPerMeter) + rx * ((sf.roadWidthM * 0.5 + 2.4) * ptsPerMeter)
-                    let poleY = p.y - ty * (2.8 * ptsPerMeter) + ry * ((sf.roadWidthM * 0.5 + 2.4) * ptsPerMeter)
-                    drawMiniTrafficSignalPole(ctx: ctx, at: CGPoint(x: poleX, y: poleY), ppm: ptsPerMeter, alpha: hdAlpha)
-                }
             }
-        }
 
-        // 5. Painted White Lane Direction Arrows (`turn:lanes` or default approach arrows before crossings/signals)
-        if screenPtsPerMeter >= 1.50 {
-            for (rIdx, pr) in preparedRoads.enumerated() {
-                if pr.road.isTunnel || pr.road.layer < 0 { continue }
-                let lanes = max(1, pr.road.lanes)
-                guard lanes >= 2 else { continue }
-                let hasExplicitTurns = !pr.road.turnLanes.isEmpty
-                let anchors = signalAnchorsByRoad[rIdx] ?? []
-                guard hasExplicitTurns || (pr.road.isOneWay && pr.road.isMajor && !anchors.isEmpty) else { continue }
-
-                let cgPts = toCG(pr.mapPoints)
-                guard cgPts.count >= 2 else { continue }
-                let totalLenPts = polylineLength(cgPts)
-                guard totalLenPts >= 18.0 * ptsPerMeter else { continue }
-
-                let tokens = resolveArrowTokens(explicit: pr.road.turnLanes, lanes: lanes)
-                var targetDistancesPts: [CGFloat] = []
-
-                if let nearestAnchor = anchors.sorted(by: { $0.distFromEndM < $1.distFromEndM }).first {
-                    let anchorDistFromEndPts = CGFloat(nearestAnchor.distFromEndM) * ptsPerMeter
-                    let arrowDistFromEndPts = anchorDistFromEndPts + 15.0 * ptsPerMeter
-                    if arrowDistFromEndPts < totalLenPts - 6.0 * ptsPerMeter {
-                        targetDistancesPts.append(totalLenPts - arrowDistFromEndPts)
-                    }
-                } else if hasExplicitTurns {
-                    let arrowDistFromStart = max(8.0 * ptsPerMeter, totalLenPts - 16.0 * ptsPerMeter)
-                    targetDistancesPts.append(arrowDistFromStart)
-                }
-
-                for distAlong in targetDistancesPts {
-                    guard let sample = samplePolyline(cgPts, atDistance: distAlong) else { continue }
-                    let tooCloseToCrossing = drawnCrosswalkCenters.contains {
-                        hypot($0.x - sample.point.x, $0.y - sample.point.y) < 9.0 * ptsPerMeter
-                    }
-                    if tooCloseToCrossing { continue }
-
-                    let tx = sample.tangent.x
-                    let ty = sample.tangent.y
-                    let rx = -ty
-                    let ry = tx
-                    let headingRad = atan2(tx, -ty)
-
-                    for k in 0..<lanes {
-                        let token = tokens[min(k, tokens.count - 1)]
-                        let offPts = (-CGFloat(lanes) * 0.5 + CGFloat(k) + 0.5) * pr.laneWidthM * ptsPerMeter
-                        let cx = sample.point.x + rx * offPts
-                        let cy = sample.point.y + ry * offPts
+            // 2. LANE DIVIDERS (`lane-dividers`: only when zoomLevel >= 16.5 for 60 FPS GPU optimization!)
+            if let dividers = dividersByLayer[grade], !dividers.isEmpty {
+                for div in dividers {
+                    if div.kind == .tunnelCenterDashed {
+                        let pts = toCG(div.mapPoints)
+                        guard pts.count >= 2 else { continue }
                         ctx.saveGState()
-                        ctx.translateBy(x: cx, y: cy)
-                        ctx.rotate(by: headingRad)
-                        drawPaintedLaneArrow(ctx: ctx, token: token, ppm: ptsPerMeter, alpha: 0.94 * hdAlpha)
+                        ctx.setStrokeColor(tunnelDash)
+                        ctx.setLineCap(.butt)
+                        ctx.setLineJoin(.round)
+                        ctx.setLineWidth(max(1.1, 0.42 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [4.0 * ptsPerMeter, 3.5 * ptsPerMeter])
+                        strokePolyline(pts, in: ctx)
                         ctx.restoreGState()
+                        continue
+                    }
+
+                    guard showDetailedLanes else { continue }
+                    let pts = toCG(div.mapPoints)
+                    guard pts.count >= 2 else { continue }
+
+                    ctx.saveGState()
+                    ctx.setLineCap(.butt)
+                    ctx.setLineJoin(.round)
+                    switch div.kind {
+                    case .edgeSolidWhite:
+                        ctx.setStrokeColor(edgeSolidWhite)
+                        ctx.setLineWidth(max(0.6, 0.22 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [])
+                    case .centerDoubleYellow:
+                        ctx.setStrokeColor(doubleYellow)
+                        ctx.setLineWidth(max(0.7, 0.20 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [])
+                    case .dashedWhite:
+                        ctx.setStrokeColor(dashedWhite)
+                        ctx.setLineWidth(max(0.7, 0.24 * ptsPerMeter))
+                        // Exact spec `[3, 3]` dash ratio with `.butt` caps
+                        ctx.setLineDash(phase: 0, lengths: [3.0 * ptsPerMeter, 3.0 * ptsPerMeter])
+                    case .tunnelCenterDashed:
+                        break
+                    }
+                    strokePolyline(pts, in: ctx)
+                    ctx.restoreGState()
+                }
+            }
+
+            // 3. ZEBRA CROSSWALKS, STOP LINES & MINI 3D TRAFFIC SIGNALS (`zoomLevel >= 16.5`)
+            if showDetailedLanes, let crosswalks = crosswalksByLayer[grade], !crosswalks.isEmpty {
+                for cw in crosswalks {
+                    let p = point(for: cw.mapPoint)
+                    ctx.saveGState()
+                    ctx.translateBy(x: p.x, y: p.y)
+                    ctx.rotate(by: cw.angleRad)
+
+                    // Backing asphalt patch so lane dashes don't intersect zebra bars
+                    ctx.setFillColor(asphaltColor)
+                    let patchLen = 4.8 * ptsPerMeter
+                    let patchW = max(2.0, (cw.roadWidthM - 0.5) * ptsPerMeter)
+                    ctx.fill(CGRect(x: -patchLen * 0.5, y: -patchW * 0.5, width: patchLen, height: patchW))
+
+                    // Crisp white Zebra Crosswalk bars
+                    let usableW = max(1.6, (cw.roadWidthM - 1.0) * ptsPerMeter)
+                    let barLen = 3.6 * ptsPerMeter
+                    let barW = max(0.8, 0.46 * ptsPerMeter)
+                    let step = 0.90 * ptsPerMeter
+                    let barCount = max(3, Int((usableW / max(0.5, step)).rounded()))
+                    let actualSpan = CGFloat(barCount - 1) * step
+                    ctx.setFillColor(UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.94 * detailAlpha).cgColor)
+                    for i in 0..<barCount {
+                        let yOff = -actualSpan * 0.5 + CGFloat(i) * step
+                        ctx.fill(CGRect(x: -barLen * 0.5, y: yOff - barW * 0.5, width: barLen, height: barW))
+                    }
+
+                    // Solid white Stop Line upstream of crosswalk
+                    let stopThick = max(0.9, 0.50 * ptsPerMeter)
+                    let stopX = -3.0 * ptsPerMeter
+                    if cw.isOneWay {
+                        ctx.fill(CGRect(x: stopX - stopThick * 0.5, y: -patchW * 0.48, width: stopThick, height: patchW * 0.96))
+                    } else {
+                        ctx.fill(CGRect(x: stopX - stopThick * 0.5, y: 0.05 * ptsPerMeter, width: stopThick, height: patchW * 0.46))
+                    }
+                    ctx.restoreGState()
+
+                    if cw.isTrafficSignal {
+                        let tx = cos(cw.angleRad)
+                        let ty = sin(cw.angleRad)
+                        let rx = -ty
+                        let ry = tx
+                        let poleX = p.x - tx * (2.8 * ptsPerMeter) + rx * ((cw.roadWidthM * 0.5 + 2.2) * ptsPerMeter)
+                        let poleY = p.y - ty * (2.8 * ptsPerMeter) + ry * ((cw.roadWidthM * 0.5 + 2.2) * ptsPerMeter)
+                        drawMiniTrafficSignalPole(ctx: ctx, at: CGPoint(x: poleX, y: poleY), ppm: ptsPerMeter, alpha: detailAlpha)
                     }
                 }
             }
-        }
 
-        // 6. Bridges / Overpasses painted strictly ABOVE ground roads (flat butt caps — seamless ramps!)
-        if !bridges.isEmpty {
-            let bridgePairs = bridges.map { ($0, toCG($0.mapPoints)) }
-            strokeRoadList(bridgePairs, widthDeltaM: 1.15, color: bridgeShadowColor, cap: .butt)
-            strokeRoadList(bridgePairs, widthDeltaM: 0.28, color: curbColor, cap: .butt)
-            strokeRoadList(bridgePairs, widthDeltaM: 0.16, color: edgeWhite, cap: .butt)
-            strokeRoadList(bridgePairs, widthDeltaM: -0.34, color: asphaltColor, cap: .butt)
-            drawInternalMarkings(for: bridgePairs)
+            // 4. PAINTED LANE DIRECTION ARROWS (`lane-arrows`: 20m-45m before intersection, `zoomLevel >= 16.5`)
+            if showDetailedLanes, let arrows = arrowsByLayer[grade], !arrows.isEmpty {
+                for arrow in arrows {
+                    let p = point(for: arrow.mapPoint)
+                    ctx.saveGState()
+                    ctx.translateBy(x: p.x, y: p.y)
+                    ctx.rotate(by: arrow.headingRad)
+                    drawPaintedLaneArrow(ctx: ctx, token: arrow.token, ppm: ptsPerMeter, alpha: 0.94 * detailAlpha)
+                    ctx.restoreGState()
+                }
+            }
+
+            // 5. GLOWING CYAN GUIDANCE PATH (< 200m to maneuver, steers into matching turn lane)
+            if let guideLanes = guidanceLanesByLayer[grade], !guideLanes.isEmpty {
+                for gl in guideLanes {
+                    let pts = toCG(gl.mapPoints)
+                    guard pts.count >= 2 else { continue }
+                    drawGlowingGuidancePath(pts: pts, ppm: ptsPerMeter, in: ctx)
+                }
+            }
+
+            // 6. ROAD NAME LABELS (CoreText thread-safe with 2.0pt `#1C2029` halo)
+            if zoomLevel >= 16.0, let labels = labelsByLayer[grade], !labels.isEmpty {
+                let invZoom = 1.0 / max(1e-6, zoomScale)
+                for lbl in labels {
+                    let p = point(for: lbl.mapPoint)
+                    drawRoadLabelWithHalo(
+                        text: lbl.text,
+                        at: p,
+                        tangentDeg: lbl.tangentDeg,
+                        invZoom: invZoom,
+                        isDark: isDark,
+                        isMajor: lbl.isMajor,
+                        in: ctx
+                    )
+                }
+            }
         }
     }
 
-    private func resolveArrowTokens(explicit: [String], lanes: Int) -> [String] {
-        if !explicit.isEmpty {
-            return explicit
+    // MARK: - Glowing Cyan Guidance Path (`#00E5FF` multi-pass ribbon)
+    private func drawGlowingGuidancePath(pts: [CGPoint], ppm: CGFloat, in ctx: CGContext) {
+        ctx.saveGState()
+        ctx.setLineCap(.butt)
+        ctx.setLineJoin(.round)
+
+        // Outer luminous cyan bloom
+        ctx.setStrokeColor(UIColor(red: 0/255, green: 229/255, blue: 255/255, alpha: 0.22).cgColor)
+        ctx.setLineWidth(max(4.0, 2.75 * ppm))
+        strokePolyline(pts, in: ctx)
+
+        // Mid intense cyan corridor
+        ctx.setStrokeColor(UIColor(red: 0/255, green: 229/255, blue: 255/255, alpha: 0.48).cgColor)
+        ctx.setLineWidth(max(2.4, 1.55 * ppm))
+        strokePolyline(pts, in: ctx)
+
+        // Crisp bright neon-white cyan centerline ribbon
+        ctx.setStrokeColor(UIColor(red: 186/255, green: 252/255, blue: 255/255, alpha: 0.92).cgColor)
+        ctx.setLineWidth(max(1.2, 0.55 * ppm))
+        ctx.setLineDash(phase: 0, lengths: [4.2 * ppm, 2.8 * ppm])
+        strokePolyline(pts, in: ctx)
+
+        ctx.restoreGState()
+    }
+
+    // MARK: - Thread-Safe CoreText Road Label with `textHaloWidth = 2.0` (`#1C2029`)
+    private func drawRoadLabelWithHalo(
+        text: String,
+        at pt: CGPoint,
+        tangentDeg: Double,
+        invZoom: CGFloat,
+        isDark: Bool,
+        isMajor: Bool,
+        in ctx: CGContext
+    ) {
+        let screenFontSize: CGFloat = isMajor ? 11.5 : 10.0
+        let fontSize = screenFontSize * invZoom
+        let textHaloWidth: CGFloat = 2.0
+        let ctFont = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, fontSize, nil)
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
+            NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
+        ]
+        let attrStr = NSAttributedString(string: text, attributes: attrs)
+        let line = CTLineCreateWithAttributedString(attrStr)
+        let bounds = CTLineGetBoundsWithOptions(line, [])
+
+        // Align label along road tangent and auto-flip so it is NEVER upside down
+        var angleRad = CGFloat((tangentDeg - 90.0) * .pi / 180.0)
+        while angleRad > .pi { angleRad -= 2.0 * .pi }
+        while angleRad < -.pi { angleRad += 2.0 * .pi }
+        if angleRad > .pi * 0.5 {
+            angleRad -= .pi
+        } else if angleRad < -.pi * 0.5 {
+            angleRad += .pi
         }
-        switch lanes {
-        case 2: return ["left;through", "through;right"]
-        case 3: return ["left;through", "through;right", "through;right"]
-        default: return ["left;through", "through", "through", "through;right"]
-        }
+
+        let haloColor = isDark
+            ? UIColor(red: 28/255, green: 32/255, blue: 41/255, alpha: 0.96).cgColor // #1C2029
+            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.95).cgColor
+        let fillColor = isDark
+            ? UIColor(red: 241/255, green: 245/255, blue: 249/255, alpha: 0.98).cgColor
+            : UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.96).cgColor
+
+        ctx.saveGState()
+        ctx.translateBy(x: pt.x, y: pt.y)
+        ctx.rotate(by: angleRad)
+        ctx.scaleBy(x: 1.0, y: -1.0) // Flip to Y-up for CoreText
+        ctx.textMatrix = .identity
+
+        let drawOrigin = CGPoint(x: -bounds.width * 0.5, y: -bounds.height * 0.30)
+
+        // Pass 1: 2.0pt halo (`lineWidth = 4.0 * invZoom` splits 2.0pt outside glyph contour)
+        ctx.setTextDrawingMode(.stroke)
+        ctx.setLineJoin(.round)
+        ctx.setLineWidth((textHaloWidth * 2.0) * invZoom)
+        ctx.setStrokeColor(haloColor)
+        ctx.textPosition = drawOrigin
+        CTLineDraw(line, ctx)
+
+        // Pass 2: Crisp foreground text fill
+        ctx.setTextDrawingMode(.fill)
+        ctx.setFillColor(fillColor)
+        ctx.textPosition = drawOrigin
+        CTLineDraw(line, ctx)
+
+        ctx.restoreGState()
     }
 
     /// Draws crisp painted white lane-direction arrows (origin at center, facing UP = -Y)
@@ -575,11 +722,9 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         ctx.setAlpha(alpha)
         ctx.translateBy(x: pt.x, y: pt.y)
 
-        // Subtle pole shadow
         ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.25).cgColor)
         ctx.fillEllipse(in: CGRect(x: -4.2 * s, y: 2.2 * s, width: 8.4 * s, height: 2.4 * s))
 
-        // Vertical pole + short arm
         ctx.setStrokeColor(UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 0.95).cgColor)
         ctx.setLineWidth(1.5 * s)
         ctx.setLineCap(.round)
@@ -588,13 +733,11 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         ctx.addLine(to: CGPoint(x: -4.0 * s, y: -4.0 * s))
         ctx.strokePath()
 
-        // Signal box housing
         let box = CGRect(x: -6.0 * s, y: -6.6 * s, width: 3.2 * s, height: 5.6 * s)
         ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.96).cgColor)
         ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 0.9 * s).cgPath)
         ctx.fillPath()
 
-        // Red / Yellow / Green LEDs
         let dotR = 0.62 * s
         let cx = box.midX
         ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1).cgColor)
@@ -604,7 +747,6 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         ctx.setFillColor(UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1).cgColor)
         ctx.fillEllipse(in: CGRect(x: cx - dotR, y: box.maxY - 1.0 * s - dotR, width: dotR * 2, height: dotR * 2))
 
-        // Tiny amber/black camera cap above arm
         ctx.setFillColor(UIColor(red: 217/255, green: 119/255, blue: 6/255, alpha: 0.95).cgColor)
         ctx.fill(CGRect(x: -1.8 * s, y: -5.6 * s, width: 3.2 * s, height: 1.4 * s))
 
@@ -619,86 +761,6 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             ctx.addLine(to: pts[i])
         }
         ctx.strokePath()
-    }
-
-    private func polylineLength(_ pts: [CGPoint]) -> CGFloat {
-        var total: CGFloat = 0
-        for i in 0..<(pts.count - 1) {
-            total += hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
-        }
-        return total
-    }
-
-    private func samplePolyline(_ pts: [CGPoint], atDistance target: CGFloat) -> (point: CGPoint, tangent: CGPoint)? {
-        guard pts.count >= 2 else { return nil }
-        var walked: CGFloat = 0
-        for i in 0..<(pts.count - 1) {
-            let a = pts[i]
-            let b = pts[i + 1]
-            let dx = b.x - a.x
-            let dy = b.y - a.y
-            let segLen = hypot(dx, dy)
-            if segLen < 1e-4 { continue }
-            if walked + segLen >= target {
-                let t = max(0, min(1, (target - walked) / segLen))
-                return (CGPoint(x: a.x + dx * t, y: a.y + dy * t), CGPoint(x: dx / segLen, y: dy / segLen))
-            }
-            walked += segLen
-        }
-        return nil
-    }
-
-    private func trimPolylineEnds(_ pts: [CGPoint], trimStart: CGFloat, trimEnd: CGFloat) -> [CGPoint] {
-        guard pts.count >= 2 else { return pts }
-        let total = polylineLength(pts)
-        guard total > trimStart + trimEnd + 4.0 else { return [] }
-        let startD = max(0, trimStart)
-        let endD = max(startD + 1.0, total - trimEnd)
-
-        var out: [CGPoint] = []
-        if let sp = samplePolyline(pts, atDistance: startD) {
-            out.append(sp.point)
-        }
-        var walked: CGFloat = 0
-        for i in 0..<(pts.count - 1) {
-            let segLen = hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
-            walked += segLen
-            if walked > startD && walked < endD {
-                out.append(pts[i + 1])
-            }
-        }
-        if let ep = samplePolyline(pts, atDistance: endD) {
-            out.append(ep.point)
-        }
-        return out
-    }
-
-    private func offsetPoints(_ pts: [CGPoint], by offset: CGFloat) -> [CGPoint] {
-        guard pts.count >= 2, abs(offset) > 0.01 else { return pts }
-        var out: [CGPoint] = []
-        out.reserveCapacity(pts.count)
-
-        for i in 0..<pts.count {
-            var nx: CGFloat = 0
-            var ny: CGFloat = 0
-            if i > 0 {
-                let dx = pts[i].x - pts[i - 1].x
-                let dy = pts[i].y - pts[i - 1].y
-                let l = max(1e-4, hypot(dx, dy))
-                nx += -dy / l
-                ny += dx / l
-            }
-            if i < pts.count - 1 {
-                let dx = pts[i + 1].x - pts[i].x
-                let dy = pts[i + 1].y - pts[i].y
-                let l = max(1e-4, hypot(dx, dy))
-                nx += -dy / l
-                ny += dx / l
-            }
-            let nl = max(1e-4, hypot(nx, ny))
-            out.append(CGPoint(x: pts[i].x + (nx / nl) * offset, y: pts[i].y + (ny / nl) * offset))
-        }
-        return out
     }
 }
 

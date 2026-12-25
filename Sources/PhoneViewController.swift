@@ -27,6 +27,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private var lastOsmNodeIds: [Int64] = []
     private var lastOsmRoadIds: [Int64] = []
     private var lastOsmFeatureIds: [Int64] = []
+    private var lastHdTileRevision: Int = -1
+    private var lastHdOverlayNavKey: String = ""
+    private var lastHdOverlayDark: Bool = false
     private var osmAnnotations: [RoadAlertAnnotation] = []
     private var structureAnnotations: [RoadStructureAnnotation] = []
     private var laneMarkingOverlays: [LaneMarkingPolyline] = []
@@ -2310,9 +2313,23 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }
         }
 
-        // Rotate Waze 3D Cyan Chevron Puck smoothly to match live vehicle heading (skip when map hidden in ADAS 3D)
+        // Rotate Waze 3D Cyan Chevron Puck & apply Snap-to-Lane (radius <= 2.5m, heading < 25 deg)
         if !isAdasMode, let puck = mapView.view(for: mapView.userLocation) as? WazeChevronPuckView {
             puck.updateHeading(courseDeg: snap.courseDeg, mapHeadingDeg: mapView.camera.heading)
+            if let snapped = snap.snappedCoordinate, let rawLoc = mapView.userLocation.location {
+                let ptRaw = mapView.convert(rawLoc.coordinate, toPointTo: mapView)
+                let ptSnap = mapView.convert(snapped, toPointTo: mapView)
+                let dx = max(-22.0, min(22.0, ptSnap.x - ptRaw.x))
+                let dy = max(-22.0, min(22.0, ptSnap.y - ptRaw.y))
+                puck.centerOffset = CGPoint(
+                    x: puck.centerOffset.x * 0.45 + dx * 0.55,
+                    y: puck.centerOffset.y * 0.45 + dy * 0.55
+                )
+            } else if abs(puck.centerOffset.x) > 0.2 || abs(puck.centerOffset.y) > 0.2 {
+                puck.centerOffset = CGPoint(x: puck.centerOffset.x * 0.60, y: puck.centerOffset.y * 0.60)
+            } else if puck.centerOffset != .zero {
+                puck.centerOffset = .zero
+            }
         }
 
         // Live standalone turn-by-turn navigation tracking
@@ -2784,8 +2801,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         chipRow.alpha = isNavigating ? 0 : revealProgress
         routeBanner.alpha = routeBanner.isHidden ? 0 : (isNavigating ? 1.0 : revealProgress)
 
-        // Keep map center balanced above the sheet & keep ADAS 3D viewport framed cleanly
-        mapView.layoutMargins = UIEdgeInsets(top: 12, left: 0, bottom: clampedHudH, right: 0)
+        // Keep map center, road labels & user puck cleanly framed above the Bottom Sheet
+        let topMapInset: CGFloat = !laneGuidanceCard.isHidden ? max(18, laneGuidanceCard.frame.height + 12) : 14
+        mapView.layoutMargins = UIEdgeInsets(top: topMapInset, left: 0, bottom: clampedHudH + 8, right: 0)
         recentTableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: max(20, view.safeAreaInsets.bottom + 14), right: 0)
         if !isHudMirrorMode {
             let topBarMaxY = !laneGuidanceCard.isHidden ? max(view.safeAreaInsets.top + 88, laneGuidanceCard.frame.maxY + 8) : (view.safeAreaInsets.top + 56)
@@ -3962,6 +3980,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             self.limitCircle.alpha = 0
             self.minLimitCircle.alpha = 0
             self.alertBtn.alpha = 0
+            self.mapView.layoutMargins = UIEdgeInsets(top: 14, left: 0, bottom: 260, right: 0)
             self.view.layoutIfNeeded()
         }
 
@@ -4005,6 +4024,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                 self.limitCircle.alpha = 1
                 self.minLimitCircle.alpha = self.minLimitCircle.isHidden ? 0 : 1
                 self.alertBtn.alpha = 1
+                let h = self.bottomSheetHeightConstraint?.constant ?? self.sheetDetentHeight(for: self.sheetDetent)
+                self.mapView.layoutMargins = UIEdgeInsets(top: 14, left: 0, bottom: min(h, self.sheetDetentHeight(for: .medium)) + 8, right: 0)
             }
             self.view.layoutIfNeeded()
         }
@@ -4287,10 +4308,27 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     private func syncLaneMarkingOverlays(from roads: [OsmRoadGeometry], force: Bool) {
-        let features = TelemetryStore.shared.snapshot.osmSuperMapFeatures
+        let snap = TelemetryStore.shared.snapshot
+        let tiles = snap.hdTiles
+        let isDark = (traitCollection.userInterfaceStyle == .dark)
+        let activeGuideBucket = (snap.navTurnDirection != 0 && (snap.navTurnDistanceMeters ?? 999) <= 200)
+            ? "\(snap.navTurnDirection)_\((snap.navTurnDistanceMeters ?? 0) / 25)"
+            : "0"
+        let tileRevision = snap.hdTileRevision
         let roadIds = roads.map { $0.id }
-        let featureIds = features.map { $0.id }
-        if !force && roadIds == lastOsmRoadIds && featureIds == lastOsmFeatureIds { return }
+        let featureIds = snap.osmSuperMapFeatures.map { $0.id }
+
+        if !force
+            && tileRevision == lastHdTileRevision
+            && activeGuideBucket == lastHdOverlayNavKey
+            && isDark == lastHdOverlayDark
+            && roadIds == lastOsmRoadIds
+            && featureIds == lastOsmFeatureIds {
+            return
+        }
+        lastHdTileRevision = tileRevision
+        lastHdOverlayNavKey = activeGuideBucket
+        lastHdOverlayDark = isDark
         lastOsmRoadIds = roadIds
         lastOsmFeatureIds = featureIds
 
@@ -4306,13 +4344,35 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             mapView.removeAnnotations(structureAnnotations)
             structureAnnotations.removeAll()
         }
-        guard AppTheme.showLaneMarkings, !roads.isEmpty else { return }
+        guard AppTheme.showLaneMarkings else { return }
 
-        // Render full GOFA SuperMap HD vector overlay (seamless junctions, dashed lanes, crosswalks, stop bars, turn arrows & signals)
-        let isDark = (traitCollection.userInterfaceStyle == .dark)
-        let hdOverlay = SuperMapHdOverlay(roads: roads, features: features, isDarkMode: isDark)
-        superMapOverlay = hdOverlay
-        mapView.addOverlay(hdOverlay, level: .aboveRoads)
+        // Render 60 FPS GOFA SuperMap HD vector overlay from precomputed Slippy Z15 tiles
+        // (monolithic asphalt, 20m tapers, inferred turn arrows, cyan guidance path & halo road labels)
+        if !tiles.isEmpty {
+            let hdOverlay = SuperMapHdOverlay(
+                tiles: tiles,
+                isDarkMode: isDark,
+                navTurnDirection: snap.navTurnDirection,
+                navTurnDistanceMeters: snap.navTurnDistanceMeters,
+                userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
+                userCourseDeg: snap.courseDeg
+            )
+            superMapOverlay = hdOverlay
+            mapView.addOverlay(hdOverlay, level: .aboveRoads)
+        } else if !roads.isEmpty {
+            // Cold-start fallback: kick off async Z15 tile build off-main-thread
+            let center = snap.currentLocation?.coordinate ?? mapView.centerCoordinate
+            LaneTileCacheManager.shared.buildAndCacheTilesAsync(
+                roads: roads,
+                features: snap.osmSuperMapFeatures,
+                center: center
+            ) { built in
+                TelemetryStore.shared.update { s in
+                    s.hdTiles = built
+                    s.hdTileRevision += 1
+                }
+            }
+        }
 
         // Keep spaced Cầu vượt / Hầm chui pill badges
         var newBadges: [RoadStructureAnnotation] = []

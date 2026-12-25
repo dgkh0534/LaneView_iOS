@@ -19,6 +19,7 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
     private var smoothedAccelMps2: Double = 0
     private var egoBrakeHoldUntil: Date = .distantPast
     private var brakeReleaseWorkItem: DispatchWorkItem?
+    private var lastSnappedCoord: CLLocationCoordinate2D? = nil
 
     private override init() {
         super.init()
@@ -201,6 +202,43 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
             }
         }
 
+        // Snap-to-Lane: lock GPS smoothly onto nearest precomputed lane centerline (radius <= 2.5m, heading < 25 deg)
+        var snappedCoordOut: CLLocationCoordinate2D? = nil
+        var snappedLaneIdxOut: Int? = nil
+        var snappedPermsOut: [String] = []
+        if finalKmh >= 4 && acc <= 18.0 && course >= 0 {
+            if let snapHit = LaneTileCacheManager.shared.snapToNearestLane(
+                coordinate: loc.coordinate,
+                courseDeg: course,
+                maxRadiusM: 2.5,
+                maxHeadingDeltaDeg: 25.0
+            ) {
+                let blendedCoord: CLLocationCoordinate2D
+                if let prev = lastSnappedCoord {
+                    let jumpM = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
+                        .distance(from: CLLocation(latitude: snapHit.snappedCoordinate.latitude, longitude: snapHit.snappedCoordinate.longitude))
+                    if jumpM <= 18.0 {
+                        blendedCoord = CLLocationCoordinate2D(
+                            latitude: prev.latitude * 0.35 + snapHit.snappedCoordinate.latitude * 0.65,
+                            longitude: prev.longitude * 0.35 + snapHit.snappedCoordinate.longitude * 0.65
+                        )
+                    } else {
+                        blendedCoord = snapHit.snappedCoordinate
+                    }
+                } else {
+                    blendedCoord = snapHit.snappedCoordinate
+                }
+                lastSnappedCoord = blendedCoord
+                snappedCoordOut = blendedCoord
+                snappedLaneIdxOut = snapHit.laneIndex
+                snappedPermsOut = snapHit.turnPermissions
+            } else {
+                lastSnappedCoord = nil
+            }
+        } else if finalKmh < 2 {
+            snappedCoordOut = lastSnappedCoord
+        }
+
         TelemetryStore.shared.update { snap in
             snap.speedKmh = finalKmh
             snap.currentLocation = loc
@@ -211,6 +249,11 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
             snap.egoAccelerationMps2 = accelNow
             snap.egoBrakingActive = isBrakingNow
             snap.egoHardBraking = isHardBrakingNow
+            snap.snappedCoordinate = snappedCoordOut
+            snap.snappedLaneIndex = snappedLaneIdxOut
+            if !snappedPermsOut.isEmpty {
+                snap.snappedTurnPermissions = snappedPermsOut
+            }
 
             if deltaDistM > 0 {
                 snap.tripDistanceMeters += deltaDistM
