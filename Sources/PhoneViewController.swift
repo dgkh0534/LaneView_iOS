@@ -282,6 +282,24 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         super.viewDidAppear(animated)
         applySavedTheme()
         syncCurrentInterfaceOrientation()
+        triggerViewportHdTileFetch()
+    }
+
+    private func triggerViewportHdTileFetch() {
+        guard AppTheme.showLaneMarkings && !isAdasMode else { return }
+        let reg = mapView.region
+        guard reg.span.latitudeDelta > 0 && reg.span.latitudeDelta < 1.0 else { return }
+        let south = reg.center.latitude - reg.span.latitudeDelta * 0.5
+        let north = reg.center.latitude + reg.span.latitudeDelta * 0.5
+        let west = reg.center.longitude - reg.span.longitudeDelta * 0.5
+        let east = reg.center.longitude + reg.span.longitudeDelta * 0.5
+        OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(
+            south: south,
+            west: west,
+            north: north,
+            east: east,
+            cameraDistanceM: mapView.camera.centerCoordinateDistance
+        )
     }
 
     override func viewSafeAreaInsetsDidChange() {
@@ -3866,7 +3884,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             activeRoutePolyline = poly
         }
         routeOverlays = created
-        mapView.addOverlays(created, level: .aboveRoads)
+        mapView.addOverlays(created, level: .aboveLabels)
         syncMiniMapRouteOverlay()
     }
 
@@ -4358,14 +4376,17 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                 userCourseDeg: snap.courseDeg
             )
             superMapOverlay = hdOverlay
-            mapView.addOverlay(hdOverlay, level: .aboveRoads)
+            // Add at `.aboveLabels` so our land-matched mask + monolithic asphalt + crisp haloed labels
+            // 100% cover Apple Maps' ghost base roads, shields & duplicate street labels!
+            mapView.addOverlay(hdOverlay, level: .aboveLabels)
         } else if !roads.isEmpty {
             // Cold-start fallback: kick off async Z15 tile build off-main-thread
             let center = snap.currentLocation?.coordinate ?? mapView.centerCoordinate
             LaneTileCacheManager.shared.buildAndCacheTilesAsync(
                 roads: roads,
                 features: snap.osmSuperMapFeatures,
-                center: center
+                center: center,
+                completeTileKeys: []
             ) { built in
                 TelemetryStore.shared.update { s in
                     s.hdTiles = built
@@ -4384,10 +4405,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         if !structureAnnotations.isEmpty {
             mapView.addAnnotations(structureAnnotations)
         }
-        // Keep active navigation route rendered on top of all road markings
-        if let routePoly = activeRoutePolyline {
+        // Keep all candidate & active navigation route polylines rendered cleanly ABOVE SuperMap HD
+        if !routeOverlays.isEmpty {
+            mapView.removeOverlays(routeOverlays)
+            mapView.addOverlays(routeOverlays, level: .aboveLabels)
+        } else if let routePoly = activeRoutePolyline {
             mapView.removeOverlay(routePoly)
-            mapView.addOverlay(routePoly, level: .aboveRoads)
+            mapView.addOverlay(routePoly, level: .aboveLabels)
         }
     }
 
@@ -4490,20 +4514,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
     func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
         guard mapView === self.mapView else { return }
-        if AppTheme.showLaneMarkings && !isAdasMode {
-            let reg = mapView.region
-            let south = reg.center.latitude - reg.span.latitudeDelta * 0.5
-            let north = reg.center.latitude + reg.span.latitudeDelta * 0.5
-            let west = reg.center.longitude - reg.span.longitudeDelta * 0.5
-            let east = reg.center.longitude + reg.span.longitudeDelta * 0.5
-            OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(
-                south: south,
-                west: west,
-                north: north,
-                east: east,
-                cameraDistanceM: mapView.camera.centerCoordinateDistance
-            )
-        }
+        triggerViewportHdTileFetch()
     }
 
     func mapView(_ mapView: MKMapView, didChange mode: MKUserTrackingMode, animated: Bool) {

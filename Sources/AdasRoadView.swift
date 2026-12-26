@@ -906,8 +906,8 @@ final class AdasRoadView: UIView {
         let egoY = horizonY + roadSpanY * egoT + displayPitchOffset
         let egoCenterX = laneCenterX(lane: egoLaneIndex, at: egoT)
         let egoLaneW = singleLaneWidth(at: egoT)
-        let egoAspect: CGFloat = egoCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.18
-        let egoW = min(egoLaneW * 0.48, isLandscape ? 68 : 84)
+        let egoAspect: CGFloat = egoCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.19
+        let egoW = min(egoLaneW * 0.50, isLandscape ? 70 : 88)
         let egoH = egoW * egoAspect
 
         drawEgoHeadlights(
@@ -926,7 +926,7 @@ final class AdasRoadView: UIView {
         // 9. Real AI-Detected Vehicles (Closest 1 per lane, silky 60fps fade/glide)
         var renderedLeadMarker: (t: CGFloat, y: CGFloat, meters: Int, alpha: CGFloat)? = nil
         if !renderVehicles.isEmpty {
-            let leadAspect: CGFloat = 1.22
+            let leadAspect: CGFloat = leadCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.19
             let sortedCars = renderVehicles.values.sorted { $0.displayDepth > $1.displayDepth }
             for car in sortedCars {
                 let rawContinuousLane = CGFloat(egoLaneIndex) + car.displayLaneOffset
@@ -977,19 +977,18 @@ final class AdasRoadView: UIView {
                 ctx.saveGState()
                 ctx.setAlpha(car.alpha)
                 ctx.translateBy(x: carX, y: carY)
-                ctx.rotate(by: displayCurvature * 0.025)
                 switch car.vehicleType {
                 case .car:
-                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.32)
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.36)
                     draw3DUnifiedSedan(ctx: ctx, rect: localRect, perspectiveSkew: perspectiveSkew, isEgo: false)
                 case .motorbike, .bicycle:
-                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.30)
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.32)
                     draw3DMotorbike(ctx: ctx, rect: localRect, isBicycle: car.vehicleType == .bicycle)
                 case .truck:
-                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.40)
                     draw3DTruck(ctx: ctx, rect: localRect, perspectiveSkew: perspectiveSkew)
                 case .bus:
-                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.38)
+                    drawVehicleShadow(ctx: ctx, rect: localRect, alpha: 0.40)
                     draw3DBus(ctx: ctx, rect: localRect, perspectiveSkew: perspectiveSkew)
                 }
                 if car.isBraking {
@@ -1065,27 +1064,33 @@ final class AdasRoadView: UIView {
             ctx.restoreGState()
         }
         ctx.saveGState()
-        ctx.setFillColor(UIColor.black.withAlphaComponent(0.42).cgColor)
-        ctx.fillEllipse(in: CGRect(x: egoRect.minX + egoW * 0.12, y: egoRect.maxY - egoH * 0.14, width: egoW * 0.76, height: egoH * 0.16))
+        let shadowCols: [CGColor] = [
+            UIColor.black.withAlphaComponent(0.46).cgColor,
+            UIColor.black.withAlphaComponent(0.18).cgColor,
+            UIColor.black.withAlphaComponent(0.0).cgColor
+        ]
+        if let sg = CGGradient(colorsSpace: rgbColorSpace, colors: shadowCols as CFArray, locations: [0, 0.55, 1]) {
+            ctx.translateBy(x: egoRect.midX, y: egoRect.maxY - egoH * 0.07)
+            ctx.scaleBy(x: max(0.05, (egoW * 0.48) / 100.0), y: max(0.05, (egoH * 0.14) / 100.0))
+            ctx.drawRadialGradient(sg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
+        }
         ctx.restoreGState()
 
         ctx.saveGState()
         ctx.translateBy(x: egoRect.midX, y: egoRect.midY)
-        ctx.rotate(by: displayCurvature * 0.03)
         let localEgoRect: CGRect
         switch egoStyle {
         case .sedan:
-            let sedH = egoW * 1.22
-            localEgoRect = CGRect(x: -egoW * 0.5, y: -sedH * 0.5, width: egoW, height: sedH)
+            localEgoRect = CGRect(x: -egoW * 0.5, y: -egoH * 0.5, width: egoW, height: egoH)
             draw3DUnifiedSedan(ctx: ctx, rect: localEgoRect, perspectiveSkew: 0, isEgo: true)
         case .suv:
-            let suvW = egoW * 1.06
-            let suvH = egoH * 1.04
+            let suvW = egoW * 1.05
+            let suvH = egoH * 1.03
             localEgoRect = CGRect(x: -suvW * 0.5, y: -suvH * 0.5, width: suvW, height: suvH)
             draw3DEgoSUV(ctx: ctx, rect: localEgoRect)
         case .pickup:
-            let pkW = egoW * 1.08
-            let pkH = egoH * 1.12
+            let pkW = egoW * 1.06
+            let pkH = egoH * 1.10
             localEgoRect = CGRect(x: -pkW * 0.5, y: -pkH * 0.5, width: pkW, height: pkH)
             draw3DEgoPickup(ctx: ctx, rect: localEgoRect)
         case .motorbike:
@@ -1448,220 +1453,177 @@ final class AdasRoadView: UIView {
         ctx.restoreGState()
     }
 
-    /// Crisp upright 1-point perspective matte-3D sedan matching `draw3DTruck` & `draw3DBus`
-    /// (used uniformly for BOTH Ego Car and Lead/Side sedans — zero crooked angle or raster mismatch!)
+    /// Studio-rendered 3D sculpted Tesla/GOFA clay sedan (`universal_ego_3d` / `lead_sedan_3d`)
+    /// with 1-point perspective horizontal shear on side lanes (hood converges toward vanishing point
+    /// while rear bumper stays 100% level & upright — zero boxy cartoon rectangles!).
     private func draw3DUnifiedSedan(ctx: CGContext, rect: CGRect, perspectiveSkew: CGFloat, isEgo: Bool) {
-        let w = rect.width
-        let h = rect.height
-        let bodyRect = CGRect(x: rect.minX + w * 0.05, y: rect.minY + h * 0.42, width: w * 0.90, height: h * 0.42)
-        let roofDepthY = -h * 0.24
-        let sideDepthX = perspectiveSkew * w * 0.24
-
-        let bodyBase = isEgo
-            ? UIColor(red: 241/255, green: 245/255, blue: 249/255, alpha: 1)
-            : UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 1)
-        let bodySide = isEgo
-            ? UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 1)
-            : UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 1)
-        let roofFill = isEgo
-            ? UIColor.white
-            : UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 1)
-        let glassFill = UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.94)
-        let trimStroke = UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.72)
-
-        ctx.saveGState()
-
-        // Horizontal grounded tires
-        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1).cgColor)
-        let wheelW = w * 0.17
-        let wheelH = h * 0.18
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.08, y: rect.maxY - wheelH - h * 0.04, width: wheelW, height: wheelH), cornerRadius: 2.5).cgPath)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.08 - wheelW, y: rect.maxY - wheelH - h * 0.04, width: wheelW, height: wheelH), cornerRadius: 2.5).cgPath)
-        ctx.fillPath()
-
-        // Receding inner side door + tinted side window for side-lane sedans (true 1-point perspective!)
-        if abs(sideDepthX) > 1.2 {
-            let sidePath = UIBezierPath()
-            let winPath = UIBezierPath()
-            if sideDepthX > 0 {
-                let fx = bodyRect.maxX - abs(sideDepthX) * 0.70
-                sidePath.move(to: CGPoint(x: bodyRect.maxX, y: bodyRect.minY - h * 0.12))
-                sidePath.addLine(to: CGPoint(x: bodyRect.maxX, y: bodyRect.maxY))
-                sidePath.addLine(to: CGPoint(x: fx, y: bodyRect.maxY + roofDepthY * 0.62))
-                sidePath.addLine(to: CGPoint(x: fx, y: bodyRect.minY + roofDepthY * 0.90))
-                sidePath.close()
-
-                winPath.move(to: CGPoint(x: bodyRect.maxX - 1.5, y: bodyRect.minY - h * 0.04))
-                winPath.addLine(to: CGPoint(x: bodyRect.maxX - 1.5, y: bodyRect.minY + h * 0.08))
-                winPath.addLine(to: CGPoint(x: fx + 1.0, y: bodyRect.minY + roofDepthY * 0.55))
-                winPath.addLine(to: CGPoint(x: fx + 1.0, y: bodyRect.minY + roofDepthY * 0.85))
-                winPath.close()
-            } else {
-                let fx = bodyRect.minX + abs(sideDepthX) * 0.70
-                sidePath.move(to: CGPoint(x: bodyRect.minX, y: bodyRect.minY - h * 0.12))
-                sidePath.addLine(to: CGPoint(x: bodyRect.minX, y: bodyRect.maxY))
-                sidePath.addLine(to: CGPoint(x: fx, y: bodyRect.maxY + roofDepthY * 0.62))
-                sidePath.addLine(to: CGPoint(x: fx, y: bodyRect.minY + roofDepthY * 0.90))
-                sidePath.close()
-
-                winPath.move(to: CGPoint(x: bodyRect.minX + 1.5, y: bodyRect.minY - h * 0.04))
-                winPath.addLine(to: CGPoint(x: bodyRect.minX + 1.5, y: bodyRect.minY + h * 0.08))
-                winPath.addLine(to: CGPoint(x: fx - 1.0, y: bodyRect.minY + roofDepthY * 0.55))
-                winPath.addLine(to: CGPoint(x: fx - 1.0, y: bodyRect.minY + roofDepthY * 0.85))
-                winPath.close()
+        let img = isEgo ? egoCarImage : (leadCarImage ?? egoCarImage)
+        if let studioImg = img {
+            ctx.saveGState()
+            // Pure horizontal perspective shear anchored at rear axle (`y = rect.maxY - h * 0.16`)
+            // so rear tires & rear bumper stay 100% horizontal while hood points naturally toward horizon!
+            if !isEgo && abs(perspectiveSkew) > 0.04 {
+                let anchorY = rect.maxY - rect.height * 0.16
+                let shearC = -perspectiveSkew * 0.13
+                ctx.translateBy(x: 0, y: anchorY)
+                ctx.concatenate(CGAffineTransform(a: 1.0, b: 0.0, c: shearC, d: 1.0, tx: 0.0, ty: 0.0))
+                ctx.translateBy(x: 0, y: -anchorY)
             }
-            ctx.setFillColor(bodySide.cgColor)
-            ctx.addPath(sidePath.cgPath)
+            studioImg.draw(in: rect)
+
+            // Crisp recessed ruby LED tail accents integrated smoothly into the sculpted 3D clay bumper
+            let w = rect.width
+            let h = rect.height
+            let lampY = rect.minY + h * 0.715
+            let lampW = w * 0.18
+            let lampH = max(2.2, h * 0.032)
+            let rubyAlpha: CGFloat = isEgo ? 0.55 : 0.42
+            ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: rubyAlpha).cgColor)
+            ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.11, y: lampY, width: lampW, height: lampH), cornerRadius: lampH * 0.5).cgPath)
+            ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.11 - lampW, y: lampY, width: lampW, height: lampH), cornerRadius: lampH * 0.5).cgPath)
             ctx.fillPath()
-            ctx.setFillColor(glassFill.cgColor)
-            ctx.addPath(winPath.cgPath)
-            ctx.fillPath()
+            ctx.restoreGState()
+            return
         }
 
-        // Side mirrors
-        ctx.setFillColor(bodyBase.cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.01, y: rect.minY + h * 0.36, width: w * 0.11, height: h * 0.065), cornerRadius: 2).cgPath)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.12, y: rect.minY + h * 0.36, width: w * 0.11, height: h * 0.065), cornerRadius: 2).cgPath)
-        ctx.fillPath()
-
-        // Foreshortened roof deck angled smoothly toward vanishing point
-        let rs = sideDepthX * 0.38
-        let roofPath = UIBezierPath()
-        roofPath.move(to: CGPoint(x: rect.minX + w * 0.18 + rs, y: rect.minY + h * 0.12))
-        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.18 + rs, y: rect.minY + h * 0.12))
-        roofPath.addLine(to: CGPoint(x: rect.maxX - w * 0.12, y: rect.minY + h * 0.34))
-        roofPath.addLine(to: CGPoint(x: rect.minX + w * 0.12, y: rect.minY + h * 0.34))
-        roofPath.close()
-        ctx.setFillColor(roofFill.cgColor)
-        ctx.addPath(roofPath.cgPath)
-        ctx.fillPath()
-        ctx.setStrokeColor(trimStroke.cgColor)
-        ctx.setLineWidth(0.9)
-        ctx.addPath(roofPath.cgPath)
-        ctx.strokePath()
-
-        // Slanted panoramic rear windshield
-        let glassPath = UIBezierPath()
-        glassPath.move(to: CGPoint(x: rect.minX + w * 0.15, y: rect.minY + h * 0.33))
-        glassPath.addLine(to: CGPoint(x: rect.maxX - w * 0.15, y: rect.minY + h * 0.33))
-        glassPath.addLine(to: CGPoint(x: rect.maxX - w * 0.10, y: rect.minY + h * 0.49))
-        glassPath.addLine(to: CGPoint(x: rect.minX + w * 0.10, y: rect.minY + h * 0.49))
-        glassPath.close()
-        ctx.setFillColor(glassFill.cgColor)
-        ctx.addPath(glassPath.cgPath)
-        ctx.fillPath()
-
-        // Sculpted upright rear trunk & fender body
-        ctx.setFillColor(bodyBase.cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: bodyRect, cornerRadius: w * 0.12).cgPath)
-        ctx.fillPath()
-        ctx.setStrokeColor(trimStroke.cgColor)
-        ctx.setLineWidth(1.0)
-        ctx.addPath(UIBezierPath(roundedRect: bodyRect, cornerRadius: w * 0.12).cgPath)
-        ctx.strokePath()
-
-        // Subtle rear trunk highlight crease
-        ctx.setFillColor(UIColor.white.withAlphaComponent(isEgo ? 0.55 : 0.30).cgColor)
-        ctx.fill(CGRect(x: bodyRect.minX + w * 0.12, y: bodyRect.minY + h * 0.04, width: bodyRect.width - w * 0.24, height: max(2.0, h * 0.04)))
-
-        // Dark horizontal lower rear diffuser/bumper
-        let bumperRect = CGRect(x: bodyRect.minX + w * 0.04, y: bodyRect.maxY - h * 0.09, width: bodyRect.width - w * 0.08, height: h * 0.10)
-        ctx.setFillColor(UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: bumperRect, cornerRadius: 2.5).cgPath)
-        ctx.fillPath()
-
-        // Sleek horizontal LED taillights
-        let tlW = w * 0.22
-        let tlH = max(3.0, h * 0.055)
-        let tlY = bodyRect.minY + h * 0.20
-        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.96).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: bodyRect.minX + 3.5, y: tlY, width: tlW, height: tlH), cornerRadius: 1.8).cgPath)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: bodyRect.maxX - 3.5 - tlW, y: tlY, width: tlW, height: tlH), cornerRadius: 1.8).cgPath)
-        ctx.fillPath()
-
-        // Thin horizontal lightbar center line on Ego Car
-        if isEgo {
-            ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.45).cgColor)
-            ctx.fill(CGRect(x: bodyRect.minX + tlW + 3, y: tlY + tlH * 0.35, width: bodyRect.width - (tlW + 3) * 2, height: max(1.2, tlH * 0.30)))
+        // Sculpted gradient fallback if asset bundle ever absent
+        let w = rect.width, h = rect.height
+        ctx.saveGState()
+        let hull = UIBezierPath(roundedRect: rect.insetBy(dx: w * 0.07, dy: h * 0.04), cornerRadius: w * 0.24)
+        ctx.addPath(hull.cgPath)
+        ctx.clip()
+        let cols: [CGColor] = [
+            UIColor.white.cgColor,
+            UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 1).cgColor,
+            UIColor(red: 186/255, green: 198/255, blue: 214/255, alpha: 1).cgColor
+        ]
+        if let g = CGGradient(colorsSpace: rgbColorSpace, colors: cols as CFArray, locations: [0, 0.55, 1]) {
+            ctx.drawLinearGradient(g, start: CGPoint(x: rect.midX, y: rect.minY), end: CGPoint(x: rect.midX, y: rect.maxY), options: [])
         }
-
-        // Crisp license plate recess
-        let plateW = w * 0.24
-        let plateH = max(3.0, h * 0.055)
-        ctx.setFillColor(UIColor.white.withAlphaComponent(0.90).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.midX - plateW * 0.5, y: tlY + tlH + h * 0.025, width: plateW, height: plateH), cornerRadius: 1.0).cgPath)
-        ctx.fillPath()
-
         ctx.restoreGState()
     }
 
-    /// Studio pearl-white elevated SUV 3D Ego model (Mazda CX-8 style)
+    /// Studio sculpted pearl-white 3D SUV Ego model (aerodynamic tapered cabin + metallic clay gradient)
     private func draw3DEgoSUV(ctx: CGContext, rect: CGRect) {
         let w = rect.width, h = rect.height
         ctx.saveGState()
-        // Tires
-        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.04, y: rect.maxY - h * 0.28, width: w * 0.16, height: h * 0.24), cornerRadius: 3).cgPath)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.20, y: rect.maxY - h * 0.28, width: w * 0.16, height: h * 0.24), cornerRadius: 3).cgPath)
+        // Grounded wide tires
+        ctx.setFillColor(UIColor(red: 22/255, green: 30/255, blue: 46/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.05, y: rect.maxY - h * 0.24, width: w * 0.16, height: h * 0.20), cornerRadius: 3.5).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.21, y: rect.maxY - h * 0.24, width: w * 0.16, height: h * 0.20), cornerRadius: 3.5).cgPath)
         ctx.fillPath()
-        // Wide pearl SUV body
-        ctx.setFillColor(UIColor(red: 241/255, green: 245/255, blue: 249/255, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.05, y: rect.minY + h * 0.05, width: w * 0.90, height: h * 0.85), cornerRadius: w * 0.19).cgPath)
-        ctx.fillPath()
-        // Rear glass + elevated roof + dual roof rails
-        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.92).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.15, y: rect.minY + h * 0.36, width: w * 0.70, height: h * 0.22), cornerRadius: 5).cgPath)
-        ctx.fillPath()
-        ctx.setFillColor(UIColor.white.cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.16, y: rect.minY + h * 0.12, width: w * 0.68, height: h * 0.32), cornerRadius: 7).cgPath)
-        ctx.fillPath()
-        ctx.setStrokeColor(UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.85).cgColor)
-        ctx.setLineWidth(2.0)
-        ctx.move(to: CGPoint(x: rect.minX + w * 0.22, y: rect.minY + h * 0.14))
-        ctx.addLine(to: CGPoint(x: rect.minX + w * 0.22, y: rect.minY + h * 0.42))
-        ctx.move(to: CGPoint(x: rect.maxX - w * 0.22, y: rect.minY + h * 0.14))
-        ctx.addLine(to: CGPoint(x: rect.maxX - w * 0.22, y: rect.minY + h * 0.42))
+
+        // Aerodynamic tapered 3D SUV body shell with pearl clay gradient
+        let hull = UIBezierPath()
+        hull.move(to: CGPoint(x: rect.minX + w * 0.20, y: rect.minY + h * 0.04))
+        hull.addQuadCurve(to: CGPoint(x: rect.maxX - w * 0.20, y: rect.minY + h * 0.04), control: CGPoint(x: rect.midX, y: rect.minY))
+        hull.addQuadCurve(to: CGPoint(x: rect.maxX - w * 0.06, y: rect.minY + h * 0.34), control: CGPoint(x: rect.maxX - w * 0.08, y: rect.minY + h * 0.10))
+        hull.addLine(to: CGPoint(x: rect.maxX - w * 0.05, y: rect.maxY - h * 0.12))
+        hull.addQuadCurve(to: CGPoint(x: rect.maxX - w * 0.16, y: rect.maxY - h * 0.04), control: CGPoint(x: rect.maxX - w * 0.05, y: rect.maxY - h * 0.04))
+        hull.addLine(to: CGPoint(x: rect.minX + w * 0.16, y: rect.maxY - h * 0.04))
+        hull.addQuadCurve(to: CGPoint(x: rect.minX + w * 0.05, y: rect.maxY - h * 0.12), control: CGPoint(x: rect.minX + w * 0.05, y: rect.maxY - h * 0.04))
+        hull.addLine(to: CGPoint(x: rect.minX + w * 0.06, y: rect.minY + h * 0.34))
+        hull.addQuadCurve(to: CGPoint(x: rect.minX + w * 0.20, y: rect.minY + h * 0.04), control: CGPoint(x: rect.minX + w * 0.08, y: rect.minY + h * 0.10))
+        hull.close()
+
+        ctx.saveGState()
+        ctx.addPath(hull.cgPath)
+        ctx.clip()
+        let bodyCols: [CGColor] = [
+            UIColor.white.cgColor,
+            UIColor(red: 241/255, green: 245/255, blue: 249/255, alpha: 1).cgColor,
+            UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 1).cgColor
+        ]
+        if let g = CGGradient(colorsSpace: rgbColorSpace, colors: bodyCols as CFArray, locations: [0, 0.58, 1]) {
+            ctx.drawLinearGradient(g, start: CGPoint(x: rect.midX, y: rect.minY), end: CGPoint(x: rect.midX, y: rect.maxY), options: [])
+        }
+        ctx.restoreGState()
+        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.55).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addPath(hull.cgPath)
         ctx.strokePath()
-        // LED rear lightbar
-        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.92).cgColor)
-        ctx.fill(CGRect(x: rect.minX + w * 0.14, y: rect.minY + h * 0.70, width: w * 0.72, height: max(3, h * 0.05)))
+
+        // Side mirrors
+        ctx.setFillColor(UIColor(red: 241/255, green: 245/255, blue: 249/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX, y: rect.minY + h * 0.25, width: w * 0.09, height: h * 0.06), cornerRadius: 2.5).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.09, y: rect.minY + h * 0.25, width: w * 0.09, height: h * 0.06), cornerRadius: 2.5).cgPath)
+        ctx.fillPath()
+
+        // Smoked panoramic glass + elevated pearl roof + aluminum rails
+        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.88).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.15, y: rect.minY + h * 0.22, width: w * 0.70, height: h * 0.44), cornerRadius: w * 0.12).cgPath)
+        ctx.fillPath()
+
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.18, y: rect.minY + h * 0.24, width: w * 0.64, height: h * 0.30), cornerRadius: w * 0.09).cgPath)
+        ctx.fillPath()
+
+        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.85).cgColor)
+        ctx.setLineWidth(1.8)
+        ctx.move(to: CGPoint(x: rect.minX + w * 0.22, y: rect.minY + h * 0.26))
+        ctx.addLine(to: CGPoint(x: rect.minX + w * 0.22, y: rect.minY + h * 0.52))
+        ctx.move(to: CGPoint(x: rect.maxX - w * 0.22, y: rect.minY + h * 0.26))
+        ctx.addLine(to: CGPoint(x: rect.maxX - w * 0.22, y: rect.minY + h * 0.52))
+        ctx.strokePath()
+
+        // Continuous full-width ruby LED taillight strip
+        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.90).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.12, y: rect.minY + h * 0.74, width: w * 0.76, height: max(3.2, h * 0.042)), cornerRadius: 2).cgPath)
+        ctx.fillPath()
         ctx.restoreGState()
     }
 
-    /// Studio pearl-white/titanium Pickup 3D Ego model (Ford Ranger XLS style)
+    /// Studio sculpted pearl-titanium 3D Pickup Ego model (Ford Ranger Wildtrak clay aesthetic)
     private func draw3DEgoPickup(ctx: CGContext, rect: CGRect) {
         let w = rect.width, h = rect.height
         ctx.saveGState()
-        // Muscular tires
-        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.02, y: rect.maxY - h * 0.26, width: w * 0.18, height: h * 0.22), cornerRadius: 3).cgPath)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.20, y: rect.maxY - h * 0.26, width: w * 0.18, height: h * 0.22), cornerRadius: 3).cgPath)
+        ctx.setFillColor(UIColor(red: 22/255, green: 30/255, blue: 46/255, alpha: 1).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.03, y: rect.maxY - h * 0.24, width: w * 0.17, height: h * 0.20), cornerRadius: 3.5).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.20, y: rect.maxY - h * 0.24, width: w * 0.17, height: h * 0.20), cornerRadius: 3.5).cgPath)
         ctx.fillPath()
-        // Body shell
-        ctx.setFillColor(UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.06, y: rect.minY + h * 0.04, width: w * 0.88, height: h * 0.88), cornerRadius: w * 0.14).cgPath)
-        ctx.fillPath()
-        // Cab roof + rear cab window
+
+        let bodyPath = UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.06, y: rect.minY + h * 0.04, width: w * 0.88, height: h * 0.88), cornerRadius: w * 0.17)
+        ctx.saveGState()
+        ctx.addPath(bodyPath.cgPath)
+        ctx.clip()
+        let cols: [CGColor] = [
+            UIColor.white.cgColor,
+            UIColor(red: 232/255, green: 238/255, blue: 245/255, alpha: 1).cgColor,
+            UIColor(red: 192/255, green: 204/255, blue: 218/255, alpha: 1).cgColor
+        ]
+        if let g = CGGradient(colorsSpace: rgbColorSpace, colors: cols as CFArray, locations: [0, 0.55, 1]) {
+            ctx.drawLinearGradient(g, start: CGPoint(x: rect.midX, y: rect.minY), end: CGPoint(x: rect.midX, y: rect.maxY), options: [])
+        }
+        ctx.restoreGState()
+        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.6).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addPath(bodyPath.cgPath)
+        ctx.strokePath()
+
+        // Double-cab roof + smoked rear cab window
         ctx.setFillColor(UIColor.white.cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.13, y: rect.minY + h * 0.12, width: w * 0.74, height: h * 0.26), cornerRadius: 6).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.14, y: rect.minY + h * 0.15, width: w * 0.72, height: h * 0.25), cornerRadius: 7).cgPath)
         ctx.fillPath()
-        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.92).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.16, y: rect.minY + h * 0.36, width: w * 0.68, height: h * 0.08), cornerRadius: 2).cgPath)
+        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.90).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.16, y: rect.minY + h * 0.38, width: w * 0.68, height: h * 0.07), cornerRadius: 2.5).cgPath)
         ctx.fillPath()
-        // Dark open cargo bed + metallic sport bar
-        let bed = CGRect(x: rect.minX + w * 0.13, y: rect.minY + h * 0.46, width: w * 0.74, height: h * 0.32)
-        ctx.setFillColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.95).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: bed, cornerRadius: 3).cgPath)
+
+        // Tonneau bed liner + metallic sport roll-bar
+        let bed = CGRect(x: rect.minX + w * 0.14, y: rect.minY + h * 0.47, width: w * 0.72, height: h * 0.32)
+        ctx.setFillColor(UIColor(red: 38/255, green: 49/255, blue: 66/255, alpha: 0.94).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: bed, cornerRadius: 4).cgPath)
         ctx.fillPath()
-        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.95).cgColor)
-        ctx.setLineWidth(2.4)
+        ctx.setStrokeColor(UIColor(red: 186/255, green: 198/255, blue: 214/255, alpha: 0.95).cgColor)
+        ctx.setLineWidth(2.2)
         ctx.move(to: CGPoint(x: bed.minX + 3, y: bed.minY + 4))
         ctx.addLine(to: CGPoint(x: bed.maxX - 3, y: bed.minY + 4))
         ctx.strokePath()
-        // Vertical Ranger taillights
-        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.95).cgColor)
-        ctx.fill(CGRect(x: rect.minX + w * 0.09, y: rect.minY + h * 0.64, width: w * 0.10, height: h * 0.16))
-        ctx.fill(CGRect(x: rect.maxX - w * 0.19, y: rect.minY + h * 0.64, width: w * 0.10, height: h * 0.16))
+
+        // Signature C-clamp vertical ruby taillights
+        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.94).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.minX + w * 0.08, y: rect.minY + h * 0.66, width: w * 0.09, height: h * 0.15), cornerRadius: 2).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: rect.maxX - w * 0.17, y: rect.minY + h * 0.66, width: w * 0.09, height: h * 0.15), cornerRadius: 2).cgPath)
+        ctx.fillPath()
         ctx.restoreGState()
     }
 
@@ -1825,22 +1787,12 @@ final class AdasRoadView: UIView {
         highBeamAlpha: CGFloat,
         curvature: CGFloat
     ) {
-        let drlY = egoY - egoH * 0.40
+        // Strictly off during daytime — ZERO floating blue dots above the car roof!
+        guard lowBeamAlpha > 0.02 || highBeamAlpha > 0.02 else { return }
+
+        let drlY = egoY - egoH * 0.30
         ctx.saveGState()
         ctx.setBlendMode(.screen)
-
-        // Subtle DRL LED eyebrow glints at front corners
-        for sign in [CGFloat(-1), CGFloat(1)] {
-            let lx = egoCenterX + sign * egoW * 0.28
-            let drlColors: [CGColor] = [
-                UIColor(red: 240/255, green: 249/255, blue: 255/255, alpha: 0.72).cgColor,
-                UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 0.0).cgColor
-            ]
-            if let dGrad = CGGradient(colorsSpace: rgbColorSpace, colors: drlColors as CFArray, locations: [0, 1]) {
-                let pt = CGPoint(x: lx, y: drlY)
-                ctx.drawRadialGradient(dGrad, startCenter: pt, startRadius: 0.5, endCenter: pt, endRadius: 9, options: [])
-            }
-        }
 
         // Low Beam (Cốt): continuous soft road wash + 2 elongated outward ellipses (zero dots, zero cut!)
         if lowBeamAlpha > 0.02 {
@@ -1908,16 +1860,6 @@ final class AdasRoadView: UIView {
                     ctx.scaleBy(x: max(0.05, (egoW * 0.44) / 100.0), y: max(0.05, (reach * 0.47) / 100.0))
                     ctx.drawRadialGradient(sg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
                     ctx.restoreGState()
-
-                    let pt = CGPoint(x: egoCenterX + sign * egoW * 0.28, y: drlY)
-                    let flareCols: [CGColor] = [
-                        UIColor.white.withAlphaComponent(0.90 * highBeamAlpha).cgColor,
-                        UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.30 * highBeamAlpha).cgColor,
-                        UIColor(red: 96/255, green: 165/255, blue: 250/255, alpha: 0.0).cgColor
-                    ]
-                    if let fg = CGGradient(colorsSpace: rgbColorSpace, colors: flareCols as CFArray, locations: [0, 0.35, 1]) {
-                        ctx.drawRadialGradient(fg, startCenter: pt, startRadius: 0.5, endCenter: pt, endRadius: 15, options: [])
-                    }
                 }
             }
         }
@@ -2175,13 +2117,23 @@ final class AdasRoadView: UIView {
         ctx.addPath(roofPath.cgPath)
         ctx.fillPath()
 
-        // Main upright cargo box rear face
-        ctx.setFillColor(UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: cargoRect, cornerRadius: 3.5).cgPath)
-        ctx.fillPath()
-        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.75).cgColor)
+        // Main upright cargo box rear face (smooth 3D metallic clay gradient matching studio sedan!)
+        let cargoPath = UIBezierPath(roundedRect: cargoRect, cornerRadius: 5.5)
+        ctx.saveGState()
+        ctx.addPath(cargoPath.cgPath)
+        ctx.clip()
+        let truckCols: [CGColor] = [
+            UIColor(red: 236/255, green: 242/255, blue: 249/255, alpha: 1).cgColor,
+            UIColor(red: 206/255, green: 217/255, blue: 230/255, alpha: 1).cgColor,
+            UIColor(red: 175/255, green: 190/255, blue: 208/255, alpha: 1).cgColor
+        ]
+        if let tg = CGGradient(colorsSpace: rgbColorSpace, colors: truckCols as CFArray, locations: [0, 0.55, 1]) {
+            ctx.drawLinearGradient(tg, start: CGPoint(x: cargoRect.midX, y: cargoRect.minY), end: CGPoint(x: cargoRect.midX, y: cargoRect.maxY), options: [])
+        }
+        ctx.restoreGState()
+        ctx.setStrokeColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.72).cgColor)
         ctx.setLineWidth(1.0)
-        ctx.addPath(UIBezierPath(roundedRect: cargoRect, cornerRadius: 3.5).cgPath)
+        ctx.addPath(cargoPath.cgPath)
         ctx.strokePath()
 
         // Center cargo door seam
@@ -2286,10 +2238,20 @@ final class AdasRoadView: UIView {
         ctx.addPath(UIBezierPath(roundedRect: acRect, cornerRadius: 3).cgPath)
         ctx.fillPath()
 
-        // Main upright bus rear body
-        ctx.setFillColor(UIColor(red: 216/255, green: 180/255, blue: 254/255, alpha: 1).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: bodyRect, cornerRadius: 4.5).cgPath)
-        ctx.fillPath()
+        // Main upright bus rear body (smooth cool silver-lavender 3D clay gradient matching studio sedan!)
+        let busPath = UIBezierPath(roundedRect: bodyRect, cornerRadius: 6.5)
+        ctx.saveGState()
+        ctx.addPath(busPath.cgPath)
+        ctx.clip()
+        let busCols: [CGColor] = [
+            UIColor(red: 238/255, green: 232/255, blue: 252/255, alpha: 1).cgColor,
+            UIColor(red: 210/255, green: 202/255, blue: 238/255, alpha: 1).cgColor,
+            UIColor(red: 182/255, green: 174/255, blue: 218/255, alpha: 1).cgColor
+        ]
+        if let bg = CGGradient(colorsSpace: rgbColorSpace, colors: busCols as CFArray, locations: [0, 0.55, 1]) {
+            ctx.drawLinearGradient(bg, start: CGPoint(x: bodyRect.midX, y: bodyRect.minY), end: CGPoint(x: bodyRect.midX, y: bodyRect.maxY), options: [])
+        }
+        ctx.restoreGState()
 
         // Dark panoramic rear windshield
         let glassRect = CGRect(x: bodyRect.minX + w * 0.08, y: bodyRect.minY + h * 0.06, width: bodyRect.width - w * 0.16, height: bodyRect.height * 0.40)

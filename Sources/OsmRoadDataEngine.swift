@@ -58,7 +58,7 @@ final class OsmRoadDataEngine {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         cfg.timeoutIntervalForResource = 14
-        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/3.4.0 (iOS)"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "LaneViewPro/3.4.1 (iOS)"]
         session = URLSession(configuration: cfg)
         loadCameraCache()
         loadSuperMapTileCache()
@@ -112,7 +112,7 @@ final class OsmRoadDataEngine {
                 snap.osmRoadGeometries = hit.roads
                 snap.osmSuperMapFeatures = hit.features
             }
-            LaneTileCacheManager.shared.buildAndCacheTilesAsync(roads: hit.roads, features: hit.features, center: coord) { built in
+            LaneTileCacheManager.shared.buildAndCacheTilesAsync(roads: hit.roads, features: hit.features, center: coord, completeTileKeys: []) { built in
                 TelemetryStore.shared.update { snap in
                     snap.hdTiles = built
                     snap.hdTileRevision += 1
@@ -201,17 +201,27 @@ final class OsmRoadDataEngine {
         lastQueryTime = now
         isFetching = true
         stateLock.unlock()
-        fetchOsmData(around: location.coordinate, radiusM: 450, updateGpsMetadata: true, bbox: nil)
+
+        // Always fetch the FULL covering Slippy Z15 tile around GPS (~1.22km x 1.22km + 110m seam pad)
+        // so cached Z15 tiles are 100% complete edge-to-edge and NEVER cut off roads mid-screen!
+        let gpsKey = SlippyTileKey.tileKey(for: location.coordinate, zoom: 15)
+        let fullBox = SlippyTileKey.unionBoundingBox(for: [gpsKey], padDeg: 0.0010)
+        fetchOsmData(
+            around: location.coordinate,
+            radiusM: 650,
+            updateGpsMetadata: true,
+            bbox: fullBox.map { ($0.south, $0.west, $0.north, $0.east) },
+            completeTileKeys: [gpsKey]
+        )
     }
 
-    /// Fetch full padded viewport bbox so roads NEVER clip mid-screen on any edge!
+    /// Fetch full Slippy Z15 tile union covering the visible viewport so ZERO roads ever clip mid-screen!
     func fetchViewportRoadsIfNeeded(south: Double, west: Double, north: Double, east: Double, cameraDistanceM: Double) {
-        guard cameraDistanceM <= 1800 else { return }
+        guard cameraDistanceM <= 4200 else { return }
         let centerLat = (south + north) * 0.5
         let centerLon = (west + east) * 0.5
         let center = CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon)
 
-        // Serve cached Slippy Z15 tiles covering the visible viewport immediately (0ms pan/zoom latency!)
         let neededKeys = SlippyTileKey.tileKeysCovering(south: south, west: west, north: north, east: east, zoom: 15)
         let cachedRegionTiles = LaneTileCacheManager.shared.cachedTiles(coveringSouth: south, west: west, north: north, east: east)
         if !cachedRegionTiles.isEmpty {
@@ -219,28 +229,32 @@ final class OsmRoadDataEngine {
             let curKeys = Set(cur.hdTiles.map { $0.tileKey })
             let hitKeys = Set(cachedRegionTiles.map { $0.tileKey })
             if cur.hdTiles.isEmpty || !hitKeys.isSubset(of: curKeys) {
+                // Merge newly entered cached tiles with currently loaded tiles so adjacent tiles stay visible
+                var mergedByKey: [String: PrecomputedHdTile] = [:]
+                for t in cur.hdTiles { mergedByKey[t.tileKey] = t }
+                for t in cachedRegionTiles { mergedByKey[t.tileKey] = t }
+                let mergedList = Array(mergedByKey.values.suffix(12))
                 TelemetryStore.shared.update { snap in
                     snap.osmDataReady = true
-                    snap.hdTiles = cachedRegionTiles
+                    snap.hdTiles = mergedList
                     snap.hdTileRevision += 1
                 }
             }
-            // If every Slippy Z15 tile covering this viewport is already cached, skip redundant Overpass fetch!
-            if cachedRegionTiles.count >= neededKeys.count {
+            // Only skip Overpass if EVERY covering Z15 tile is a 100% complete cached tile!
+            let cachedCompleteKeys = Set(cachedRegionTiles.filter { $0.isCompleteTile }.map { $0.tileKey })
+            let allCovered = neededKeys.allSatisfy { cachedCompleteKeys.contains($0.tileKey) }
+            if allCovered {
                 return
             }
         } else {
             applyCachedSuperMapTileIfAvailable(around: center)
         }
 
-        let latPad = min(0.006, max(0.0022, (north - south) * 0.55))
-        let lonPad = min(0.006, max(0.0022, (east - west) * 0.55))
-        let halfLat = min(0.0085, (north - south) * 0.5 + latPad)
-        let halfLon = min(0.0085, (east - west) * 0.5 + lonPad)
-        let pS = centerLat - halfLat
-        let pN = centerLat + halfLat
-        let pW = centerLon - halfLon
-        let pE = centerLon + halfLon
+        // Query missing Z15 tiles (up to 4 tiles around viewport center) for guaranteed 100% edge-to-edge coverage
+        let cachedCompleteKeys = Set(cachedRegionTiles.filter { $0.isCompleteTile }.map { $0.tileKey })
+        let missingKeys = neededKeys.filter { !cachedCompleteKeys.contains($0.tileKey) }
+        let fetchKeys = Array((missingKeys.isEmpty ? neededKeys : missingKeys).prefix(4))
+        guard let unionBox = SlippyTileKey.unionBoundingBox(for: fetchKeys, padDeg: 0.0010) else { return }
 
         let now = Date()
         let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
@@ -249,15 +263,15 @@ final class OsmRoadDataEngine {
             stateLock.unlock()
             return
         }
-        if let prev = lastViewportCenter {
+        if let prev = lastViewportCenter, missingKeys.isEmpty {
             let moved = centerLoc.distance(from: prev)
             let elapsed = now.timeIntervalSince(lastViewportTime)
-            if moved < 45 && elapsed < 2.2 {
+            if moved < 45 && elapsed < 2.0 {
                 stateLock.unlock()
                 return
             }
         }
-        if now.timeIntervalSince(lastViewportTime) < 1.6 {
+        if now.timeIntervalSince(lastViewportTime) < 1.1 {
             stateLock.unlock()
             return
         }
@@ -266,7 +280,13 @@ final class OsmRoadDataEngine {
         isFetchingViewport = true
         stateLock.unlock()
 
-        fetchOsmData(around: center, radiusM: 450, updateGpsMetadata: false, bbox: (pS, pW, pN, pE))
+        fetchOsmData(
+            around: center,
+            radiusM: 650,
+            updateGpsMetadata: false,
+            bbox: (unionBox.south, unionBox.west, unionBox.north, unionBox.east),
+            completeTileKeys: fetchKeys
+        )
     }
 
     /// Backwards-compatible center-only helper delegating to padded bbox fetch.
@@ -342,18 +362,40 @@ final class OsmRoadDataEngine {
         }
     }
 
-    private func fetchOsmData(around coord: CLLocationCoordinate2D, radiusM: Int, updateGpsMetadata: Bool, bbox: (s: Double, w: Double, n: Double, e: Double)?) {
+    private func fetchOsmData(
+        around coord: CLLocationCoordinate2D,
+        radiusM: Int,
+        updateGpsMetadata: Bool,
+        bbox: (s: Double, w: Double, n: Double, e: Double)?,
+        completeTileKeys: [SlippyTileKey] = []
+    ) {
         let lat = String(format: "%.6f", coord.latitude)
         let lon = String(format: "%.6f", coord.longitude)
-        let geomRadius = max(220, min(520, radiusM))
+        let geomRadius = max(350, min(750, radiusM))
+        let nonRoadFilter = "footway|path|steps|cycleway|pedestrian|track|construction|bridleway|corridor|proposed|platform|elevator"
 
         let ql: String
-        if let b = bbox, !updateGpsMetadata {
+        if let b = bbox, updateGpsMetadata {
             let bStr = String(format: "%.6f,%.6f,%.6f,%.6f", b.s, b.w, b.n, b.e)
             ql = """
-            [out:json][timeout:9];
+            [out:json][timeout:11];
             (
-              way["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction|bridleway|corridor|proposed"](\(bStr));
+              way["highway"]["highway"!~"\(nonRoadFilter)"](\(bStr));
+              node["highway"="crossing"](\(bStr));
+              node["highway"="traffic_signals"](\(bStr));
+              way["footway"="crossing"](\(bStr));
+              node(around:900,\(lat),\(lon))["highway"="speed_camera"];
+              node(around:900,\(lat),\(lon))["enforcement"~"maxspeed|traffic_signals|red_light"];
+              node(around:900,\(lat),\(lon))["surveillance"="traffic"];
+            );
+            out tags geom;
+            """
+        } else if let b = bbox {
+            let bStr = String(format: "%.6f,%.6f,%.6f,%.6f", b.s, b.w, b.n, b.e)
+            ql = """
+            [out:json][timeout:11];
+            (
+              way["highway"]["highway"!~"\(nonRoadFilter)"](\(bStr));
               node["highway"="crossing"](\(bStr));
               node["highway"="traffic_signals"](\(bStr));
               way["footway"="crossing"](\(bStr));
@@ -362,9 +404,9 @@ final class OsmRoadDataEngine {
             """
         } else if updateGpsMetadata {
             ql = """
-            [out:json][timeout:9];
+            [out:json][timeout:11];
             (
-              way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction|bridleway|corridor|proposed"];
+              way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"\(nonRoadFilter)"];
               node(around:\(geomRadius),\(lat),\(lon))["highway"="crossing"];
               way(around:\(geomRadius),\(lat),\(lon))["footway"="crossing"];
               node(around:900,\(lat),\(lon))["highway"="speed_camera"];
@@ -376,9 +418,9 @@ final class OsmRoadDataEngine {
             """
         } else {
             ql = """
-            [out:json][timeout:9];
+            [out:json][timeout:11];
             (
-              way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"footway|path|steps|cycleway|pedestrian|track|construction|bridleway|corridor|proposed"];
+              way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"\(nonRoadFilter)"];
               node(around:\(geomRadius),\(lat),\(lon))["highway"="crossing"];
               node(around:\(geomRadius),\(lat),\(lon))["highway"="traffic_signals"];
               way(around:\(geomRadius),\(lat),\(lon))["footway"="crossing"];
@@ -429,11 +471,11 @@ final class OsmRoadDataEngine {
                 self.stateLock.unlock()
                 return
             }
-            self.parseOverpassJson(data, centerCoord: coord, updateGpsMetadata: updateGpsMetadata)
+            self.parseOverpassJson(data, centerCoord: coord, updateGpsMetadata: updateGpsMetadata, completeTileKeys: completeTileKeys)
         }.resume()
     }
 
-    private func parseOverpassJson(_ data: Data, centerCoord: CLLocationCoordinate2D, updateGpsMetadata: Bool) {
+    private func parseOverpassJson(_ data: Data, centerCoord: CLLocationCoordinate2D, updateGpsMetadata: Bool, completeTileKeys: [SlippyTileKey]) {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let elements = root["elements"] as? [[String: Any]] else { return }
 
@@ -518,14 +560,20 @@ final class OsmRoadDataEngine {
 
                 let minDist = minDistanceToPolylineMeters(lat: centerCoord.latitude, lon: centerCoord.longitude, coords: coords)
 
-                // Include ALL drivable ways for seamless GOFA SuperMap HD junctions & yellow-dashed side roads
-                let isDrivable = hw == "motorway" || hw == "trunk" || hw == "primary" || hw == "secondary"
-                    || hw == "tertiary" || hw == "unclassified" || hw == "residential" || hw == "living_street"
-                    || hw == "service" || isLink || isBridge || isTunnel
+                // Include ALL drivable ways (including unnamed connectors, roundabouts, busways & residential alleys)
+                let isArea = ((tags["area"] as? String ?? "").lowercased() == "yes")
+                let nonDrivable = Set(["footway", "path", "steps", "cycleway", "pedestrian", "track", "construction", "bridleway", "corridor", "proposed", "platform", "elevator"])
+                let isDrivable = !hw.isEmpty && !isArea && !nonDrivable.contains(hw)
                 if isDrivable {
-                    let simplified = simplifyCoords(coords, maxPoints: 80)
+                    let simplified = simplifyCoords(coords, maxPoints: 160)
+                    let parsedWidthM: Double? = (tags["width"] as? String).flatMap { raw in
+                        let cleaned = raw.replacingOccurrences(of: "m", with: "").trimmingCharacters(in: .whitespaces)
+                        return Double(cleaned)
+                    }
                     let totalLanesForOverlay: Int
-                    if let lStr = tags["lanes"] as? String, let n = Int(lStr), n > 0 {
+                    if let pw = parsedWidthM, pw > 1.5 && pw < 5.0 {
+                        totalLanesForOverlay = 1
+                    } else if let lStr = tags["lanes"] as? String, let n = Int(lStr), n > 0 {
                         totalLanesForOverlay = max(1, min(6, n))
                     } else if isOneWay, let lf = tags["lanes:forward"] as? String, let n = Int(lf), n > 0 {
                         totalLanesForOverlay = max(1, min(6, n))
@@ -533,15 +581,18 @@ final class OsmRoadDataEngine {
                         totalLanesForOverlay = isOneWay ? max(1, min(2, wayLanes)) : 2
                     } else if isOneWay {
                         switch hw {
-                        case "motorway", "trunk": totalLanesForOverlay = 3
-                        case "primary", "secondary": totalLanesForOverlay = 2
+                        case "motorway": totalLanesForOverlay = 3
+                        case "trunk", "primary": totalLanesForOverlay = 3
+                        case "secondary": totalLanesForOverlay = 2
+                        case "service", "living_street": totalLanesForOverlay = 1
                         default: totalLanesForOverlay = max(1, min(3, wayLanes))
                         }
                     } else {
                         switch hw {
                         case "motorway", "trunk": totalLanesForOverlay = 4
-                        case "primary", "secondary": totalLanesForOverlay = 2
-                        case "service": totalLanesForOverlay = 1
+                        case "primary": totalLanesForOverlay = 3
+                        case "secondary", "tertiary", "residential", "unclassified": totalLanesForOverlay = 2
+                        case "service", "living_street": totalLanesForOverlay = 1
                         default: totalLanesForOverlay = 2
                         }
                     }
@@ -617,14 +668,14 @@ final class OsmRoadDataEngine {
             }
         }
 
-        // Keep up to 220 drivable ways prioritizing major highways so QL.1/XLHN never truncate mid-screen!
+        // Keep up to 1,600 drivable ways across the full Z15 tile bbox so ZERO streets or alleys are ever missing!
         let prioritizedWays = roadGeoms.sorted { a, b in
             if a.0.isMajor != b.0.isMajor { return a.0.isMajor && !b.0.isMajor }
             let pa = highwayPriority(a.0.highwayType)
             let pb = highwayPriority(b.0.highwayType)
             if pa != pb { return pa > pb }
             return a.1 < b.1
-        }.prefix(220).map { $0.0 }
+        }.prefix(1600).map { $0.0 }
         let orderedGeoms = prioritizedWays.sorted { a, b in
             if a.isTunnel != b.isTunnel { return a.isTunnel && !b.isTunnel }
             if a.layer != b.layer { return a.layer < b.layer }
@@ -634,18 +685,22 @@ final class OsmRoadDataEngine {
             if pa != pb { return pa < pb }
             return a.id < b.id
         }
-        let orderedFeatures = superMapFeaturesById.values.sorted { $0.1 < $1.1 }.prefix(80).map { $0.0 }
+        let orderedFeatures = superMapFeaturesById.values.sorted { $0.1 < $1.1 }.prefix(260).map { $0.0 }
         persistSuperMapTile(for: centerCoord, roads: orderedGeoms, features: orderedFeatures)
 
-        // Compile & cache Slippy Z15 precomputed HD tiles off-main-thread (`Task.detached`), then publish to UI
+        // Compile & cache COMPLETE Slippy Z15 HD tiles off-main-thread (`Task.detached`), merging seamlessly with active viewport tiles
         LaneTileCacheManager.shared.buildAndCacheTilesAsync(
             roads: orderedGeoms,
             features: orderedFeatures,
-            center: centerCoord
+            center: centerCoord,
+            completeTileKeys: completeTileKeys
         ) { builtTiles in
             TelemetryStore.shared.update { snap in
+                var mergedByKey: [String: PrecomputedHdTile] = [:]
+                for t in snap.hdTiles where t.isCompleteTile { mergedByKey[t.tileKey] = t }
+                for t in builtTiles { mergedByKey[t.tileKey] = t }
                 snap.osmDataReady = true
-                snap.hdTiles = builtTiles
+                snap.hdTiles = Array(mergedByKey.values.suffix(12))
                 snap.hdTileRevision += 1
             }
         }

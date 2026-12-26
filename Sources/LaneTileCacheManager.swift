@@ -32,13 +32,31 @@ struct SlippyTileKey: Hashable, Codable {
         let minY = min(nw.y, se.y)
         let maxY = max(nw.y, se.y)
         var keys: [SlippyTileKey] = []
-        // Safety cap: never fan out more than 16 Z15 tiles at once
-        for x in minX...min(maxX, minX + 3) {
-            for y in minY...min(maxY, minY + 3) {
+        // Safety cap: max 3x3 Z15 tiles (~3.6km x 3.6km)
+        for x in minX...min(maxX, minX + 2) {
+            for y in minY...min(maxY, minY + 2) {
                 keys.append(SlippyTileKey(z: zoom, x: x, y: y))
             }
         }
         return keys
+    }
+
+    static func unionBoundingBox(for keys: [SlippyTileKey], padDeg: Double = 0.0010) -> (south: Double, west: Double, north: Double, east: Double)? {
+        guard let first = keys.first else { return nil }
+        var b = first.boundingBox()
+        for k in keys.dropFirst() {
+            let kb = k.boundingBox()
+            if kb.south < b.south { b.south = kb.south }
+            if kb.west < b.west { b.west = kb.west }
+            if kb.north > b.north { b.north = kb.north }
+            if kb.east > b.east { b.east = kb.east }
+        }
+        return (
+            south: b.south - padDeg,
+            west: b.west - padDeg,
+            north: b.north + padDeg,
+            east: b.east + padDeg
+        )
     }
 
     func boundingBox() -> (south: Double, west: Double, north: Double, east: Double) {
@@ -59,6 +77,7 @@ struct SlippyTileKey: Hashable, Codable {
 // MARK: - Precomputed HD Lane Geometry Models (Immutable & Codable)
 enum LaneDividerKind: String, Codable {
     case centerDoubleYellow = "center_double_yellow"
+    case dashedYellow = "center_dashed_yellow"
     case dashedWhite = "lane_dashed_white"
     case edgeSolidWhite = "edge_solid_white"
     case tunnelCenterDashed = "tunnel_center_dashed"
@@ -69,13 +88,18 @@ struct PrecomputedRoadSurface: Codable, Equatable {
     let coordinates: [OsmCoord]
     let widthM: Double
     let endWidthM: Double
+    /// Convex 4-vertex quad strips `[L_i, L_{i+1}, R_{i+1}, R_i, ...]` for smooth self-intersection-free 20m taper
     let taperPolygonCoords: [OsmCoord]
+    let taperCasingQuadCoords: [OsmCoord]
     let lanes: Int
     let isOneWay: Bool
     let isMajor: Bool
     let layer: Int
     let isBridge: Bool
     let isTunnel: Bool
+    /// True when endpoint connects directly to a ground road or another segment (controls flat butt vs welded round join)
+    let flatStartCap: Bool
+    let flatEndCap: Bool
     let name: String
 }
 
@@ -135,6 +159,7 @@ struct PrecomputedRoadLabel: Codable, Equatable {
 struct PrecomputedHdTile: Codable {
     let tileKey: String
     let updatedAt: Date
+    let isCompleteTile: Bool
     let roadSurfaces: [PrecomputedRoadSurface]
     let laneDividers: [PrecomputedLaneDivider]
     let laneArrows: [PrecomputedLaneArrow]
@@ -160,14 +185,17 @@ struct LaneSnapResult: Equatable {
     }
 }
 
-// MARK: - OSM-to-HD-Lane Engine & Slippy Z15 Tile Cache Manager (60 FPS)
-/// Builds, caches (RAM NSCache + Disk JSON), and serves precomputed HD lane geometry
-/// partitioned by Slippy Map Tiles (Zoom 15). All heavy geometry offset math, 20m taper
-/// transitions, and automatic `turn:lanes` inference run strictly off the Main Thread.
+// MARK: - OSM-to-HD-Lane Engine & Slippy Z15 Tile Cache Manager (v3.4.1 — 60 FPS)
+/// Builds, caches (RAM NSCache + Disk JSON), and serves complete Slippy Map Z15 tiles.
+/// All offset geometry, convex 20m taper quads, junction welding, and automatic `turn:lanes`
+/// inference run asynchronously off the Main Thread (`Task.detached`).
 final class LaneTileCacheManager {
 
     static let shared = LaneTileCacheManager()
-    static let standardLaneWidthM: Double = 3.5
+    static let majorLaneWidthM: Double = 3.65
+    static let standardLaneWidthM: Double = 3.45
+    static let singleAlleyWidthM: Double = 4.60
+    static let outerCurbMarginM: Double = 0.30
     static let taperLengthM: Double = 20.0
 
     private final class CachedTileBox: NSObject {
@@ -185,18 +213,18 @@ final class LaneTileCacheManager {
     private struct OutgoingEdge {
         let way: OsmRoadGeometry
         let outgoingBearingDeg: Double
-        let isContinuation: Bool
     }
 
     private let memoryCache = NSCache<NSString, CachedTileBox>()
-    private let diskQueue = DispatchQueue(label: "vn.laneview.hd.tilecache", qos: .utility)
+    private let diskQueue = DispatchQueue(label: "vn.laneview.hd.tilecache.v2", qos: .utility)
     private let diskDirURL: URL?
     private let tileTtlSeconds: TimeInterval = 7 * 24 * 3600
 
     private init() {
-        memoryCache.countLimit = 64
+        memoryCache.countLimit = 72
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let dir = caches.appendingPathComponent("laneview_hd_tiles_z15", isDirectory: true)
+            // v2 directory invalidates any partial 450m tiles from earlier builds
+            let dir = caches.appendingPathComponent("laneview_hd_tiles_z15_v2", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             diskDirURL = dir
         } else {
@@ -204,10 +232,10 @@ final class LaneTileCacheManager {
         }
     }
 
-    // MARK: - Public Cache Retrieval (Instant RAM + Disk Fallback)
+    // MARK: - Public Cache Retrieval (Only serves 100% Complete Full-BBox Z15 Tiles)
     func cachedTile(for key: SlippyTileKey) -> PrecomputedHdTile? {
         let nsKey = key.tileKey as NSString
-        if let box = memoryCache.object(forKey: nsKey) {
+        if let box = memoryCache.object(forKey: nsKey), box.tile.isCompleteTile {
             return box.tile
         }
         guard let dir = diskDirURL else { return nil }
@@ -216,7 +244,7 @@ final class LaneTileCacheManager {
               let tile = try? JSONDecoder().decode(PrecomputedHdTile.self, from: data) else {
             return nil
         }
-        if Date().timeIntervalSince(tile.updatedAt) > tileTtlSeconds {
+        if !tile.isCompleteTile || Date().timeIntervalSince(tile.updatedAt) > tileTtlSeconds {
             try? FileManager.default.removeItem(at: fileURL)
             return nil
         }
@@ -246,45 +274,42 @@ final class LaneTileCacheManager {
     }
 
     // MARK: - Async Background OSM-to-HD-Lane Pipeline
-    /// Parses OSM ways into precomputed Slippy Z15 tiles on a detached background task,
-    /// caching to RAM (`NSCache`) + Disk JSON and invoking `onReady` on the Main Thread.
+    /// Compiles OSM ways into precomputed Slippy Z15 tiles on a detached background task.
+    /// Only tiles listed in `completeTileKeys` (whose full Z15 bounding box was fetched) are persisted to cache,
+    /// guaranteeing ZERO truncated mid-screen roads!
     func buildAndCacheTilesAsync(
         roads: [OsmRoadGeometry],
         features: [OsmSuperMapFeature],
         center: CLLocationCoordinate2D,
+        completeTileKeys: [SlippyTileKey] = [],
         onReady: (([PrecomputedHdTile]) -> Void)? = nil
     ) {
         guard !roads.isEmpty else { return }
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self = self else { return }
 
-            var minLat = center.latitude - 0.003
-            var maxLat = center.latitude + 0.003
-            var minLon = center.longitude - 0.003
-            var maxLon = center.longitude + 0.003
-            for r in roads {
-                for c in r.coordinates {
-                    if c.latitude < minLat { minLat = c.latitude }
-                    if c.latitude > maxLat { maxLat = c.latitude }
-                    if c.longitude < minLon { minLon = c.longitude }
-                    if c.longitude > maxLon { maxLon = c.longitude }
-                }
-            }
-
             let centerKey = SlippyTileKey.tileKey(for: center, zoom: 15)
-            var keys = SlippyTileKey.tileKeysCovering(south: minLat, west: minLon, north: maxLat, east: maxLon, zoom: 15)
-            if !keys.contains(centerKey) {
-                keys.insert(centerKey, at: 0)
+            let completeSet = Set(completeTileKeys)
+            let targetKeys: [SlippyTileKey]
+            if !completeTileKeys.isEmpty {
+                targetKeys = completeTileKeys
+            } else {
+                targetKeys = [centerKey]
             }
 
-            // Build global precomputed HD features once for the entire fetched patch, then slice cleanly per Z15 tile
-            let masterTile = self.compileHdTile(tileKey: centerKey.tileKey, roads: roads, features: features)
-            var builtTiles: [PrecomputedHdTile] = []
-            builtTiles.reserveCapacity(keys.count)
+            let masterTile = self.compileHdTile(
+                tileKey: centerKey.tileKey,
+                roads: roads,
+                features: features,
+                isCompleteTile: completeSet.contains(centerKey)
+            )
 
-            for key in keys {
+            var builtTiles: [PrecomputedHdTile] = []
+            builtTiles.reserveCapacity(targetKeys.count)
+
+            for key in targetKeys {
                 let bbox = key.boundingBox()
-                let pad = 0.0006
+                let pad = 0.0010
                 let s = bbox.south - pad
                 let n = bbox.north + pad
                 let w = bbox.west - pad
@@ -295,13 +320,15 @@ final class LaneTileCacheManager {
                 let subRoadIds = Set(subSurfaces.map { $0.roadId })
                 let subDividers = masterTile.laneDividers.filter { subRoadIds.contains($0.roadId) }
                 let subArrows = masterTile.laneArrows.filter { self.coordInside($0.coordinate, s: s, w: w, n: n, e: e) }
-                let subCenterlines = masterTile.laneCenterlines.filter { subRoadIds.contains($0.roadId) }
+                let subCenterlines = masterTile.laneCenterlines.filter { subRoadIds.contains($0.roadId) || subRoadIds.contains(-$0.roadId) }
                 let subCrosswalks = masterTile.crosswalks.filter { self.coordInside($0.coordinate, s: s, w: w, n: n, e: e) }
                 let subLabels = masterTile.roadLabels.filter { self.coordInside($0.coordinate, s: s, w: w, n: n, e: e) }
 
+                let isComplete = completeSet.contains(key)
                 let tile = PrecomputedHdTile(
                     tileKey: key.tileKey,
                     updatedAt: Date(),
+                    isCompleteTile: isComplete,
                     roadSurfaces: subSurfaces,
                     laneDividers: subDividers,
                     laneArrows: subArrows,
@@ -309,12 +336,14 @@ final class LaneTileCacheManager {
                     crosswalks: subCrosswalks,
                     roadLabels: subLabels
                 )
-                self.store(tile: tile, for: key)
+                if isComplete {
+                    self.store(tile: tile, for: key)
+                }
                 builtTiles.append(tile)
             }
 
+            let finalTiles = builtTiles.isEmpty ? [masterTile] : builtTiles
             if let onReady = onReady {
-                let finalTiles = builtTiles.isEmpty ? [masterTile] : builtTiles
                 await MainActor.run {
                     onReady(finalTiles)
                 }
@@ -323,6 +352,7 @@ final class LaneTileCacheManager {
     }
 
     private func store(tile: PrecomputedHdTile, for key: SlippyTileKey) {
+        guard tile.isCompleteTile else { return }
         memoryCache.setObject(CachedTileBox(tile), forKey: key.tileKey as NSString)
         guard let dir = diskDirURL else { return }
         let fileURL = dir.appendingPathComponent(key.fileName)
@@ -358,7 +388,8 @@ final class LaneTileCacheManager {
         maxHeadingDeltaDeg: Double = 25.0
     ) -> LaneSnapResult? {
         let key = SlippyTileKey.tileKey(for: coordinate, zoom: 15)
-        guard let tile = cachedTile(for: key), !tile.laneCenterlines.isEmpty else {
+        let tile = cachedTile(for: key) ?? TelemetryStore.shared.snapshot.hdTiles.first(where: { $0.tileKey == key.tileKey }) ?? TelemetryStore.shared.snapshot.hdTiles.first
+        guard let activeTile = tile, !activeTile.laneCenterlines.isEmpty else {
             return nil
         }
 
@@ -366,7 +397,7 @@ final class LaneTileCacheManager {
         var bestResult: LaneSnapResult? = nil
         var bestDistM = maxRadiusM
 
-        for lane in tile.laneCenterlines where lane.coordinates.count >= 2 && !lane.isTunnel {
+        for lane in activeTile.laneCenterlines where lane.coordinates.count >= 2 && !lane.isTunnel {
             for i in 0..<(lane.coordinates.count - 1) {
                 let a = lane.coordinates[i]
                 let b = lane.coordinates[i + 1]
@@ -409,36 +440,39 @@ final class LaneTileCacheManager {
     private func compileHdTile(
         tileKey: String,
         roads: [OsmRoadGeometry],
-        features: [OsmSuperMapFeature]
+        features: [OsmSuperMapFeature],
+        isCompleteTile: Bool
     ) -> PrecomputedHdTile {
-        // 1. Build quantized node adjacency graph (~2.2m grid) for intersection & taper detection
+        // 1. Build quantized node adjacency graph (~2.2m grid) for intersection welding, bridge ramps & tapers
         var nodeDegree: [NodeGridKey: Int] = [:]
+        var nodeHasGroundRoad: Set<NodeGridKey> = []
         var outgoingByNode: [NodeGridKey: [OutgoingEdge]] = [:]
 
         for road in roads where road.coordinates.count >= 2 {
+            let isGround = !road.isBridge && !road.isTunnel && road.layer == 0
             var seenInWay = Set<NodeGridKey>()
             for c in road.coordinates {
                 let nk = gridKey(for: c)
                 if seenInWay.insert(nk).inserted {
                     nodeDegree[nk, default: 0] += 1
+                    if isGround {
+                        nodeHasGroundRoad.insert(nk)
+                    }
                 }
             }
             let first = road.coordinates[0]
             let second = road.coordinates[1]
             let startKey = gridKey(for: first)
-            let outStartBearing = bearingDegrees(from: first, to: second)
             outgoingByNode[startKey, default: []].append(
-                OutgoingEdge(way: road, outgoingBearingDeg: outStartBearing, isContinuation: true)
+                OutgoingEdge(way: road, outgoingBearingDeg: bearingDegrees(from: first, to: second))
             )
 
-            // For two-way roads, traffic can also leave from the end node going backward
             if !road.isOneWay {
                 let last = road.coordinates[road.coordinates.count - 1]
                 let prev = road.coordinates[road.coordinates.count - 2]
                 let endKey = gridKey(for: last)
-                let outEndBearing = bearingDegrees(from: last, to: prev)
                 outgoingByNode[endKey, default: []].append(
-                    OutgoingEdge(way: road, outgoingBearingDeg: outEndBearing, isContinuation: false)
+                    OutgoingEdge(way: road, outgoingBearingDeg: bearingDegrees(from: last, to: prev))
                 )
             }
         }
@@ -454,9 +488,24 @@ final class LaneTileCacheManager {
 
         for road in roads where road.coordinates.count >= 2 {
             let totalLanes = max(1, road.lanes)
-            let laneW = LaneTileCacheManager.standardLaneWidthM
-            let roadWidthM = Double(totalLanes) * laneW
+            let laneW = Self.effectiveLaneWidth(for: road, totalLanes: totalLanes)
+            let roadWidthM = (totalLanes == 1) ? max(Self.singleAlleyWidthM, laneW) : (Double(totalLanes) * laneW)
             let refLat = road.coordinates[0].latitude
+
+            let firstCoord = road.coordinates[0]
+            let lastCoord = road.coordinates[road.coordinates.count - 1]
+            let startKey = gridKey(for: firstCoord)
+            let endKey = gridKey(for: lastCoord)
+            let startDegree = nodeDegree[startKey] ?? 1
+            let endDegree = nodeDegree[endKey] ?? 1
+            let startIsIntersection = startDegree >= 2
+            let endIsIntersection = endDegree >= 2
+
+            // Bridge ramp transition: where an elevated bridge touches a ground road (or dead-ends), use flat butt cap
+            // so bridge parapets NEVER draw a dark/white half-circle "pill" across the carriageway!
+            let isElevated = road.isBridge || road.layer > 0
+            let flatStart = isElevated ? (nodeHasGroundRoad.contains(startKey) || !startIsIntersection) : !startIsIntersection
+            let flatEnd = isElevated ? (nodeHasGroundRoad.contains(endKey) || !endIsIntersection) : !endIsIntersection
 
             if road.isTunnel || road.layer < 0 {
                 roadSurfaces.append(PrecomputedRoadSurface(
@@ -465,12 +514,15 @@ final class LaneTileCacheManager {
                     widthM: roadWidthM,
                     endWidthM: roadWidthM,
                     taperPolygonCoords: [],
+                    taperCasingQuadCoords: [],
                     lanes: totalLanes,
                     isOneWay: road.isOneWay,
                     isMajor: road.isMajor,
                     layer: road.layer,
                     isBridge: road.isBridge,
-                    isTunnel: road.isTunnel,
+                    isTunnel: true,
+                    flatStartCap: true,
+                    flatEndCap: true,
                     name: road.name
                 ))
                 laneDividers.append(PrecomputedLaneDivider(
@@ -484,15 +536,7 @@ final class LaneTileCacheManager {
                 continue
             }
 
-            let firstCoord = road.coordinates[0]
-            let lastCoord = road.coordinates[road.coordinates.count - 1]
-            let startKey = gridKey(for: firstCoord)
-            let endKey = gridKey(for: lastCoord)
-            let startIsIntersection = (nodeDegree[startKey] ?? 0) >= 2
-            let endIsIntersection = (nodeDegree[endKey] ?? 0) >= 2
             let totalLenM = polylineLengthMeters(road.coordinates)
-
-            // Detect downstream continuation with different lane count for 20m Taper Transition
             let approachBearing = bearingDegrees(
                 from: road.coordinates[road.coordinates.count - 2],
                 to: lastCoord
@@ -505,30 +549,50 @@ final class LaneTileCacheManager {
             )
             let hasTaper = (downstreamTargetLanes != nil && downstreamTargetLanes != totalLanes && totalLenM >= 16.0)
             let endTotalLanes = downstreamTargetLanes ?? totalLanes
-            let endRoadWidthM = Double(endTotalLanes) * laneW
+            let endLaneW = Self.effectiveLaneWidth(for: road, totalLanes: endTotalLanes)
+            let endRoadWidthM = (endTotalLanes == 1) ? max(Self.singleAlleyWidthM, endLaneW) : (Double(endTotalLanes) * endLaneW)
             let startHalfW = roadWidthM * 0.5
             let endHalfW = endRoadWidthM * 0.5
 
-            // Build exact tapered asphalt polygon when lane count changes so asphalt flares smoothly over 20m
-            let taperPoly: [OsmCoord]
+            // Build self-intersection-free convex 4-vertex quad strips for 20m Taper Transition
+            let taperAsphaltQuads: [OsmCoord]
+            let taperCasingQuads: [OsmCoord]
             if hasTaper {
-                let leftOuter = applyTaperTransition(
+                let leftAsphalt = applyTaperTransition(
                     road.coordinates,
                     startOffsetM: -startHalfW,
                     endOffsetM: -endHalfW,
-                    taperLengthM: LaneTileCacheManager.taperLengthM,
+                    taperLengthM: Self.taperLengthM,
                     refLat: refLat
                 )
-                let rightOuter = applyTaperTransition(
+                let rightAsphalt = applyTaperTransition(
                     road.coordinates,
                     startOffsetM: startHalfW,
                     endOffsetM: endHalfW,
-                    taperLengthM: LaneTileCacheManager.taperLengthM,
+                    taperLengthM: Self.taperLengthM,
                     refLat: refLat
                 )
-                taperPoly = leftOuter + rightOuter.reversed()
+                taperAsphaltQuads = Self.buildQuadStrip(left: leftAsphalt, right: rightAsphalt)
+
+                let curbM = Self.outerCurbMarginM
+                let leftCasing = applyTaperTransition(
+                    road.coordinates,
+                    startOffsetM: -(startHalfW + curbM),
+                    endOffsetM: -(endHalfW + curbM),
+                    taperLengthM: Self.taperLengthM,
+                    refLat: refLat
+                )
+                let rightCasing = applyTaperTransition(
+                    road.coordinates,
+                    startOffsetM: startHalfW + curbM,
+                    endOffsetM: endHalfW + curbM,
+                    taperLengthM: Self.taperLengthM,
+                    refLat: refLat
+                )
+                taperCasingQuads = Self.buildQuadStrip(left: leftCasing, right: rightCasing)
             } else {
-                taperPoly = []
+                taperAsphaltQuads = []
+                taperCasingQuads = []
             }
 
             roadSurfaces.append(PrecomputedRoadSurface(
@@ -536,85 +600,99 @@ final class LaneTileCacheManager {
                 coordinates: road.coordinates,
                 widthM: roadWidthM,
                 endWidthM: endRoadWidthM,
-                taperPolygonCoords: taperPoly,
+                taperPolygonCoords: taperAsphaltQuads,
+                taperCasingQuadCoords: taperCasingQuads,
                 lanes: totalLanes,
                 isOneWay: road.isOneWay,
                 isMajor: road.isMajor,
                 layer: road.layer,
                 isBridge: road.isBridge,
-                isTunnel: road.isTunnel,
+                isTunnel: false,
+                flatStartCap: flatStart,
+                flatEndCap: flatEnd,
                 name: road.name
             ))
 
-            // 2. Outer solid white edges (`edge_solid_white`) with smooth 20m taper flare
-            let leftEdgeCoords = applyTaperTransition(
-                road.coordinates,
-                startOffsetM: -startHalfW + 0.20,
-                endOffsetM: hasTaper ? (-endHalfW + 0.20) : (-startHalfW + 0.20),
-                taperLengthM: LaneTileCacheManager.taperLengthM,
-                refLat: refLat
-            )
-            let rightEdgeCoords = applyTaperTransition(
-                road.coordinates,
-                startOffsetM: startHalfW - 0.20,
-                endOffsetM: hasTaper ? (endHalfW - 0.20) : (startHalfW - 0.20),
-                taperLengthM: LaneTileCacheManager.taperLengthM,
-                refLat: refLat
-            )
-            laneDividers.append(PrecomputedLaneDivider(
-                roadId: road.id,
-                coordinates: leftEdgeCoords,
-                kind: .edgeSolidWhite,
-                layer: road.layer,
-                isBridge: road.isBridge,
-                isTunnel: false
-            ))
-            laneDividers.append(PrecomputedLaneDivider(
-                roadId: road.id,
-                coordinates: rightEdgeCoords,
-                kind: .edgeSolidWhite,
-                layer: road.layer,
-                isBridge: road.isBridge,
-                isTunnel: false
-            ))
+            // For elevated bridges only, draw crisp white side parapets (`edge_solid_white`) strictly along left/right edges
+            // (Ground road outer curbs are welded automatically in Stage 1 Casing Pass so side-street mouths NEVER get blocked!)
+            if isElevated {
+                let leftParapet = applyTaperTransition(
+                    road.coordinates,
+                    startOffsetM: -startHalfW + 0.16,
+                    endOffsetM: hasTaper ? (-endHalfW + 0.16) : (-startHalfW + 0.16),
+                    taperLengthM: Self.taperLengthM,
+                    refLat: refLat
+                )
+                let rightParapet = applyTaperTransition(
+                    road.coordinates,
+                    startOffsetM: startHalfW - 0.16,
+                    endOffsetM: hasTaper ? (endHalfW - 0.16) : (startHalfW - 0.16),
+                    taperLengthM: Self.taperLengthM,
+                    refLat: refLat
+                )
+                laneDividers.append(PrecomputedLaneDivider(
+                    roadId: road.id,
+                    coordinates: leftParapet,
+                    kind: .edgeSolidWhite,
+                    layer: road.layer,
+                    isBridge: true,
+                    isTunnel: false
+                ))
+                laneDividers.append(PrecomputedLaneDivider(
+                    roadId: road.id,
+                    coordinates: rightParapet,
+                    kind: .edgeSolidWhite,
+                    layer: road.layer,
+                    isBridge: true,
+                    isTunnel: false
+                ))
+            }
 
-            // 3. Internal N - 1 lane dividers (trimmed cleanly back from intersections unless tapering)
-            let trimStartM = startIsIntersection ? 5.5 : 0.0
-            let trimEndM = (endIsIntersection && !hasTaper) ? 5.5 : 0.0
+            // 3. Internal N - 1 lane dividers (trimmed back cleanly from multi-road intersections)
+            let trimStartM = (startDegree >= 3) ? 6.0 : (startIsIntersection ? 2.5 : 0.0)
+            let trimEndM = ((endDegree >= 3) && !hasTaper) ? 6.0 : ((endIsIntersection && !hasTaper) ? 2.5 : 0.0)
             let dividerBaseCoords = trimPolylineMeters(road.coordinates, trimStartM: trimStartM, trimEndM: trimEndM)
 
-            if dividerBaseCoords.count >= 2 {
+            if dividerBaseCoords.count >= 2 && totalLanes >= 2 {
                 if road.isOneWay {
-                    if totalLanes >= 2 {
-                        for k in 1..<totalLanes {
-                            let startOff = (-Double(totalLanes) * 0.5 + Double(k)) * laneW
-                            let endOff: Double
-                            if hasTaper {
-                                let ratio = Double(k) / Double(totalLanes)
-                                endOff = (-Double(endTotalLanes) * 0.5 + ratio * Double(endTotalLanes)) * laneW
-                            } else {
-                                endOff = startOff
-                            }
-                            let divCoords = applyTaperTransition(
-                                dividerBaseCoords,
-                                startOffsetM: startOff,
-                                endOffsetM: endOff,
-                                taperLengthM: LaneTileCacheManager.taperLengthM,
-                                refLat: refLat
-                            )
-                            laneDividers.append(PrecomputedLaneDivider(
-                                roadId: road.id,
-                                coordinates: divCoords,
-                                kind: .dashedWhite,
-                                layer: road.layer,
-                                isBridge: road.isBridge,
-                                isTunnel: false
-                            ))
+                    for k in 1..<totalLanes {
+                        let startOff = (-Double(totalLanes) * 0.5 + Double(k)) * laneW
+                        let endOff: Double
+                        if hasTaper {
+                            let ratio = Double(k) / Double(totalLanes)
+                            endOff = (-Double(endTotalLanes) * 0.5 + ratio * Double(endTotalLanes)) * endLaneW
+                        } else {
+                            endOff = startOff
                         }
+                        let divCoords = applyTaperTransition(
+                            dividerBaseCoords,
+                            startOffsetM: startOff,
+                            endOffsetM: endOff,
+                            taperLengthM: Self.taperLengthM,
+                            refLat: refLat
+                        )
+                        laneDividers.append(PrecomputedLaneDivider(
+                            roadId: road.id,
+                            coordinates: divCoords,
+                            kind: .dashedWhite,
+                            layer: road.layer,
+                            isBridge: road.isBridge,
+                            isTunnel: false
+                        ))
                     }
+                } else if totalLanes == 2 {
+                    // 2-lane two-way street (exact GOFA SuperMap look: single dashed yellow centerline!)
+                    laneDividers.append(PrecomputedLaneDivider(
+                        roadId: road.id,
+                        coordinates: dividerBaseCoords,
+                        kind: .dashedYellow,
+                        layer: road.layer,
+                        isBridge: road.isBridge,
+                        isTunnel: false
+                    ))
                 } else {
-                    // Two-way carriageway: double-yellow median (`center_double_yellow`) + white dashed same-direction dividers
-                    let sepM = (totalLanes >= 3) ? 0.24 : 0.16
+                    // Wide undivided two-way boulevard (>= 3 lanes): solid double-yellow median + dashed white same-direction dividers
+                    let sepM = 0.24
                     let yellowLeft = offsetPolylineMeters(dividerBaseCoords, offsetM: -sepM, refLat: refLat)
                     let yellowRight = offsetPolylineMeters(dividerBaseCoords, offsetM: sepM, refLat: refLat)
                     laneDividers.append(PrecomputedLaneDivider(
@@ -639,19 +717,19 @@ final class LaneTileCacheManager {
                     if halfLanes >= 2 {
                         for k in 1..<halfLanes {
                             let startD = Double(k) * laneW
-                            let endD = hasTaper ? (Double(k) * (Double(endHalfLanes) / Double(halfLanes)) * laneW) : startD
+                            let endD = hasTaper ? (Double(k) * (Double(endHalfLanes) / Double(halfLanes)) * endLaneW) : startD
                             let rightDash = applyTaperTransition(
                                 dividerBaseCoords,
                                 startOffsetM: startD,
                                 endOffsetM: endD,
-                                taperLengthM: LaneTileCacheManager.taperLengthM,
+                                taperLengthM: Self.taperLengthM,
                                 refLat: refLat
                             )
                             let leftDash = applyTaperTransition(
                                 dividerBaseCoords,
                                 startOffsetM: -startD,
                                 endOffsetM: -endD,
-                                taperLengthM: LaneTileCacheManager.taperLengthM,
+                                taperLengthM: Self.taperLengthM,
                                 refLat: refLat
                             )
                             laneDividers.append(PrecomputedLaneDivider(
@@ -683,7 +761,6 @@ final class LaneTileCacheManager {
                 outgoingWays: outgoingAtEnd.map { ($0.way, $0.outgoingBearingDeg) }
             )
 
-            // Generate forward lane centerlines (and reverse lane centerlines for two-way Snap-to-Lane)
             for k in 0..<forwardLanes {
                 let startOff: Double
                 let endOff: Double
@@ -691,20 +768,22 @@ final class LaneTileCacheManager {
                     startOff = (-Double(totalLanes) * 0.5 + Double(k) + 0.5) * laneW
                     if hasTaper {
                         let ratio = (Double(k) + 0.5) / Double(totalLanes)
-                        endOff = (-Double(endTotalLanes) * 0.5 + ratio * Double(endTotalLanes)) * laneW
+                        endOff = (-Double(endTotalLanes) * 0.5 + ratio * Double(endTotalLanes)) * endLaneW
                     } else {
                         endOff = startOff
                     }
+                } else if totalLanes == 1 {
+                    startOff = 0.0
+                    endOff = 0.0
                 } else {
-                    // Right-hand driving in Vietnam: forward lanes lie on the RIGHT side (+offset)
                     startOff = (Double(k) + 0.5) * laneW
-                    endOff = hasTaper ? ((Double(k) + 0.5) * (Double(max(1, endTotalLanes / 2)) / Double(forwardLanes)) * laneW) : startOff
+                    endOff = hasTaper ? ((Double(k) + 0.5) * (Double(max(1, endTotalLanes / 2)) / Double(forwardLanes)) * endLaneW) : startOff
                 }
                 let centerCoords = applyTaperTransition(
                     road.coordinates,
                     startOffsetM: startOff,
                     endOffsetM: endOff,
-                    taperLengthM: LaneTileCacheManager.taperLengthM,
+                    taperLengthM: Self.taperLengthM,
                     refLat: refLat
                 )
                 let tokenStr = inferredTokens[min(k, inferredTokens.count - 1)]
@@ -721,8 +800,7 @@ final class LaneTileCacheManager {
                     isTunnel: false
                 ))
 
-                // For two-way roads, also register opposite-direction centerlines so Snap-to-Lane works both ways!
-                if !road.isOneWay {
+                if !road.isOneWay && totalLanes >= 2 {
                     let revCoords = Array(offsetPolylineMeters(road.coordinates, offsetM: -startOff, refLat: refLat).reversed())
                     let revBearing = (approachBearing + 180.0).truncatingRemainder(dividingBy: 360.0)
                     laneCenterlines.append(PrecomputedLaneCenterline(
@@ -739,11 +817,12 @@ final class LaneTileCacheManager {
                 }
             }
 
-            // 5. Place Painted Lane Direction Arrows 20m - 45m before intersection
-            let shouldPlaceArrows = (!road.turnLanes.isEmpty || (endIsIntersection && (road.isMajor || totalLanes >= 2))) && totalLenM >= 22.0
+            // 5. Place Painted Lane Direction Arrows 20m - 45m before true multi-branch intersections
+            let hasMultiBranchJunction = outgoingAtEnd.count >= 2 || !road.turnLanes.isEmpty
+            let shouldPlaceArrows = hasMultiBranchJunction && (road.isMajor || totalLanes >= 2) && totalLenM >= 24.0
             if shouldPlaceArrows {
-                let targetBackM = min(42.0, max(20.0, min(30.0, totalLenM * 0.35)))
-                let distAlongM = max(6.0, totalLenM - targetBackM)
+                let targetBackM = min(40.0, max(20.0, min(28.0, totalLenM * 0.35)))
+                let distAlongM = max(7.0, totalLenM - targetBackM)
                 for k in 0..<forwardLanes {
                     let laneCenter = laneCenterlines.first { $0.roadId == road.id && $0.laneIndex == k }
                     guard let clCoords = laneCenter?.coordinates,
@@ -762,10 +841,11 @@ final class LaneTileCacheManager {
             }
 
             // 6. Spaced Road Name Labels (rendered above asphalt & arrows with 2.0pt #1C2029 halo)
-            if !road.name.isEmpty && totalLenM >= 26.0 && (road.isMajor || totalLanes >= 2) {
+            if !road.name.isEmpty && totalLenM >= 32.0 && (road.isMajor || totalLanes >= 2) {
                 if let mid = samplePolylineMeters(road.coordinates, atDistanceM: totalLenM * 0.5) {
+                    let minSpacingM = road.isMajor ? 110.0 : 90.0
                     let tooClose = placedLabelCoords.contains { other in
-                        approxMeters(from: mid.coord, to: other) < 95.0
+                        approxMeters(from: mid.coord, to: other) < minSpacingM
                     }
                     if !tooClose {
                         placedLabelCoords.append(mid.coord)
@@ -791,7 +871,7 @@ final class LaneTileCacheManager {
             var bestDistM = 20.0
             var bestMatch: PrecomputedCrosswalk? = nil
 
-            for surf in roadSurfaces where !surf.isTunnel && surf.layer >= 0 && surf.coordinates.count >= 2 {
+            for surf in roadSurfaces where !surf.isTunnel && surf.layer >= 0 && surf.coordinates.count >= 2 && surf.lanes >= 2 {
                 for i in 0..<(surf.coordinates.count - 1) {
                     let a = surf.coordinates[i]
                     let b = surf.coordinates[i + 1]
@@ -835,14 +915,14 @@ final class LaneTileCacheManager {
             }
         }
 
-        // Prune arrows that sit directly on top of a zebra crosswalk (< 8.5m)
         let filteredArrows = laneArrows.filter { arrow in
-            !crosswalks.contains { approxMeters(from: $0.coordinate, to: arrow.coordinate) < 8.5 }
+            !crosswalks.contains { approxMeters(from: $0.coordinate, to: arrow.coordinate) < 9.0 }
         }
 
         return PrecomputedHdTile(
             tileKey: tileKey,
             updatedAt: Date(),
+            isCompleteTile: isCompleteTile,
             roadSurfaces: roadSurfaces,
             laneDividers: laneDividers,
             laneArrows: filteredArrows,
@@ -852,11 +932,27 @@ final class LaneTileCacheManager {
         )
     }
 
+    private static func effectiveLaneWidth(for road: OsmRoadGeometry, totalLanes: Int) -> Double {
+        if totalLanes <= 1 { return singleAlleyWidthM }
+        if road.isMajor { return majorLaneWidthM }
+        return standardLaneWidthM
+    }
+
+    private static func buildQuadStrip(left: [OsmCoord], right: [OsmCoord]) -> [OsmCoord] {
+        let count = min(left.count, right.count)
+        guard count >= 2 else { return [] }
+        var quads: [OsmCoord] = []
+        quads.reserveCapacity((count - 1) * 4)
+        for i in 0..<(count - 1) {
+            quads.append(left[i])
+            quads.append(left[i + 1])
+            quads.append(right[i + 1])
+            quads.append(right[i])
+        }
+        return quads
+    }
+
     // MARK: - Pillar 2: Automatic `turn:lanes` Fallback Inference
-    /// Infers lane turn permissions from outgoing road bearings when OSM `turn:lanes` is absent.
-    /// - Left branch (`-135° ... -35°`) -> leftmost lane (`lane_index = 0`) gets `left` (or `left;through` for 1-2 lanes)
-    /// - Right branch (`+35° ... +135°`) -> rightmost lane gets `right` (or `through;right`)
-    /// - Interior lanes default to `through`
     func inferTurnLanesIfMissing(
         for way: OsmRoadGeometry,
         at intersectionNode: OsmCoord,
@@ -864,7 +960,6 @@ final class LaneTileCacheManager {
     ) -> [String] {
         let forwardLanes = way.isOneWay ? max(1, way.lanes) : max(1, way.lanes / 2)
 
-        // 1. Prioritize explicit OSM `turn:lanes` / `turn:lanes:forward` when available
         if !way.turnLanes.isEmpty {
             if way.turnLanes.count == forwardLanes {
                 return way.turnLanes
@@ -877,7 +972,6 @@ final class LaneTileCacheManager {
             return normalized
         }
 
-        // 2. Analyze bearing deltas of all outgoing ways leaving `intersectionNode`
         guard way.coordinates.count >= 2 else {
             return Array(repeating: "through", count: forwardLanes)
         }
@@ -913,18 +1007,10 @@ final class LaneTileCacheManager {
 
         var result = Array(repeating: "through", count: forwardLanes)
         if hasLeftBranch {
-            if forwardLanes <= 2 {
-                result[0] = hasThroughBranch ? "left;through" : "left"
-            } else {
-                result[0] = "left"
-            }
+            result[0] = (forwardLanes <= 2 && hasThroughBranch) ? "left;through" : "left"
         }
         if hasRightBranch {
-            if forwardLanes <= 2 {
-                result[forwardLanes - 1] = hasThroughBranch ? "through;right" : "right"
-            } else {
-                result[forwardLanes - 1] = hasThroughBranch ? "through;right" : "right"
-            }
+            result[forwardLanes - 1] = hasThroughBranch ? "through;right" : "right"
         }
         return result
     }
@@ -936,7 +1022,7 @@ final class LaneTileCacheManager {
         outgoingEdges: [OutgoingEdge]
     ) -> Int? {
         var bestEdge: OutgoingEdge? = nil
-        var bestDiff = 38.0
+        var bestDiff = 34.0
         for edge in outgoingEdges {
             guard edge.way.layer == currentWay.layer,
                   edge.way.isBridge == currentWay.isBridge,
@@ -951,8 +1037,6 @@ final class LaneTileCacheManager {
         return max(1, target.way.lanes)
     }
 
-    /// Smoothly flares lateral offset linearly over the final `taperLengthM` (20m) when
-    /// lane count expands/narrows between connected sequential road segments.
     func applyTaperTransition(
         _ coords: [OsmCoord],
         startOffsetM: Double,
@@ -969,7 +1053,6 @@ final class LaneTileCacheManager {
         let effectiveTaperM = min(taperLengthM, totalLenM * 0.85)
         let taperStartDistM = max(0.0, totalLenM - effectiveTaperM)
 
-        // Subdivide vertices inside the final 20m taper zone (~3.5m step) so flares are silky smooth
         var dense: [(coord: OsmCoord, distM: Double)] = []
         var walkedM = 0.0
         dense.append((coords[0], 0.0))
@@ -1001,7 +1084,6 @@ final class LaneTileCacheManager {
                 return startOffsetM
             }
             let t = max(0.0, min(1.0, (item.distM - taperStartDistM) / effectiveTaperM))
-            // Smoothstep-blended linear taper for realistic highway widening
             return startOffsetM + (endOffsetM - startOffsetM) * t
         }
         return offsetPolylineMetersVariable(denseCoords, offsetsM: offsetsM, refLat: refLat)
@@ -1019,7 +1101,6 @@ final class LaneTileCacheManager {
         let baseLat = coords[0].latitude
         let baseLon = coords[0].longitude
 
-        // Project into local ENU meters (East = +X, North = +Y)
         let pts: [(x: Double, y: Double)] = coords.map {
             (($0.longitude - baseLon) * mPerDegLon, ($0.latitude - baseLat) * mPerDegLat)
         }
@@ -1033,7 +1114,6 @@ final class LaneTileCacheManager {
                 let dx = pts[i].x - pts[i - 1].x
                 let dy = pts[i].y - pts[i - 1].y
                 let l = max(1e-5, hypot(dx, dy))
-                // Right-hand normal in ENU (+X East, +Y North) is (+dy/l, -dx/l)
                 rx += dy / l
                 ry += -dx / l
             }
@@ -1140,7 +1220,6 @@ final class LaneTileCacheManager {
         return deg >= 0 ? deg : deg + 360.0
     }
 
-    /// Signed angle delta in `[-180, +180]` (negative = left turn, positive = right turn)
     private func signedAngleDelta(from a: Double, to b: Double) -> Double {
         var d = (b - a).truncatingRemainder(dividingBy: 360.0)
         if d > 180.0 { d -= 360.0 }
