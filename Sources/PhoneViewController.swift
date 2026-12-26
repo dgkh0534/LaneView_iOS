@@ -115,6 +115,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private var lastMiniMapCoord: CLLocation?
     private var lastMiniMapHeading: Double = -999
     private var miniMapRouteOverlay: MKPolyline?
+    private var miniSuperMapOverlay: SuperMapHdOverlay?
+    private var lastMiniHdTileRevision: Int = -1
     private var userManuallyStoppedAi = false
     private var lastAnnouncedSignTime: Date?
 
@@ -974,16 +976,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         miniMapView.translatesAutoresizingMaskIntoConstraints = false
         miniMapView.layer.cornerRadius = 15
         miniMapView.clipsToBounds = true
-        miniMapView.showsBuildings = false
+        miniMapView.showsBuildings = true
         miniMapView.showsCompass = false
         miniMapView.showsScale = false
         miniMapView.showsUserLocation = true
         miniMapView.isScrollEnabled = false
         miniMapView.isZoomEnabled = false
         miniMapView.isRotateEnabled = false
-        miniMapView.isPitchEnabled = false
+        miniMapView.isPitchEnabled = true
         miniMapView.delegate = self
-        let miniCfg = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
+        let miniCfg = MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: .muted)
         miniCfg.pointOfInterestFilter = .excludingAll
         miniMapView.preferredConfiguration = miniCfg
 
@@ -1019,10 +1021,32 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             miniMapView.removeOverlay(old)
             miniMapRouteOverlay = nil
         }
+        syncMiniMapHdLaneOverlay()
         guard let route = activeRoutePolyline else { return }
         let copy = MKPolyline(points: route.points(), count: route.pointCount)
         miniMapRouteOverlay = copy
-        miniMapView.addOverlay(copy, level: .aboveRoads)
+        miniMapView.addOverlay(copy, level: .aboveLabels)
+    }
+
+    private func syncMiniMapHdLaneOverlay() {
+        if let oldHd = miniSuperMapOverlay {
+            miniMapView.removeOverlay(oldHd)
+            miniSuperMapOverlay = nil
+        }
+        guard AppTheme.showLaneMarkings else { return }
+        let snap = TelemetryStore.shared.snapshot
+        guard !snap.hdTiles.isEmpty else { return }
+        let isDarkNow = (miniMapView.overrideUserInterfaceStyle == .dark) || (traitCollection.userInterfaceStyle == .dark)
+        let hd = SuperMapHdOverlay(
+            tiles: snap.hdTiles,
+            isDarkMode: isDarkNow,
+            navTurnDirection: snap.navTurnDirection,
+            navTurnDistanceMeters: snap.navTurnDistanceMeters,
+            userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
+            userCourseDeg: snap.courseDeg
+        )
+        miniSuperMapOverlay = hd
+        miniMapView.addOverlay(hd, level: .aboveLabels)
     }
 
     private func updateMiniMapCamera(location: CLLocation, headingDeg: Double, force: Bool = false) {
@@ -1035,7 +1059,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         lastMiniMapCoord = location
         lastMiniMapHeading = headingDeg
         let heading = headingDeg >= 0 ? headingDeg : 0
-        let cam = MKMapCamera(lookingAtCenter: location.coordinate, fromDistance: 240, pitch: 45, heading: heading)
+        let cam = MKMapCamera(lookingAtCenter: location.coordinate, fromDistance: 195, pitch: 58, heading: heading)
         miniMapView.setCamera(cam, animated: !force)
     }
 
@@ -2232,6 +2256,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         if isAdasMode {
             if let loc = snap.currentLocation {
                 updateMiniMapCamera(location: loc, headingDeg: snap.courseDeg)
+            }
+            if snap.hdTileRevision != lastMiniHdTileRevision && !miniMapContainer.isHidden {
+                lastMiniHdTileRevision = snap.hdTileRevision
+                syncMiniMapHdLaneOverlay()
             }
         } else {
             syncLaneMarkingOverlays(from: snap.osmRoadGeometries, force: false)
