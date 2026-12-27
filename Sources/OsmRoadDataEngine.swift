@@ -215,9 +215,24 @@ final class OsmRoadDataEngine {
         )
     }
 
+    private static func selectClosestTiles(_ tiles: [PrecomputedHdTile], around center: CLLocationCoordinate2D, maxCount: Int = 36) -> [PrecomputedHdTile] {
+        guard tiles.count > maxCount else {
+            return tiles.sorted { $0.tileKey < $1.tileKey }
+        }
+        let sorted = tiles.sorted { a, b in
+            let ca = SlippyTileKey.centerCoordinate(forTileKey: a.tileKey) ?? center
+            let cb = SlippyTileKey.centerCoordinate(forTileKey: b.tileKey) ?? center
+            let da = hypot(ca.latitude - center.latitude, ca.longitude - center.longitude)
+            let db = hypot(cb.latitude - center.latitude, cb.longitude - center.longitude)
+            if abs(da - db) > 1e-7 { return da < db }
+            return a.tileKey < b.tileKey
+        }
+        return Array(sorted.prefix(maxCount)).sorted { $0.tileKey < $1.tileKey }
+    }
+
     /// Fetch full Slippy Z15 tile union covering the visible viewport so ZERO roads ever clip mid-screen!
     func fetchViewportRoadsIfNeeded(south: Double, west: Double, north: Double, east: Double, cameraDistanceM: Double) {
-        guard cameraDistanceM <= 4200 else { return }
+        guard cameraDistanceM <= 15000 else { return }
         let centerLat = (south + north) * 0.5
         let centerLon = (west + east) * 0.5
         let center = CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon)
@@ -229,11 +244,11 @@ final class OsmRoadDataEngine {
             let curKeys = Set(cur.hdTiles.map { $0.tileKey })
             let hitKeys = Set(cachedRegionTiles.map { $0.tileKey })
             if cur.hdTiles.isEmpty || !hitKeys.isSubset(of: curKeys) {
-                // Merge newly entered cached tiles with currently loaded tiles so adjacent tiles stay visible
+                // Merge newly entered cached tiles with currently loaded tiles deterministically by distance (up to 36 Z15 tiles!)
                 var mergedByKey: [String: PrecomputedHdTile] = [:]
                 for t in cur.hdTiles { mergedByKey[t.tileKey] = t }
                 for t in cachedRegionTiles { mergedByKey[t.tileKey] = t }
-                let mergedList = Array(mergedByKey.values.suffix(12))
+                let mergedList = Self.selectClosestTiles(Array(mergedByKey.values), around: center, maxCount: 36)
                 TelemetryStore.shared.update { snap in
                     snap.osmDataReady = true
                     snap.hdTiles = mergedList
@@ -578,19 +593,19 @@ final class OsmRoadDataEngine {
                     } else if isOneWay, let lf = tags["lanes:forward"] as? String, let n = Int(lf), n > 0 {
                         totalLanesForOverlay = max(1, min(6, n))
                     } else if isLink {
-                        totalLanesForOverlay = isOneWay ? max(1, min(2, wayLanes)) : 2
+                        totalLanesForOverlay = 1
                     } else if isOneWay {
                         switch hw {
                         case "motorway": totalLanesForOverlay = 3
-                        case "trunk", "primary": totalLanesForOverlay = 3
+                        case "trunk", "primary": totalLanesForOverlay = 2
                         case "secondary": totalLanesForOverlay = 2
                         case "service", "living_street": totalLanesForOverlay = 1
-                        default: totalLanesForOverlay = max(1, min(3, wayLanes))
+                        default: totalLanesForOverlay = max(1, min(2, wayLanes))
                         }
                     } else {
                         switch hw {
-                        case "motorway", "trunk": totalLanesForOverlay = 4
-                        case "primary": totalLanesForOverlay = 3
+                        case "motorway", "trunk": totalLanesForOverlay = 3
+                        case "primary": totalLanesForOverlay = 2
                         case "secondary", "tertiary", "residential", "unclassified": totalLanesForOverlay = 2
                         case "service", "living_street": totalLanesForOverlay = 1
                         default: totalLanesForOverlay = 2
@@ -688,30 +703,12 @@ final class OsmRoadDataEngine {
         let orderedFeatures = superMapFeaturesById.values.sorted { $0.1 < $1.1 }.prefix(260).map { $0.0 }
         persistSuperMapTile(for: centerCoord, roads: orderedGeoms, features: orderedFeatures)
 
-        // Compile & cache COMPLETE Slippy Z15 HD tiles off-main-thread (`Task.detached`), merging seamlessly with active viewport tiles
-        LaneTileCacheManager.shared.buildAndCacheTilesAsync(
-            roads: orderedGeoms,
-            features: orderedFeatures,
-            center: centerCoord,
-            completeTileKeys: completeTileKeys
-        ) { builtTiles in
+        // Update GPS speed-limit, road name & camera alerts immediately (without prematurely replacing map geometries)
+        if updateGpsMetadata {
+            self.mergeAndPersistCameras(cameras)
+            let nearestSignals = signals.sorted { $0.1 < $1.1 }.prefix(8).map { $0.0 }
             TelemetryStore.shared.update { snap in
-                var mergedByKey: [String: PrecomputedHdTile] = [:]
-                for t in snap.hdTiles where t.isCompleteTile { mergedByKey[t.tileKey] = t }
-                for t in builtTiles { mergedByKey[t.tileKey] = t }
                 snap.osmDataReady = true
-                snap.hdTiles = Array(mergedByKey.values.suffix(12))
-                snap.hdTileRevision += 1
-            }
-        }
-
-        TelemetryStore.shared.update { snap in
-            snap.osmDataReady = true
-            snap.osmRoadGeometries = orderedGeoms
-            snap.osmSuperMapFeatures = orderedFeatures
-            if updateGpsMetadata {
-                self.mergeAndPersistCameras(cameras)
-                let nearestSignals = signals.sorted { $0.1 < $1.1 }.prefix(8).map { $0.0 }
                 snap.osmNodes = cameras + nearestSignals
                 if let rn = roadName {
                     snap.currentRoadName = rn
@@ -728,6 +725,26 @@ final class OsmRoadDataEngine {
                     snap.speedLimitKmh = effectiveLimit
                     snap.speedLimitSource = (snap.navVehicleMode == .motorbike) ? "OSM (Xe máy)" : "OSM"
                 }
+            }
+        }
+
+        // Compile & cache COMPLETE Slippy Z15 HD tiles off-main-thread (`Task.detached`), publishing roads + tiles ATOMICALLY!
+        LaneTileCacheManager.shared.buildAndCacheTilesAsync(
+            roads: orderedGeoms,
+            features: orderedFeatures,
+            center: centerCoord,
+            completeTileKeys: completeTileKeys
+        ) { builtTiles in
+            TelemetryStore.shared.update { snap in
+                var mergedByKey: [String: PrecomputedHdTile] = [:]
+                for t in snap.hdTiles where t.isCompleteTile { mergedByKey[t.tileKey] = t }
+                for t in builtTiles { mergedByKey[t.tileKey] = t }
+                let anchor = snap.currentLocation?.coordinate ?? centerCoord
+                snap.osmDataReady = true
+                snap.osmRoadGeometries = orderedGeoms
+                snap.osmSuperMapFeatures = orderedFeatures
+                snap.hdTiles = Self.selectClosestTiles(Array(mergedByKey.values), around: anchor, maxCount: 36)
+                snap.hdTileRevision += 1
             }
         }
     }

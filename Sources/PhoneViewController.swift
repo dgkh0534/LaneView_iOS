@@ -114,9 +114,10 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private var miniMapTopBelowGuidanceConstraint: NSLayoutConstraint?
     private var lastMiniMapCoord: CLLocation?
     private var lastMiniMapHeading: Double = -999
-    private var miniMapRouteOverlay: MKPolyline?
+    private var miniMapRouteOverlay: NavRoutePolyline?
     private var miniSuperMapOverlay: SuperMapHdOverlay?
     private var lastMiniHdTileRevision: Int = -1
+    private var lastRoutedHdTileRevision: Int = -1
     private var userManuallyStoppedAi = false
     private var lastAnnouncedSignTime: Date?
 
@@ -1023,30 +1024,47 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         }
         syncMiniMapHdLaneOverlay()
         guard let route = activeRoutePolyline else { return }
-        let copy = MKPolyline(points: route.points(), count: route.pointCount)
+        let copy = NavRoutePolyline(points: route.points(), count: route.pointCount)
+        copy.isSelected = true
+        copy.mode = currentNavMode
         miniMapRouteOverlay = copy
         miniMapView.addOverlay(copy, level: .aboveLabels)
     }
 
     private func syncMiniMapHdLaneOverlay() {
-        if let oldHd = miniSuperMapOverlay {
-            miniMapView.removeOverlay(oldHd)
-            miniSuperMapOverlay = nil
+        guard AppTheme.showLaneMarkings else {
+            if let oldHd = miniSuperMapOverlay {
+                miniMapView.removeOverlay(oldHd)
+                miniSuperMapOverlay = nil
+            }
+            return
         }
-        guard AppTheme.showLaneMarkings else { return }
         let snap = TelemetryStore.shared.snapshot
         guard !snap.hdTiles.isEmpty else { return }
         let isDarkNow = (miniMapView.overrideUserInterfaceStyle == .dark) || (traitCollection.userInterfaceStyle == .dark)
-        let hd = SuperMapHdOverlay(
-            tiles: snap.hdTiles,
-            isDarkMode: isDarkNow,
-            navTurnDirection: snap.navTurnDirection,
-            navTurnDistanceMeters: snap.navTurnDistanceMeters,
-            userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
-            userCourseDeg: snap.courseDeg
-        )
-        miniSuperMapOverlay = hd
-        miniMapView.addOverlay(hd, level: .aboveLabels)
+        if let existing = miniSuperMapOverlay {
+            if let dirtyRect = existing.update(
+                tiles: snap.hdTiles,
+                isDarkMode: isDarkNow,
+                navTurnDirection: snap.navTurnDirection,
+                navTurnDistanceMeters: snap.navTurnDistanceMeters,
+                userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
+                userCourseDeg: snap.courseDeg
+            ) {
+                (miniMapView.renderer(for: existing) as? SuperMapHdOverlayRenderer)?.setNeedsDisplay(dirtyRect)
+            }
+        } else {
+            let hd = SuperMapHdOverlay(
+                tiles: snap.hdTiles,
+                isDarkMode: isDarkNow,
+                navTurnDirection: snap.navTurnDirection,
+                navTurnDistanceMeters: snap.navTurnDistanceMeters,
+                userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
+                userCourseDeg: snap.courseDeg
+            )
+            miniSuperMapOverlay = hd
+            miniMapView.addOverlay(hd, level: .aboveLabels)
+        }
     }
 
     private func updateMiniMapCamera(location: CLLocation, headingDeg: Double, force: Bool = false) {
@@ -3893,21 +3911,39 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         clearAllRouteOverlays()
         guard !candidateRoutes.isEmpty else { return }
 
-        // Add unselected alternate routes first (underneath), then selected route on top
+        let snap = TelemetryStore.shared.snapshot
+        lastRoutedHdTileRevision = snap.hdTileRevision
+        let userCoord = snap.snappedCoordinate ?? snap.currentLocation?.coordinate
+
+        func makeLaneGuidedPolyline(for r: UnifiedNavRoute, index: Int, isSelected: Bool) -> NavRoutePolyline {
+            var guidedCoords = LaneTileCacheManager.shared.buildLaneGuidedRouteCoordinates(
+                rawPolyline: r.polyline,
+                steps: r.steps,
+                mode: r.mode,
+                activeTiles: snap.hdTiles,
+                preferredUserLaneIndex: isSelected ? snap.snappedLaneIndex : nil,
+                userCoordinate: userCoord
+            )
+            let poly: NavRoutePolyline
+            if guidedCoords.count >= 2 {
+                poly = NavRoutePolyline(coordinates: &guidedCoords, count: guidedCoords.count)
+            } else {
+                poly = NavRoutePolyline(points: r.polyline.points(), count: r.polyline.pointCount)
+            }
+            poly.routeIndex = index
+            poly.isSelected = isSelected
+            poly.mode = r.mode
+            return poly
+        }
+
+        // Add unselected alternate routes first (underneath), then selected lane-snapped route on top
         var created: [NavRoutePolyline] = []
         for (idx, r) in candidateRoutes.enumerated() where idx != selectedRouteIndex {
-            let poly = NavRoutePolyline(points: r.polyline.points(), count: r.polyline.pointCount)
-            poly.routeIndex = idx
-            poly.isSelected = false
-            poly.mode = r.mode
-            created.append(poly)
+            created.append(makeLaneGuidedPolyline(for: r, index: idx, isSelected: false))
         }
         if selectedRouteIndex < candidateRoutes.count {
             let r = candidateRoutes[selectedRouteIndex]
-            let poly = NavRoutePolyline(points: r.polyline.points(), count: r.polyline.pointCount)
-            poly.routeIndex = selectedRouteIndex
-            poly.isSelected = true
-            poly.mode = r.mode
+            let poly = makeLaneGuidedPolyline(for: r, index: selectedRouteIndex, isSelected: true)
             created.append(poly)
             activeRoutePolyline = poly
         }
@@ -4358,44 +4394,33 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let tiles = snap.hdTiles
         let isDark = (traitCollection.userInterfaceStyle == .dark)
         let activeGuideBucket = (snap.navTurnDirection != 0 && (snap.navTurnDistanceMeters ?? 999) <= 200)
-            ? "\(snap.navTurnDirection)_\((snap.navTurnDistanceMeters ?? 0) / 25)"
+            ? "\(snap.navTurnDirection)_\((snap.navTurnDistanceMeters ?? 0) / 35)"
             : "0"
         let tileRevision = snap.hdTileRevision
-        let roadIds = roads.map { $0.id }
-        let featureIds = snap.osmSuperMapFeatures.map { $0.id }
 
-        if !force
-            && tileRevision == lastHdTileRevision
-            && activeGuideBucket == lastHdOverlayNavKey
-            && isDark == lastHdOverlayDark
-            && roadIds == lastOsmRoadIds
-            && featureIds == lastOsmFeatureIds {
+        if !AppTheme.showLaneMarkings {
+            if let prevHd = superMapOverlay {
+                mapView.removeOverlay(prevHd)
+                superMapOverlay = nil
+            }
+            if !laneMarkingOverlays.isEmpty {
+                mapView.removeOverlays(laneMarkingOverlays)
+                laneMarkingOverlays.removeAll()
+            }
+            if !structureAnnotations.isEmpty {
+                mapView.removeAnnotations(structureAnnotations)
+                structureAnnotations.removeAll()
+            }
             return
         }
-        lastHdTileRevision = tileRevision
-        lastHdOverlayNavKey = activeGuideBucket
-        lastHdOverlayDark = isDark
-        lastOsmRoadIds = roadIds
-        lastOsmFeatureIds = featureIds
 
-        if let prevHd = superMapOverlay {
-            mapView.removeOverlay(prevHd)
-            superMapOverlay = nil
-        }
-        if !laneMarkingOverlays.isEmpty {
-            mapView.removeOverlays(laneMarkingOverlays)
-            laneMarkingOverlays.removeAll()
-        }
-        if !structureAnnotations.isEmpty {
-            mapView.removeAnnotations(structureAnnotations)
-            structureAnnotations.removeAll()
-        }
-        guard AppTheme.showLaneMarkings else { return }
-
-        // Render 60 FPS GOFA SuperMap HD vector overlay from precomputed Slippy Z15 tiles
-        // (monolithic asphalt, 20m tapers, inferred turn arrows, cyan guidance path & halo road labels)
-        if !tiles.isEmpty {
-            let hdOverlay = SuperMapHdOverlay(
+        if !force
+            && superMapOverlay != nil
+            && tileRevision == lastHdTileRevision
+            && activeGuideBucket == lastHdOverlayNavKey
+            && isDark == lastHdOverlayDark {
+            // Update user coordinate in-place with zero tile invalidation
+            _ = superMapOverlay?.update(
                 tiles: tiles,
                 isDarkMode: isDark,
                 navTurnDirection: snap.navTurnDirection,
@@ -4403,10 +4428,52 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                 userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
                 userCourseDeg: snap.courseDeg
             )
-            superMapOverlay = hdOverlay
-            // Add at `.aboveLabels` so our land-matched mask + monolithic asphalt + crisp haloed labels
-            // 100% cover Apple Maps' ghost base roads, shields & duplicate street labels!
-            mapView.addOverlay(hdOverlay, level: .aboveLabels)
+            return
+        }
+        lastHdTileRevision = tileRevision
+        lastHdOverlayNavKey = activeGuideBucket
+        lastHdOverlayDark = isDark
+
+        if !laneMarkingOverlays.isEmpty {
+            mapView.removeOverlays(laneMarkingOverlays)
+            laneMarkingOverlays.removeAll()
+        }
+
+        // Persistent zero-flicker GOFA SuperMap HD update: NEVER tear down `superMapOverlay` when tiles arrive!
+        if !tiles.isEmpty {
+            if let existing = superMapOverlay {
+                if let dirtyRect = existing.update(
+                    tiles: tiles,
+                    isDarkMode: isDark,
+                    navTurnDirection: snap.navTurnDirection,
+                    navTurnDistanceMeters: snap.navTurnDistanceMeters,
+                    userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
+                    userCourseDeg: snap.courseDeg
+                ) {
+                    (mapView.renderer(for: existing) as? SuperMapHdOverlayRenderer)?.setNeedsDisplay(dirtyRect)
+                } else if force {
+                    (mapView.renderer(for: existing) as? SuperMapHdOverlayRenderer)?.setNeedsDisplay()
+                }
+            } else {
+                let hdOverlay = SuperMapHdOverlay(
+                    tiles: tiles,
+                    isDarkMode: isDark,
+                    navTurnDirection: snap.navTurnDirection,
+                    navTurnDistanceMeters: snap.navTurnDistanceMeters,
+                    userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
+                    userCourseDeg: snap.courseDeg
+                )
+                superMapOverlay = hdOverlay
+                mapView.addOverlay(hdOverlay, level: .aboveLabels)
+                // Keep route polylines cleanly on top of the newly attached world overlay
+                if !routeOverlays.isEmpty {
+                    mapView.removeOverlays(routeOverlays)
+                    mapView.addOverlays(routeOverlays, level: .aboveLabels)
+                } else if let routePoly = activeRoutePolyline {
+                    mapView.removeOverlay(routePoly)
+                    mapView.addOverlay(routePoly, level: .aboveLabels)
+                }
+            }
         } else if !roads.isEmpty {
             // Cold-start fallback: kick off async Z15 tile build off-main-thread
             let center = snap.currentLocation?.coordinate ?? mapView.centerCoordinate
@@ -4423,23 +4490,28 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }
         }
 
-        // Keep spaced Cầu vượt / Hầm chui pill badges
-        var newBadges: [RoadStructureAnnotation] = []
-        for road in roads where (road.isTunnel || road.isBridge) && road.coordinates.count >= 2 {
-            let coords = road.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-            appendStructureBadgeIfSpaced(coords: coords, isBridge: road.isBridge, into: &newBadges)
+        // Automatically re-snap active purple route onto newly compiled Z15 HD lane centerlines!
+        if !candidateRoutes.isEmpty && tileRevision != lastRoutedHdTileRevision {
+            renderCandidateRouteOverlays()
         }
-        structureAnnotations = newBadges
-        if !structureAnnotations.isEmpty {
-            mapView.addAnnotations(structureAnnotations)
-        }
-        // Keep all candidate & active navigation route polylines rendered cleanly ABOVE SuperMap HD
-        if !routeOverlays.isEmpty {
-            mapView.removeOverlays(routeOverlays)
-            mapView.addOverlays(routeOverlays, level: .aboveLabels)
-        } else if let routePoly = activeRoutePolyline {
-            mapView.removeOverlay(routePoly)
-            mapView.addOverlay(routePoly, level: .aboveLabels)
+
+        // Update spaced Cầu vượt / Hầm chui pill badges ONLY when underlying road list actually changed
+        let roadIds = roads.map { $0.id }
+        if force || roadIds != lastOsmRoadIds {
+            lastOsmRoadIds = roadIds
+            if !structureAnnotations.isEmpty {
+                mapView.removeAnnotations(structureAnnotations)
+                structureAnnotations.removeAll()
+            }
+            var newBadges: [RoadStructureAnnotation] = []
+            for road in roads where (road.isTunnel || road.isBridge) && road.coordinates.count >= 2 {
+                let coords = road.coordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+                appendStructureBadgeIfSpaced(coords: coords, isBridge: road.isBridge, into: &newBadges)
+            }
+            structureAnnotations = newBadges
+            if !structureAnnotations.isEmpty {
+                mapView.addAnnotations(structureAnnotations)
+            }
         }
     }
 
@@ -4617,20 +4689,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             return renderer
         }
         if let navPoly = overlay as? NavRoutePolyline {
-            let renderer = MKPolylineRenderer(polyline: navPoly)
-            if navPoly.isSelected {
-                // Iconic Waze Purple for Car (#7C3AED), Vibrant Emerald for Motorbike (#10B981)
-                renderer.strokeColor = (navPoly.mode == .motorbike)
-                    ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.96)
-                    : UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 0.96)
-                renderer.lineWidth = 8.5
-            } else {
-                renderer.strokeColor = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.42)
-                renderer.lineWidth = 5.5
-            }
-            renderer.lineCap = .round
-            renderer.lineJoin = .round
-            return renderer
+            return NavRoutePolylineRenderer(polyline: navPoly)
         }
         if let poly = overlay as? MKPolyline {
             let renderer = MKPolylineRenderer(polyline: poly)

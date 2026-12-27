@@ -1,5 +1,6 @@
 import Foundation
 import CoreLocation
+import MapKit
 
 // MARK: - Slippy Map Tile Key (Zoom 15 Spatial Grid)
 struct SlippyTileKey: Hashable, Codable {
@@ -8,7 +9,17 @@ struct SlippyTileKey: Hashable, Codable {
     let y: Int
 
     var tileKey: String { "\(z)/\(x)/\(y)" }
-    var fileName: String { "\(z)_\(x)_\(y).json" }
+    var fileName: String { "v3_\(z)_\(x)_\(y).json" }
+
+    static func centerCoordinate(forTileKey rawKey: String) -> CLLocationCoordinate2D? {
+        let parts = rawKey.split(separator: "/")
+        guard parts.count == 3,
+              let z = Int(parts[0]),
+              let x = Int(parts[1]),
+              let y = Int(parts[2]) else { return nil }
+        let b = SlippyTileKey(z: z, x: x, y: y).boundingBox()
+        return CLLocationCoordinate2D(latitude: (b.south + b.north) * 0.5, longitude: (b.west + b.east) * 0.5)
+    }
 
     static func tileKey(for coord: CLLocationCoordinate2D, zoom: Int = 15) -> SlippyTileKey {
         let clampedLat = max(-85.0511, min(85.0511, coord.latitude))
@@ -27,16 +38,29 @@ struct SlippyTileKey: Hashable, Codable {
     static func tileKeysCovering(south: Double, west: Double, north: Double, east: Double, zoom: Int = 15) -> [SlippyTileKey] {
         let nw = tileKey(for: CLLocationCoordinate2D(latitude: north, longitude: west), zoom: zoom)
         let se = tileKey(for: CLLocationCoordinate2D(latitude: south, longitude: east), zoom: zoom)
-        let minX = min(nw.x, se.x)
-        let maxX = max(nw.x, se.x)
-        let minY = min(nw.y, se.y)
-        let maxY = max(nw.y, se.y)
+        let rawMinX = min(nw.x, se.x)
+        let rawMaxX = max(nw.x, se.x)
+        let rawMinY = min(nw.y, se.y)
+        let rawMaxY = max(nw.y, se.y)
+        let midX = (rawMinX + rawMaxX) / 2
+        let midY = (rawMinY + rawMaxY) / 2
+        let maxIdx = Int(pow(2.0, Double(zoom))) - 1
+
+        // Centered up to 4x4 Z15 grid (~4.9km x 4.9km) sorted radially from viewport center outward
+        let spanX = min(3, rawMaxX - rawMinX)
+        let spanY = min(3, rawMaxY - rawMinY)
+        let startX = max(0, min(maxIdx - spanX, midX - spanX / 2))
+        let startY = max(0, min(maxIdx - spanY, midY - spanY / 2))
         var keys: [SlippyTileKey] = []
-        // Safety cap: max 3x3 Z15 tiles (~3.6km x 3.6km)
-        for x in minX...min(maxX, minX + 2) {
-            for y in minY...min(maxY, minY + 2) {
+        for x in startX...(startX + spanX) {
+            for y in startY...(startY + spanY) {
                 keys.append(SlippyTileKey(z: zoom, x: x, y: y))
             }
+        }
+        keys.sort { a, b in
+            let da = (a.x - midX) * (a.x - midX) + (a.y - midY) * (a.y - midY)
+            let db = (b.x - midX) * (b.x - midX) + (b.y - midY) * (b.y - midY)
+            return da < db
         }
         return keys
     }
@@ -192,10 +216,12 @@ struct LaneSnapResult: Equatable {
 final class LaneTileCacheManager {
 
     static let shared = LaneTileCacheManager()
-    static let majorLaneWidthM: Double = 3.65
-    static let standardLaneWidthM: Double = 3.45
-    static let singleAlleyWidthM: Double = 4.60
-    static let outerCurbMarginM: Double = 0.30
+    // Precision-calibrated cartographic widths matching Apple Maps street corridors 1:1
+    // so parallel Vietnamese main & frontage roads sit snugly without overlapping!
+    static let majorLaneWidthM: Double = 3.15
+    static let standardLaneWidthM: Double = 2.95
+    static let singleAlleyWidthM: Double = 3.70
+    static let outerCurbMarginM: Double = 0.24
     static let taperLengthM: Double = 20.0
 
     private final class CachedTileBox: NSObject {
@@ -1242,5 +1268,570 @@ final class LaneTileCacheManager {
             }
         }
         return false
+    }
+
+    // MARK: - HD Lane-Level Purple Route Snapper & Smooth S-Curve Lane-Change Synthesizer
+    private struct RoadWayLanes {
+        let roadId: Int64
+        let totalLanes: Int
+        let lanes: [PrecomputedLaneCenterline]
+    }
+
+    private struct SpatialCellKey: Hashable {
+        let gx: Int
+        let gy: Int
+    }
+
+    private struct IndexedRoadSegment {
+        let roadId: Int64
+        let a: OsmCoord
+        let b: OsmCoord
+        let bearingDeg: Double
+    }
+
+    private struct RouteSample {
+        let coord: OsmCoord
+        let sM: Double
+        var bearingDeg: Double
+    }
+
+    private struct TurnAnchor {
+        let sTurnM: Double
+        /// -1 = left / U-turn, +1 = right turn
+        let dir: Int
+    }
+
+    /// Snaps a navigation route polyline onto exact individual SuperMap HD lane centerlines:
+    /// - Stays dead-center in the dedicated straight-through lane when cruising straight
+    /// - Smoothly changes lanes via a 62m cubic S-curve (`92m -> 30m` before the maneuver) into the dedicated turn lane
+    /// - Sweeps a tangent-matched cubic Hermite turning arc through intersection boxes into the receiving lane!
+    func buildLaneGuidedRouteCoordinates(
+        rawPolyline: MKPolyline,
+        steps: [NavRouteStep],
+        mode: NavigationVehicleMode,
+        activeTiles: [PrecomputedHdTile],
+        preferredUserLaneIndex: Int? = nil,
+        userCoordinate: CLLocationCoordinate2D? = nil
+    ) -> [CLLocationCoordinate2D] {
+        let count = rawPolyline.pointCount
+        guard count >= 2 else { return [] }
+        let mpPtr = rawPolyline.points()
+        var rawCoords: [CLLocationCoordinate2D] = []
+        rawCoords.reserveCapacity(count)
+        for i in 0..<count {
+            rawCoords.append(mpPtr[i].coordinate)
+        }
+
+        // 1. Gather all available Z15 HD tiles covering the route (active viewport tiles + memory/disk cached tiles)
+        var tilesByKey: [String: PrecomputedHdTile] = [:]
+        for t in activeTiles {
+            tilesByKey[t.tileKey] = t
+        }
+        var lastCheckedCoord: CLLocationCoordinate2D? = nil
+        for c in rawCoords {
+            if let prev = lastCheckedCoord {
+                let dApprox = hypot(c.latitude - prev.latitude, c.longitude - prev.longitude) * 111320.0
+                if dApprox < 320.0 { continue }
+            }
+            lastCheckedCoord = c
+            let k = SlippyTileKey.tileKey(for: c, zoom: 15)
+            if tilesByKey[k.tileKey] == nil, let hit = cachedTile(for: k) {
+                tilesByKey[k.tileKey] = hit
+            }
+            if tilesByKey.count >= 48 { break }
+        }
+        guard !tilesByKey.isEmpty else { return rawCoords }
+
+        // 2. Group lane centerlines by directed `roadId` (`0` = leftmost forward lane .. `totalLanes - 1` = rightmost)
+        var groupedByRoad: [Int64: [Int: PrecomputedLaneCenterline]] = [:]
+        for tile in tilesByKey.values {
+            for cl in tile.laneCenterlines where cl.coordinates.count >= 2 {
+                if groupedByRoad[cl.roadId]?[cl.laneIndex] == nil {
+                    groupedByRoad[cl.roadId, default: [:]][cl.laneIndex] = cl
+                }
+            }
+            // Include tunnel centerlines so underpasses/tunnels stay cleanly aligned too
+            for surf in tile.roadSurfaces where surf.isTunnel && surf.coordinates.count >= 2 {
+                if groupedByRoad[surf.roadId] == nil {
+                    let b = bearingDegrees(from: surf.coordinates[0], to: surf.coordinates[surf.coordinates.count - 1])
+                    let synth = PrecomputedLaneCenterline(
+                        roadId: surf.roadId,
+                        laneIndex: 0,
+                        totalLanes: 1,
+                        turnPermissions: ["through"],
+                        coordinates: surf.coordinates,
+                        bearingDeg: b,
+                        layer: surf.layer,
+                        isBridge: false,
+                        isTunnel: true
+                    )
+                    groupedByRoad[surf.roadId] = [0: synth]
+                }
+            }
+        }
+        guard !groupedByRoad.isEmpty else { return rawCoords }
+
+        var roadWays: [Int64: RoadWayLanes] = [:]
+        var spatialGrid: [SpatialCellKey: [IndexedRoadSegment]] = [:]
+        let cellScale = 1800.0 // ~61m grid cells
+
+        for (rId, laneDict) in groupedByRoad {
+            let sortedLanes = laneDict.values.sorted { $0.laneIndex < $1.laneIndex }
+            guard !sortedLanes.isEmpty else { continue }
+            let total = max(sortedLanes.count, sortedLanes[0].totalLanes)
+            roadWays[rId] = RoadWayLanes(roadId: rId, totalLanes: sortedLanes.count, lanes: sortedLanes)
+
+            let refLane = sortedLanes[sortedLanes.count / 2]
+            for i in 0..<(refLane.coordinates.count - 1) {
+                let a = refLane.coordinates[i]
+                let b = refLane.coordinates[i + 1]
+                let segB = bearingDegrees(from: a, to: b)
+                let seg = IndexedRoadSegment(roadId: rId, a: a, b: b, bearingDeg: segB)
+                let minGX = Int(floor(min(a.latitude, b.latitude) * cellScale))
+                let maxGX = Int(floor(max(a.latitude, b.latitude) * cellScale))
+                let minGY = Int(floor(min(a.longitude, b.longitude) * cellScale))
+                let maxGY = Int(floor(max(a.longitude, b.longitude) * cellScale))
+                if (maxGX - minGX) <= 4 && (maxGY - minGY) <= 4 {
+                    for gx in minGX...maxGX {
+                        for gy in minGY...maxGY {
+                            spatialGrid[SpatialCellKey(gx: gx, gy: gy), default: []].append(seg)
+                        }
+                    }
+                } else {
+                    let midKey = SpatialCellKey(gx: Int(floor((a.latitude + b.latitude) * 0.5 * cellScale)), gy: Int(floor((a.longitude + b.longitude) * 0.5 * cellScale)))
+                    spatialGrid[midKey, default: []].append(seg)
+                }
+            }
+            _ = total
+        }
+
+        // 3. Resample route uniformly every 4.0m up to 18 km (keeping any tail beyond 18 km untouched for O(1) speed)
+        let stepM = 4.0
+        let maxSnapDistM = 18000.0
+        var samples: [RouteSample] = []
+        samples.reserveCapacity(min(4600, count * 6))
+        var tailCoords: [CLLocationCoordinate2D] = []
+
+        let firstOsm = OsmCoord(latitude: rawCoords[0].latitude, longitude: rawCoords[0].longitude)
+        samples.append(RouteSample(coord: firstOsm, sM: 0.0, bearingDeg: 0.0))
+        var cumDist = 0.0
+        var nextTargetS = stepM
+
+        for i in 0..<(rawCoords.count - 1) {
+            let a = OsmCoord(latitude: rawCoords[i].latitude, longitude: rawCoords[i].longitude)
+            let b = OsmCoord(latitude: rawCoords[i + 1].latitude, longitude: rawCoords[i + 1].longitude)
+            let segLen = approxMeters(from: a, to: b)
+            if segLen < 0.05 { continue }
+
+            if cumDist >= maxSnapDistM {
+                tailCoords.append(rawCoords[i + 1])
+                cumDist += segLen
+                continue
+            }
+
+            while nextTargetS <= cumDist + segLen && nextTargetS <= maxSnapDistM {
+                let frac = (nextTargetS - cumDist) / segLen
+                let c = OsmCoord(
+                    latitude: a.latitude + frac * (b.latitude - a.latitude),
+                    longitude: a.longitude + frac * (b.longitude - a.longitude)
+                )
+                samples.append(RouteSample(coord: c, sM: nextTargetS, bearingDeg: 0.0))
+                nextTargetS += stepM
+            }
+            cumDist += segLen
+            if cumDist > maxSnapDistM && tailCoords.isEmpty {
+                tailCoords.append(rawCoords[i + 1])
+            }
+        }
+        let lastRawOsm = OsmCoord(latitude: rawCoords[rawCoords.count - 1].latitude, longitude: rawCoords[rawCoords.count - 1].longitude)
+        if tailCoords.isEmpty, let lastSample = samples.last, approxMeters(from: lastSample.coord, to: lastRawOsm) > 0.6 {
+            samples.append(RouteSample(coord: lastRawOsm, sM: cumDist, bearingDeg: 0.0))
+        }
+        guard samples.count >= 3 else { return rawCoords }
+
+        // Compute smoothed local bearing over a ±8m chord so micro-jogs in Apple/Valhalla polylines never cause wobble
+        for i in 0..<samples.count {
+            let i0 = max(0, i - 2)
+            let i1 = min(samples.count - 1, i + 2)
+            samples[i].bearingDeg = (i1 > i0) ? bearingDegrees(from: samples[i0].coord, to: samples[i1].coord) : 0.0
+        }
+
+        // 4. Detect upcoming turn corners (geometric heading apexes >= 30° + explicit NavRouteStep maneuvers)
+        var rawTurns: [(sM: Double, dir: Int, mag: Double)] = []
+        if samples.count >= 8 {
+            for i in 3..<(samples.count - 4) {
+                let bIn = bearingDegrees(from: samples[max(0, i - 4)].coord, to: samples[i].coord)
+                let bOut = bearingDegrees(from: samples[i].coord, to: samples[min(samples.count - 1, i + 4)].coord)
+                let delta = signedAngleDelta(from: bIn, to: bOut)
+                if abs(delta) >= 30.0 {
+                    rawTurns.append((samples[i].sM, delta < 0 ? -1 : 1, abs(delta)))
+                }
+            }
+        }
+        var turnAnchors: [TurnAnchor] = []
+        for rt in rawTurns {
+            if let lastIdx = turnAnchors.indices.last, abs(rt.sM - turnAnchors[lastIdx].sTurnM) < 34.0 {
+                // Keep sharper peak apex
+                let prevS = turnAnchors[lastIdx].sTurnM
+                let prevMag = rawTurns.first(where: { abs($0.sM - prevS) < 0.1 })?.mag ?? 0
+                if rt.mag > prevMag {
+                    turnAnchors[lastIdx] = TurnAnchor(sTurnM: rt.sM, dir: rt.dir)
+                }
+            } else {
+                turnAnchors.append(TurnAnchor(sTurnM: rt.sM, dir: rt.dir))
+            }
+        }
+
+        // Supplement with explicit maneuver steps (catches gentle 20° fork ramps / highway exits!)
+        for st in steps {
+            let low = st.instructions.lowercased()
+            let dir: Int
+            if low.contains("trái") || low.contains("quay đầu") || low.contains("left") || low.contains("u-turn") {
+                dir = -1
+            } else if low.contains("phải") || low.contains("right") || low.contains("lối ra") {
+                dir = 1
+            } else {
+                continue
+            }
+            let targetC = OsmCoord(latitude: st.maneuverCoordinate.latitude, longitude: st.maneuverCoordinate.longitude)
+            var bestS: Double? = nil
+            var bestD = 30.0
+            for sp in samples {
+                let d = approxMeters(from: sp.coord, to: targetC)
+                if d < bestD {
+                    bestD = d
+                    bestS = sp.sM
+                }
+            }
+            if let sHit = bestS, !turnAnchors.contains(where: { abs($0.sTurnM - sHit) < 36.0 }) {
+                turnAnchors.append(TurnAnchor(sTurnM: sHit, dir: dir))
+            }
+        }
+        turnAnchors.sort { $0.sTurnM < $1.sTurnM }
+
+        // 5. Hysteresis-locked Carriageway Matching (locks solidly onto 1 road, opens ±8.5m turning box at intersections)
+        var matchedRoadIds = Array<Int64?>(repeating: nil, count: samples.count)
+        var currentRoadId: Int64? = nil
+
+        for i in 0..<samples.count {
+            let sp = samples[i]
+            // Leave open turning box inside immediate intersection corner so Bezier arc sweeps cleanly without snapping sideways
+            if turnAnchors.contains(where: { abs(sp.sM - $0.sTurnM) <= 8.5 }) {
+                currentRoadId = nil
+                continue
+            }
+
+            let gx = Int(floor(sp.coord.latitude * cellScale))
+            let gy = Int(floor(sp.coord.longitude * cellScale))
+            let cosLat = max(0.2, cos(sp.coord.latitude * .pi / 180.0))
+
+            var bestRoadId: Int64? = nil
+            var bestScore = Double.greatestFiniteMagnitude
+            var checkedRoads = Set<Int64>()
+
+            for dx in -1...1 {
+                for dy in -1...1 {
+                    guard let segs = spatialGrid[SpatialCellKey(gx: gx + dx, gy: gy + dy)] else { continue }
+                    for seg in segs {
+                        let hDiff = smallestAngleDiff(sp.bearingDeg, seg.bearingDeg)
+                        guard hDiff <= 40.0 else { continue }
+
+                        let ax = (seg.a.longitude - sp.coord.longitude) * 111320.0 * cosLat
+                        let ay = (seg.a.latitude - sp.coord.latitude) * 111320.0
+                        let bx = (seg.b.longitude - sp.coord.longitude) * 111320.0 * cosLat
+                        let by = (seg.b.latitude - sp.coord.latitude) * 111320.0
+                        let sdx = bx - ax
+                        let sdy = by - ay
+                        let len2 = sdx * sdx + sdy * sdy
+                        let t = len2 < 1e-4 ? 0.0 : max(0.0, min(1.0, (-ax * sdx - ay * sdy) / len2))
+                        let distM = hypot(ax + t * sdx, ay + t * sdy)
+
+                        let wayLanes = roadWays[seg.roadId]?.totalLanes ?? 1
+                        let maxSnapRadius = 11.5 + Double(wayLanes) * 1.8
+                        guard distM <= maxSnapRadius else { continue }
+
+                        let hysteresisBonus = (seg.roadId == currentRoadId) ? 4.5 : 0.0
+                        let score = distM + hDiff * 0.14 - hysteresisBonus
+                        if score < bestScore {
+                            bestScore = score
+                            bestRoadId = seg.roadId
+                        }
+                        checkedRoads.insert(seg.roadId)
+                    }
+                }
+            }
+            _ = checkedRoads
+            matchedRoadIds[i] = bestRoadId
+            if bestRoadId != nil {
+                currentRoadId = bestRoadId
+            }
+        }
+
+        // Remove isolated 1- or 2-sample road blips (< 12m) so route NEVER jitters sideways
+        if samples.count >= 5 {
+            var cleaned = matchedRoadIds
+            for i in 1..<(samples.count - 1) {
+                if cleaned[i] != cleaned[i - 1] && cleaned[i] != cleaned[i + 1] {
+                    cleaned[i] = cleaned[i - 1]
+                }
+            }
+            for i in 1..<(samples.count - 2) {
+                if cleaned[i] != nil && cleaned[i] == cleaned[i + 1] && cleaned[i - 1] == cleaned[i + 2] && cleaned[i] != cleaned[i - 1] {
+                    cleaned[i] = cleaned[i - 1]
+                    cleaned[i + 1] = cleaned[i - 1]
+                }
+            }
+            matchedRoadIds = cleaned
+        }
+
+        // Helper: project `pt` perpendicularly onto a specific `PrecomputedLaneCenterline`
+        func projectOntoLane(_ pt: OsmCoord, lane: PrecomputedLaneCenterline, refBearing: Double) -> (coord: OsmCoord, bearingDeg: Double) {
+            let cosLat = max(0.2, cos(pt.latitude * .pi / 180.0))
+            var bestC = pt
+            var bestB = lane.bearingDeg
+            var bestScore = Double.greatestFiniteMagnitude
+            let coords = lane.coordinates
+            for i in 0..<(coords.count - 1) {
+                let a = coords[i]
+                let b = coords[i + 1]
+                let ax = (a.longitude - pt.longitude) * 111320.0 * cosLat
+                let ay = (a.latitude - pt.latitude) * 111320.0
+                let bx = (b.longitude - pt.longitude) * 111320.0 * cosLat
+                let by = (b.latitude - pt.latitude) * 111320.0
+                let dx = bx - ax
+                let dy = by - ay
+                let len2 = dx * dx + dy * dy
+                if len2 < 1e-5 { continue }
+                let t = max(0.0, min(1.0, (-ax * dx - ay * dy) / len2))
+                let d = hypot(ax + t * dx, ay + t * dy)
+                let segB = bearingDegrees(from: a, to: b)
+                let hDiff = smallestAngleDiff(refBearing, segB)
+                let sc = d + hDiff * 0.08
+                if sc < bestScore {
+                    bestScore = sc
+                    bestC = OsmCoord(
+                        latitude: a.latitude + t * (b.latitude - a.latitude),
+                        longitude: a.longitude + t * (b.longitude - a.longitude)
+                    )
+                    bestB = segB
+                }
+            }
+            return (bestC, bestB)
+        }
+
+        func chooseStraightLane(for way: RoadWayLanes) -> Int {
+            let L = way.lanes.count
+            guard L > 1 else { return 0 }
+            var straightIndices: [Int] = []
+            for idx in 0..<L {
+                let perms = way.lanes[idx].turnPermissions
+                let allowsThrough = perms.isEmpty || perms.contains("through") || perms.contains("none")
+                let isDedicatedTurnOnly = !allowsThrough && perms.contains { $0.contains("left") || $0.contains("right") || $0 == "reverse" }
+                if !isDedicatedTurnOnly {
+                    straightIndices.append(idx)
+                }
+            }
+            let pool = straightIndices.isEmpty ? Array(0..<L) : straightIndices
+            if mode == .motorbike {
+                return pool.last ?? (L - 1)
+            }
+            return pool[pool.count / 2]
+        }
+
+        func chooseTurnLane(for way: RoadWayLanes, dir: Int) -> Int {
+            let L = way.lanes.count
+            guard L > 1 else { return 0 }
+            if dir < 0 {
+                for idx in 0..<L {
+                    if way.lanes[idx].turnPermissions.contains(where: { $0.contains("left") || $0 == "reverse" }) {
+                        return idx
+                    }
+                }
+                return 0
+            } else {
+                for idx in stride(from: L - 1, through: 0, by: -1) {
+                    if way.lanes[idx].turnPermissions.contains(where: { $0.contains("right") }) {
+                        return idx
+                    }
+                }
+                return L - 1
+            }
+        }
+
+        let userNearStart: Bool = {
+            guard let uc = userCoordinate else { return false }
+            let uOsm = OsmCoord(latitude: uc.latitude, longitude: uc.longitude)
+            return approxMeters(from: samples[0].coord, to: uOsm) <= 32.0
+        }()
+
+        // 6. Compute exact lane-interpolated coordinates for every matched sample
+        var snappedCoords = Array<OsmCoord?>(repeating: nil, count: samples.count)
+        var snappedBearings = Array<Double>(repeating: 0.0, count: samples.count)
+
+        for i in 0..<samples.count {
+            guard let rId = matchedRoadIds[i], let way = roadWays[rId] else { continue }
+            let L = way.lanes.count
+            let sM = samples[i].sM
+
+            let straightIdx = chooseStraightLane(for: way)
+            let nextTurn = turnAnchors.first { $0.sTurnM > sM }
+            let prevTurn = turnAnchors.last { $0.sTurnM < sM }
+
+            var slot = Double(straightIdx)
+
+            // Post-turn receiving lane -> smoothstep into straight cruising lane
+            if let pt = prevTurn {
+                let distAfter = sM - pt.sTurnM
+                if distAfter <= 52.0 {
+                    let recvIdx = (pt.dir < 0) ? 0 : (L - 1)
+                    if distAfter <= 16.0 {
+                        slot = Double(recvIdx)
+                    } else {
+                        let u = max(0.0, min(1.0, (distAfter - 16.0) / 36.0))
+                        let sm = u * u * (3.0 - 2.0 * u)
+                        slot = Double(recvIdx) + (Double(straightIdx) - Double(recvIdx)) * sm
+                    }
+                }
+            }
+
+            // Live snapped user lane blend over first 45m
+            if userNearStart, let pref = preferredUserLaneIndex, pref >= 0 && pref < L && sM <= 48.0 {
+                let u = max(0.0, min(1.0, sM / 48.0))
+                let sm = u * u * (3.0 - 2.0 * u)
+                slot = Double(pref) + (slot - Double(pref)) * sm
+            }
+
+            // Pre-turn progressive S-curve lane change (`92m -> 28m` before intersection corner!)
+            if let nt = nextTurn {
+                let distAhead = nt.sTurnM - sM
+                if distAhead <= 92.0 {
+                    let turnIdx = chooseTurnLane(for: way, dir: nt.dir)
+                    if distAhead <= 28.0 {
+                        slot = Double(turnIdx)
+                    } else {
+                        let u = max(0.0, min(1.0, (92.0 - distAhead) / 64.0))
+                        let sm = u * u * (3.0 - 2.0 * u)
+                        slot = slot + (Double(turnIdx) - slot) * sm
+                    }
+                }
+            }
+
+            let clampedSlot = max(0.0, min(Double(L - 1), slot))
+            let k0 = Int(floor(clampedSlot))
+            let k1 = min(L - 1, k0 + 1)
+            let frac = clampedSlot - Double(k0)
+
+            let p0 = projectOntoLane(samples[i].coord, lane: way.lanes[k0], refBearing: samples[i].bearingDeg)
+            if k1 == k0 || frac < 0.001 {
+                snappedCoords[i] = p0.coord
+                snappedBearings[i] = p0.bearingDeg
+            } else {
+                let p1 = projectOntoLane(samples[i].coord, lane: way.lanes[k1], refBearing: samples[i].bearingDeg)
+                snappedCoords[i] = OsmCoord(
+                    latitude: p0.coord.latitude + (p1.coord.latitude - p0.coord.latitude) * frac,
+                    longitude: p0.coord.longitude + (p1.coord.longitude - p0.coord.longitude) * frac
+                )
+                snappedBearings[i] = p0.bearingDeg
+            }
+        }
+
+        // 7. Assemble final seamless polyline, bridging intersection turn boxes with tangent Cubic Hermite arcs!
+        var finalCoords: [CLLocationCoordinate2D] = []
+        finalCoords.reserveCapacity(samples.count + tailCoords.count + 32)
+
+        var idx = 0
+        while idx < samples.count {
+            if let hit = snappedCoords[idx] {
+                finalCoords.append(CLLocationCoordinate2D(latitude: hit.latitude, longitude: hit.longitude))
+                idx += 1
+            } else {
+                let gapStart = idx
+                while idx < samples.count && snappedCoords[idx] == nil {
+                    idx += 1
+                }
+                let gapEnd = idx // first snapped index after gap (or `samples.count`)
+
+                if gapStart > 0 && gapEnd < samples.count,
+                   let pIn = snappedCoords[gapStart - 1],
+                   let pOut = snappedCoords[gapEnd] {
+                    let gapDistM = samples[gapEnd].sM - samples[gapStart - 1].sM
+                    if gapDistM <= 54.0 {
+                        // Cubic Hermite turning arc tangent to incoming turn lane & outgoing receiving lane!
+                        let cosLat = max(0.2, cos(((pIn.latitude + pOut.latitude) * 0.5) * .pi / 180.0))
+                        let mPerLon = 111320.0 * cosLat
+                        let mPerLat = 111320.0
+                        let dxM = (pOut.longitude - pIn.longitude) * mPerLon
+                        let dyM = (pOut.latitude - pIn.latitude) * mPerLat
+                        let chordM = hypot(dxM, dyM)
+                        let tanScale = max(2.0, min(22.0, chordM * 0.46))
+
+                        let radIn = snappedBearings[gapStart - 1] * .pi / 180.0
+                        let radOut = snappedBearings[gapEnd] * .pi / 180.0
+                        let tInX = sin(radIn) * tanScale
+                        let tInY = cos(radIn) * tanScale
+                        let tOutX = sin(radOut) * tanScale
+                        let tOutY = cos(radOut) * tanScale
+
+                        let arcSteps = max(5, min(12, Int((chordM / 2.6).rounded())))
+                        for s in 1..<arcSteps {
+                            let t = Double(s) / Double(arcSteps)
+                            let t2 = t * t
+                            let t3 = t2 * t
+                            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+                            let h10 = t3 - 2.0 * t2 + t
+                            let h01 = -2.0 * t3 + 3.0 * t2
+                            let h11 = t3 - t2
+                            let xM = h10 * tInX + h01 * dxM + h11 * tOutX
+                            let yM = h10 * tInY + h01 * dyM + h11 * tOutY
+                            _ = h00
+                            finalCoords.append(CLLocationCoordinate2D(
+                                latitude: pIn.latitude + yM / mPerLat,
+                                longitude: pIn.longitude + xM / mPerLon
+                            ))
+                        }
+                        continue
+                    }
+                }
+
+                // Smooth lateral-offset blend into/out of un-tiled distant regions so there is ZERO sudden step!
+                let startOffLat: Double
+                let startOffLon: Double
+                if gapStart > 0, let pIn = snappedCoords[gapStart - 1] {
+                    startOffLat = pIn.latitude - samples[gapStart - 1].coord.latitude
+                    startOffLon = pIn.longitude - samples[gapStart - 1].coord.longitude
+                } else {
+                    startOffLat = 0; startOffLon = 0
+                }
+
+                let endOffLat: Double
+                let endOffLon: Double
+                if gapEnd < samples.count, let pOut = snappedCoords[gapEnd] {
+                    endOffLat = pOut.latitude - samples[gapEnd].coord.latitude
+                    endOffLon = pOut.longitude - samples[gapEnd].coord.longitude
+                } else {
+                    endOffLat = 0; endOffLon = 0
+                }
+
+                let s0 = (gapStart > 0) ? samples[gapStart - 1].sM : samples[gapStart].sM
+                let s1 = (gapEnd < samples.count) ? samples[gapEnd].sM : samples[samples.count - 1].sM
+                for k in gapStart..<gapEnd {
+                    let rawC = samples[k].coord
+                    let dFromStart = samples[k].sM - s0
+                    let dToEnd = s1 - samples[k].sM
+                    let wStart = (gapStart > 0 && dFromStart < 28.0) ? (1.0 - (dFromStart / 28.0)) : 0.0
+                    let wEnd = (gapEnd < samples.count && dToEnd < 28.0) ? (1.0 - (dToEnd / 28.0)) : 0.0
+                    let sSmooth = wStart * wStart * (3.0 - 2.0 * wStart)
+                    let eSmooth = wEnd * wEnd * (3.0 - 2.0 * wEnd)
+                    let dLat = startOffLat * sSmooth + endOffLat * eSmooth
+                    let dLon = startOffLon * sSmooth + endOffLon * eSmooth
+                    finalCoords.append(CLLocationCoordinate2D(latitude: rawC.latitude + dLat, longitude: rawC.longitude + dLon))
+                }
+            }
+        }
+
+        if !tailCoords.isEmpty {
+            finalCoords.append(contentsOf: tailCoords)
+        }
+        return finalCoords.count >= 2 ? finalCoords : rawCoords
     }
 }

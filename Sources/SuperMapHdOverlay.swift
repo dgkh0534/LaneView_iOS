@@ -3,19 +3,27 @@ import MapKit
 import CoreLocation
 import CoreText
 
-// MARK: - GOFA SuperMap HD Overlay (Precomputed Z15 Tiles, Thread-Safe Snapshot)
-/// High-definition lane-level vector overlay backed by complete Slippy Map Z15 tiles
-/// from `LaneTileCacheManager`. Added at `.aboveLabels` with a land-matched base road mask
-/// so it 100% covers Apple Maps' misaligned ghost base roads & duplicate street text.
+// MARK: - GOFA SuperMap HD Persistent World Overlay (Zero-Flicker Incremental Z15 Tile Stream)
+/// Persistent `MKMapRect.world` lane-level vector overlay backed by complete Slippy Map Z15 tiles.
+/// Kept permanently attached to `MKMapView` and updated in-place via `update(...)` + `setNeedsDisplay(dirtyRect)`
+/// so MapKit NEVER tears down its tile cache or blinks blank during GPS/Overpass updates!
 final class SuperMapHdOverlay: NSObject, MKOverlay {
-    let tiles: [PrecomputedHdTile]
-    let isDarkMode: Bool
-    let navTurnDirection: Int
-    let navTurnDistanceMeters: Int?
-    let userCoordinate: CLLocationCoordinate2D?
-    let userCourseDeg: Double
-    let boundingMapRect: MKMapRect
+    struct SnapshotState {
+        var tiles: [PrecomputedHdTile]
+        var tileKeySet: Set<String>
+        var isDarkMode: Bool
+        var navTurnDirection: Int
+        var navTurnDistanceMeters: Int?
+        var userCoordinate: CLLocationCoordinate2D?
+        var userCourseDeg: Double
+        var version: Int
+    }
+
+    let boundingMapRect: MKMapRect = MKMapRect.world
     let coordinate: CLLocationCoordinate2D
+
+    private let stateLock = NSLock()
+    private var _state: SnapshotState
 
     init(
         tiles: [PrecomputedHdTile],
@@ -25,53 +33,103 @@ final class SuperMapHdOverlay: NSObject, MKOverlay {
         userCoordinate: CLLocationCoordinate2D? = nil,
         userCourseDeg: Double = 0
     ) {
-        self.tiles = tiles
-        self.isDarkMode = isDarkMode
-        self.navTurnDirection = navTurnDirection
-        self.navTurnDistanceMeters = navTurnDistanceMeters
-        self.userCoordinate = userCoordinate
-        self.userCourseDeg = userCourseDeg
+        self.coordinate = userCoordinate ?? CLLocationCoordinate2D(latitude: 10.8231, longitude: 106.6297)
+        self._state = SnapshotState(
+            tiles: tiles,
+            tileKeySet: Set(tiles.map { $0.tileKey }),
+            isDarkMode: isDarkMode,
+            navTurnDirection: navTurnDirection,
+            navTurnDistanceMeters: navTurnDistanceMeters,
+            userCoordinate: userCoordinate,
+            userCourseDeg: userCourseDeg,
+            version: 1
+        )
+        super.init()
+    }
 
+    func currentState() -> SnapshotState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _state
+    }
+
+    /// Atomically updates overlay state in-place and returns ONLY the `MKMapRect` that needs redrawing (`nil` if unchanged).
+    func update(
+        tiles: [PrecomputedHdTile],
+        isDarkMode: Bool,
+        navTurnDirection: Int,
+        navTurnDistanceMeters: Int?,
+        userCoordinate: CLLocationCoordinate2D?,
+        userCourseDeg: Double
+    ) -> MKMapRect? {
+        let newKeySet = Set(tiles.map { $0.tileKey })
+        let newGuideActive = (navTurnDirection != 0) && ((navTurnDistanceMeters ?? 999) <= 200)
+        let newGuideBucket = newGuideActive ? "\(navTurnDirection)_\((navTurnDistanceMeters ?? 0) / 35)" : "0"
+
+        stateLock.lock()
+        let prev = _state
+        let prevGuideActive = (prev.navTurnDirection != 0) && ((prev.navTurnDistanceMeters ?? 999) <= 200)
+        let prevGuideBucket = prevGuideActive ? "\(prev.navTurnDirection)_\((prev.navTurnDistanceMeters ?? 0) / 35)" : "0"
+
+        let keysIdentical = (newKeySet == prev.tileKeySet)
+        let themeIdentical = (isDarkMode == prev.isDarkMode)
+        let guideIdentical = (newGuideBucket == prevGuideBucket)
+
+        if keysIdentical && themeIdentical && guideIdentical {
+            // Keep latest user coordinate smoothly without invalidating rasterized map tiles
+            _state.userCoordinate = userCoordinate
+            _state.userCourseDeg = userCourseDeg
+            stateLock.unlock()
+            return nil
+        }
+
+        let nextVersion = prev.version + 1
+        _state = SnapshotState(
+            tiles: tiles,
+            tileKeySet: newKeySet,
+            isDarkMode: isDarkMode,
+            navTurnDirection: navTurnDirection,
+            navTurnDistanceMeters: navTurnDistanceMeters,
+            userCoordinate: userCoordinate,
+            userCourseDeg: userCourseDeg,
+            version: nextVersion
+        )
+        stateLock.unlock()
+
+        // Incremental dirty rect: if only new Z15 tiles streamed in (theme & guidance unchanged),
+        // ONLY invalidate the newly added tiles so existing onscreen tiles NEVER flicker!
+        if themeIdentical && guideIdentical && prev.tileKeySet.isSubset(of: newKeySet) {
+            let addedTiles = tiles.filter { !prev.tileKeySet.contains($0.tileKey) }
+            if let rect = Self.mapRect(for: addedTiles, padMeters: 160.0), !rect.isNull {
+                return rect
+            }
+        }
+
+        let unionTiles = tiles.isEmpty ? prev.tiles : tiles
+        return Self.mapRect(for: unionTiles, padMeters: 220.0) ?? MKMapRect.world
+    }
+
+    private static func mapRect(for tiles: [PrecomputedHdTile], padMeters: Double) -> MKMapRect? {
         var unionRect = MKMapRect.null
-        var refLat: Double = userCoordinate?.latitude ?? 10.8231
-        var hasRefLat = false
-
-        for tile in tiles {
-            for surf in tile.roadSurfaces {
-                for c in surf.coordinates {
-                    if !hasRefLat {
-                        refLat = c.latitude
-                        hasRefLat = true
-                    }
+        var refLat: Double = 10.8231
+        var hasRef = false
+        for t in tiles {
+            for s in t.roadSurfaces {
+                for c in s.coordinates {
+                    if !hasRef { refLat = c.latitude; hasRef = true }
                     let pt = MKMapPoint(CLLocationCoordinate2D(latitude: c.latitude, longitude: c.longitude))
                     let r = MKMapRect(x: pt.x, y: pt.y, width: 0, height: 0)
                     unionRect = unionRect.isNull ? r : unionRect.union(r)
                 }
             }
-            for cw in tile.crosswalks {
-                let pt = MKMapPoint(CLLocationCoordinate2D(latitude: cw.coordinate.latitude, longitude: cw.coordinate.longitude))
-                let r = MKMapRect(x: pt.x, y: pt.y, width: 0, height: 0)
-                unionRect = unionRect.isNull ? r : unionRect.union(r)
-            }
         }
-
-        if unionRect.isNull {
-            let fallback = userCoordinate ?? CLLocationCoordinate2D(latitude: 10.8231, longitude: 106.6297)
-            let pt = MKMapPoint(fallback)
-            unionRect = MKMapRect(x: pt.x - 1000, y: pt.y - 1000, width: 2000, height: 2000)
-            self.boundingMapRect = unionRect
-            self.coordinate = fallback
-        } else {
-            let padMapPts = MKMapPointsPerMeterAtLatitude(refLat) * 120.0
-            let padded = unionRect.insetBy(dx: -padMapPts, dy: -padMapPts)
-            self.boundingMapRect = padded
-            self.coordinate = MKMapPoint(x: padded.midX, y: padded.midY).coordinate
-        }
-        super.init()
+        guard !unionRect.isNull else { return nil }
+        let pad = MKMapPointsPerMeterAtLatitude(refLat) * padMeters
+        return unionRect.insetBy(dx: -pad, dy: -pad)
     }
 }
 
-// MARK: - GOFA SuperMap HD 60 FPS Renderer (v3.4.1 Seamless Welded Cartography)
+// MARK: - GOFA SuperMap HD 60 FPS Renderer (Zero-Flicker Cached Compilation & Multi-Zoom LOD)
 final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
     private let hdOverlay: SuperMapHdOverlay
 
@@ -130,17 +188,46 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         let isBridge: Bool
     }
 
-    private let sortedLayerBuckets: [Int]
-    private let surfacesByLayer: [Int: [RenderSurface]]
-    private let dividersByLayer: [Int: [RenderDivider]]
-    private let arrowsByLayer: [Int: [RenderArrow]]
-    private let crosswalksByLayer: [Int: [RenderCrosswalk]]
-    private let labelsByLayer: [Int: [RenderLabel]]
-    private let guidanceLanesByLayer: [Int: [RenderGuidanceLane]]
+    private struct CompiledGeometry {
+        let version: Int
+        let isDarkMode: Bool
+        let sortedLayerBuckets: [Int]
+        let surfacesByLayer: [Int: [RenderSurface]]
+        let dividersByLayer: [Int: [RenderDivider]]
+        let arrowsByLayer: [Int: [RenderArrow]]
+        let crosswalksByLayer: [Int: [RenderCrosswalk]]
+        let labelsByLayer: [Int: [RenderLabel]]
+        let guidanceLanesByLayer: [Int: [RenderGuidanceLane]]
+    }
+
+    private let compileLock = NSLock()
+    private var cachedCompiled: CompiledGeometry?
 
     init(overlay: SuperMapHdOverlay) {
         self.hdOverlay = overlay
+        super.init(overlay: overlay)
+        _ = compiledGeometry(for: overlay.currentState())
+    }
 
+    private func compiledGeometry(for state: SuperMapHdOverlay.SnapshotState) -> CompiledGeometry {
+        compileLock.lock()
+        if let hit = cachedCompiled, hit.version == state.version {
+            compileLock.unlock()
+            return hit
+        }
+        compileLock.unlock()
+
+        let built = Self.buildCompiledGeometry(from: state)
+        compileLock.lock()
+        if cachedCompiled == nil || (cachedCompiled?.version ?? 0) <= built.version {
+            cachedCompiled = built
+        }
+        let result = cachedCompiled ?? built
+        compileLock.unlock()
+        return result
+    }
+
+    private static func buildCompiledGeometry(from state: SuperMapHdOverlay.SnapshotState) -> CompiledGeometry {
         var seenSurfaceIds = Set<Int64>()
         var seenArrowKeys = Set<String>()
         var seenCrosswalkIds = Set<Int64>()
@@ -155,13 +242,14 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         var guideMap: [Int: [RenderGuidanceLane]] = [:]
         var allLayers = Set<Int>()
 
-        let shouldComputeGuidance = (overlay.navTurnDirection != 0)
-            && ((overlay.navTurnDistanceMeters ?? 999) <= 200)
-            && (overlay.userCoordinate != nil)
+        // Purple `NavRoutePolyline` now handles full lane-by-lane guidance & S-curve lane changes cleanly without double-line overlap
+        let shouldComputeGuidance = false && (state.navTurnDirection != 0)
+            && ((state.navTurnDistanceMeters ?? 999) <= 200)
+            && (state.userCoordinate != nil)
 
         var candidateCenterlines: [PrecomputedLaneCenterline] = []
 
-        for tile in overlay.tiles {
+        for tile in state.tiles {
             var tileAcceptedRoadIds = Set<Int64>()
 
             for s in tile.roadSurfaces where s.coordinates.count >= 2 {
@@ -176,7 +264,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     mapPoints: mps,
                     taperAsphaltQuads: taperAsphalt,
                     taperCasingQuads: taperCasing,
-                    widthM: CGFloat(max(3.6, s.widthM)),
+                    widthM: CGFloat(max(3.2, s.widthM)),
                     isMajor: s.isMajor,
                     layer: grade,
                     isBridge: s.isBridge || grade > 0,
@@ -222,7 +310,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 cwMap[grade, default: []].append(RenderCrosswalk(
                     mapPoint: MKMapPoint(CLLocationCoordinate2D(latitude: cw.coordinate.latitude, longitude: cw.coordinate.longitude)),
                     angleRad: screenAngleRad,
-                    roadWidthM: CGFloat(max(3.6, cw.roadWidthM)),
+                    roadWidthM: CGFloat(max(3.2, cw.roadWidthM)),
                     isOneWay: cw.isOneWay,
                     isTrafficSignal: cw.isTrafficSignal,
                     layer: grade,
@@ -254,12 +342,12 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
         }
 
-        if shouldComputeGuidance, let userCoord = overlay.userCoordinate {
+        if shouldComputeGuidance, let userCoord = state.userCoordinate {
             let matching = Self.selectGuidanceCenterlines(
                 from: candidateCenterlines,
                 userCoord: userCoord,
-                userCourseDeg: overlay.userCourseDeg,
-                turnDirection: overlay.navTurnDirection
+                userCourseDeg: state.userCourseDeg,
+                turnDirection: state.navTurnDirection
             )
             for cl in matching {
                 let grade = Self.effectiveGrade(layer: cl.layer, isBridge: cl.isBridge, isTunnel: cl.isTunnel)
@@ -273,14 +361,17 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
         }
 
-        self.sortedLayerBuckets = allLayers.sorted()
-        self.surfacesByLayer = surfMap
-        self.dividersByLayer = divMap
-        self.arrowsByLayer = arrMap
-        self.crosswalksByLayer = cwMap
-        self.labelsByLayer = lblMap
-        self.guidanceLanesByLayer = guideMap
-        super.init(overlay: overlay)
+        return CompiledGeometry(
+            version: state.version,
+            isDarkMode: state.isDarkMode,
+            sortedLayerBuckets: allLayers.sorted(),
+            surfacesByLayer: surfMap,
+            dividersByLayer: divMap,
+            arrowsByLayer: arrMap,
+            crosswalksByLayer: cwMap,
+            labelsByLayer: lblMap,
+            guidanceLanesByLayer: guideMap
+        )
     }
 
     private static func effectiveGrade(layer: Int, isBridge: Bool, isTunnel: Bool) -> Int {
@@ -327,31 +418,37 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         return scored.sorted { $0.1 < $1.1 }.prefix(2).map { $0.0 }
     }
 
-    // MARK: - 60 FPS CoreGraphics / CoreText Draw Pass
+    // MARK: - 60 FPS CoreGraphics / CoreText Draw Pass (Multi-Zoom Z11.2 -> Z20, Zero Flicker)
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in ctx: CGContext) {
-        guard !sortedLayerBuckets.isEmpty else { return }
+        let geom = compiledGeometry(for: hdOverlay.currentState())
+        guard !geom.sortedLayerBuckets.isEmpty else { return }
 
-        // Mercator tile zoom level (`zoomScale` is powers of 2: Z14..Z19 in 3D pitched & 2D views)
+        // Mercator tile zoom level (`zoomScale` is powers of 2: Z11..Z20 across 2D & 60° 3D pitched views)
         let zoomLevel = log2(max(1e-9, Double(zoomScale) * MKMapSize.world.width / 256.0))
-        guard zoomLevel >= 13.5 else { return }
+        guard zoomLevel >= 11.2 else { return }
 
-        let refCoord = hdOverlay.coordinate
+        // Compute exact local scale right at the tile midpoint (accurate across any latitude with MKMapRect.world!)
+        let midCoord = MKMapPoint(x: mapRect.midX, y: mapRect.midY).coordinate
+        let clampedLat = max(-75.0, min(75.0, midCoord.latitude))
+        let refCoord = CLLocationCoordinate2D(latitude: clampedLat, longitude: midCoord.longitude)
         let mpA = MKMapPoint(refCoord)
-        let mpB = MKMapPoint(CLLocationCoordinate2D(latitude: refCoord.latitude + 0.0001, longitude: refCoord.longitude))
+        let mpB = MKMapPoint(CLLocationCoordinate2D(latitude: clampedLat + 0.0001, longitude: midCoord.longitude))
         let ptA = point(for: mpA)
         let ptB = point(for: mpB)
         let ptsPerMeter = CGFloat(hypot(ptB.x - ptA.x, ptB.y - ptA.y) / 11.132)
         guard ptsPerMeter > 0.0001 else { return }
 
-        let isDark = hdOverlay.isDarkMode
-        // Render detailed lane dividers & crosswalks at Z15+ (420m 3D pitch = Z15/Z16, ultra-crisp at zoomLevel >= 16.5)
-        let showDetailedLanes = (zoomLevel >= 15.0)
-        let showArrows = (zoomLevel >= 15.8)
-        let detailAlpha: CGFloat = (zoomLevel >= 15.8) ? 1.0 : (showDetailedLanes ? 0.88 : 0.0)
-        let surfaceAlpha: CGFloat = CGFloat(min(1.0, max(0.0, (zoomLevel - 13.4) / 0.8)))
+        let isDark = geom.isDarkMode
+        // Smooth multi-zoom LOD so lane dividers stay visible in 3D pitched horizon tiles & medium zoom!
+        let showLocalStreets = (zoomLevel >= 12.6)
+        let showDetailedLanes = (zoomLevel >= 13.5)
+        let showCrosswalks = (zoomLevel >= 14.3)
+        let showArrows = (zoomLevel >= 14.8)
+        let detailAlpha: CGFloat = (zoomLevel >= 14.5) ? 1.0 : (showDetailedLanes ? 0.86 : 0.0)
+        let surfaceAlpha: CGFloat = CGFloat(min(1.0, max(0.0, (zoomLevel - 11.0) / 0.8)))
 
         // Exact pixel-matched iOS 18 MKStandardMapConfiguration(.flat, .muted) land colors on iPhone 16 Pro:
-        // Dark Land = RGB(35, 44, 61), Light Land = RGB(247, 247, 240) — 100% invisible seam, 100% erases Apple's ghost base roads!
+        // Dark Land = RGB(35, 44, 61), Light Land = RGB(247, 247, 240) — tight corridor mask erases ghost roads cleanly!
         let landMaskColor = isDark
             ? UIColor(red: 35/255, green: 44/255, blue: 61/255, alpha: surfaceAlpha).cgColor
             : UIColor(red: 247/255, green: 247/255, blue: 240/255, alpha: surfaceAlpha).cgColor
@@ -364,8 +461,8 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             ? UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 0.78 * surfaceAlpha).cgColor
             : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.96 * surfaceAlpha).cgColor
         let bridgeShadowColor = UIColor(red: 10/255, green: 15/255, blue: 26/255, alpha: (isDark ? 0.42 : 0.26) * surfaceAlpha).cgColor
-        let dashedWhite = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.92 * detailAlpha).cgColor
-        let centerYellow = UIColor(red: 245/255, green: 184/255, blue: 46/255, alpha: 0.92 * detailAlpha).cgColor
+        let dashedWhite = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.94 * detailAlpha).cgColor
+        let centerYellow = UIColor(red: 245/255, green: 184/255, blue: 46/255, alpha: 0.94 * detailAlpha).cgColor
         let tunnelAsphalt = UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 0.24 * surfaceAlpha).cgColor
         let tunnelDash = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.74 * surfaceAlpha).cgColor
 
@@ -375,7 +472,6 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             for mp in mps {
                 if visibleRect.contains(mp) { return true }
             }
-            // Long straight segment spanning across tile without interior vertex
             if mps.count >= 2 {
                 var r = MKMapRect(x: mps[0].x, y: mps[0].y, width: 0, height: 0)
                 for i in 1..<mps.count {
@@ -390,27 +486,30 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             mps.map { point(for: $0) }
         }
 
-        // Strict Bottom-to-Top Z-Index by OSM `layer` / `bridge=yes`
-        for grade in sortedLayerBuckets {
-            if let surfaces = surfacesByLayer[grade], !surfaces.isEmpty {
-                let activeSurfaces = surfaces.filter { intersectsTile($0.mapPoints) }
-
-                // STAGE 0: Land-Matched Base Road Mask (Ground layer only)
-                // Completely erases Apple Maps' wider/offset ghost roads & old highway lines underneath!
-                if grade == 0 && !activeSurfaces.isEmpty {
-                    ctx.saveGState()
-                    ctx.setStrokeColor(landMaskColor)
-                    ctx.setLineCap(.round)
-                    ctx.setLineJoin(.round)
-                    for surf in activeSurfaces {
-                        let pts = toCG(surf.mapPoints)
-                        guard pts.count >= 2 else { continue }
-                        let maskExtraM: CGFloat = surf.isMajor ? 16.0 : 8.0
-                        ctx.setLineWidth(max(2.0, (surf.widthM + maskExtraM) * ptsPerMeter))
-                        strokePolyline(pts, in: ctx)
-                    }
-                    ctx.restoreGState()
+        // STAGE 0A: Tight Corridor Land-Matched Base Road Mask across ALL ground & bridge corridors (drawn FIRST below everything!)
+        // Erases Apple Maps' duplicate labels, shields & ghost edges while fitting snugly inside street corridors!
+        if zoomLevel >= 12.8 {
+            ctx.saveGState()
+            ctx.setStrokeColor(landMaskColor)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            for grade in geom.sortedLayerBuckets where grade >= 0 {
+                guard let surfaces = geom.surfacesByLayer[grade] else { continue }
+                for surf in surfaces where (showLocalStreets || surf.isMajor) && intersectsTile(surf.mapPoints) {
+                    let pts = toCG(surf.mapPoints)
+                    guard pts.count >= 2 else { continue }
+                    let maskExtraM: CGFloat = (surf.isMajor || grade > 0) ? 5.6 : 3.4
+                    ctx.setLineWidth(max(1.8, (surf.widthM + maskExtraM) * ptsPerMeter))
+                    strokePolyline(pts, in: ctx)
                 }
+            }
+            ctx.restoreGState()
+        }
+
+        // Strict Bottom-to-Top Z-Index by OSM `layer` / `bridge=yes`
+        for grade in geom.sortedLayerBuckets {
+            if let surfaces = geom.surfacesByLayer[grade], !surfaces.isEmpty {
+                let activeSurfaces = surfaces.filter { (showLocalStreets || $0.isMajor) && intersectsTile($0.mapPoints) }
 
                 // Elevated Bridge Drop Shadow (flat `.butt` cap at ramp mouths so zero dark half-circle pills!)
                 if grade > 0 && !activeSurfaces.isEmpty {
@@ -420,8 +519,8 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     for surf in activeSurfaces {
                         let pts = toCG(surf.mapPoints)
                         guard pts.count >= 2 else { continue }
-                        ctx.setLineCap((surf.flatStartCap || surf.flatEndCap) ? .butt : .round)
-                        ctx.setLineWidth(max(1.5, (surf.widthM + 1.50) * ptsPerMeter))
+                        ctx.setLineCap(.butt)
+                        ctx.setLineWidth(max(1.5, (surf.widthM + 1.35) * ptsPerMeter))
                         strokePolyline(pts, in: ctx)
                     }
                     ctx.restoreGState()
@@ -441,7 +540,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                             let pts = toCG(surf.mapPoints)
                             guard pts.count >= 2 else { continue }
                             ctx.setLineCap((surf.flatStartCap && surf.flatEndCap) ? .butt : .round)
-                            ctx.setLineWidth(max(1.2, (surf.widthM + curbTotalAddM) * ptsPerMeter))
+                            ctx.setLineWidth(max(1.4, (surf.widthM + curbTotalAddM) * ptsPerMeter))
                             strokePolyline(pts, in: ctx)
                         }
                     }
@@ -460,7 +559,6 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     for surf in activeSurfaces {
                         if !surf.taperAsphaltQuads.isEmpty {
                             fillQuadStrip(toCG(surf.taperAsphaltQuads), in: ctx)
-                            // Weld intersection endpoints smoothly into connected roads
                             let pts = toCG(surf.mapPoints)
                             if !surf.flatStartCap, let p0 = pts.first {
                                 let r = surf.widthM * 0.5 * ptsPerMeter
@@ -470,11 +568,11 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                             let pts = toCG(surf.mapPoints)
                             guard pts.count >= 2 else { continue }
                             if grade > 0 {
-                                ctx.setLineCap((surf.flatStartCap || surf.flatEndCap) ? .butt : .round)
+                                ctx.setLineCap(.butt)
                             } else {
                                 ctx.setLineCap((surf.flatStartCap && surf.flatEndCap) ? .butt : .round)
                             }
-                            ctx.setLineWidth(max(1.0, surf.widthM * ptsPerMeter))
+                            ctx.setLineWidth(max(1.1, surf.widthM * ptsPerMeter))
                             strokePolyline(pts, in: ctx)
                         }
                     }
@@ -483,7 +581,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
 
             // STAGE 3: LANE DIVIDERS (`center_double_yellow`, `center_dashed_yellow`, `lane_dashed_white`, bridge parapets)
-            if let dividers = dividersByLayer[grade], !dividers.isEmpty {
+            if let dividers = geom.dividersByLayer[grade], !dividers.isEmpty {
                 for div in dividers where intersectsTile(div.mapPoints) {
                     if div.kind == .tunnelCenterDashed {
                         let pts = toCG(div.mapPoints)
@@ -492,8 +590,8 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                         ctx.setStrokeColor(tunnelDash)
                         ctx.setLineCap(.butt)
                         ctx.setLineJoin(.round)
-                        ctx.setLineWidth(max(1.1, 0.42 * ptsPerMeter))
-                        ctx.setLineDash(phase: 0, lengths: [4.0 * ptsPerMeter, 3.5 * ptsPerMeter])
+                        ctx.setLineWidth(max(1.1, 0.38 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(2.0, 3.8 * ptsPerMeter), max(1.8, 3.2 * ptsPerMeter)])
                         strokePolyline(pts, in: ctx)
                         ctx.restoreGState()
                         continue
@@ -509,20 +607,20 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     switch div.kind {
                     case .edgeSolidWhite:
                         ctx.setStrokeColor(outerCurbWhite)
-                        ctx.setLineWidth(max(0.7, 0.24 * ptsPerMeter))
+                        ctx.setLineWidth(max(0.75, 0.22 * ptsPerMeter))
                         ctx.setLineDash(phase: 0, lengths: [])
                     case .centerDoubleYellow:
                         ctx.setStrokeColor(centerYellow)
-                        ctx.setLineWidth(max(0.7, 0.20 * ptsPerMeter))
+                        ctx.setLineWidth(max(0.75, 0.18 * ptsPerMeter))
                         ctx.setLineDash(phase: 0, lengths: [])
                     case .dashedYellow:
                         ctx.setStrokeColor(centerYellow)
-                        ctx.setLineWidth(max(0.75, 0.24 * ptsPerMeter))
-                        ctx.setLineDash(phase: 0, lengths: [3.2 * ptsPerMeter, 3.6 * ptsPerMeter])
+                        ctx.setLineWidth(max(0.8, 0.22 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(2.0, 3.0 * ptsPerMeter), max(2.2, 3.4 * ptsPerMeter)])
                     case .dashedWhite:
                         ctx.setStrokeColor(dashedWhite)
-                        ctx.setLineWidth(max(0.75, 0.24 * ptsPerMeter))
-                        ctx.setLineDash(phase: 0, lengths: [3.0 * ptsPerMeter, 3.2 * ptsPerMeter])
+                        ctx.setLineWidth(max(0.8, 0.22 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(1.8, 2.8 * ptsPerMeter), max(2.0, 3.0 * ptsPerMeter)])
                     case .tunnelCenterDashed:
                         break
                     }
@@ -532,7 +630,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
 
             // STAGE 4: ZEBRA CROSSWALKS, SOLID WHITE STOP LINES & MINI 3D TRAFFIC SIGNALS
-            if showDetailedLanes, let crosswalks = crosswalksByLayer[grade], !crosswalks.isEmpty {
+            if showCrosswalks, let crosswalks = geom.crosswalksByLayer[grade], !crosswalks.isEmpty {
                 for cw in crosswalks where visibleRect.contains(cw.mapPoint) {
                     let p = point(for: cw.mapPoint)
                     ctx.saveGState()
@@ -578,7 +676,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
 
             // STAGE 5: PAINTED LANE DIRECTION ARROWS (`lane-arrows`: 20m-45m before intersection)
-            if showArrows, let arrows = arrowsByLayer[grade], !arrows.isEmpty {
+            if showArrows, let arrows = geom.arrowsByLayer[grade], !arrows.isEmpty {
                 for arrow in arrows where visibleRect.contains(arrow.mapPoint) {
                     let p = point(for: arrow.mapPoint)
                     ctx.saveGState()
@@ -590,7 +688,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
 
             // STAGE 6: GLOWING CYAN GUIDANCE PATH (< 200m to maneuver, steers into matching turn lane)
-            if let guideLanes = guidanceLanesByLayer[grade], !guideLanes.isEmpty {
+            if let guideLanes = geom.guidanceLanesByLayer[grade], !guideLanes.isEmpty {
                 for gl in guideLanes where intersectsTile(gl.mapPoints) {
                     let pts = toCG(gl.mapPoints)
                     guard pts.count >= 2 else { continue }
@@ -599,10 +697,10 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
 
             // STAGE 7: ROAD NAME LABELS (CoreText thread-safe with `2.0pt` `#1C2029` halo)
-            if zoomLevel >= 15.0, let labels = labelsByLayer[grade], !labels.isEmpty {
+            if zoomLevel >= 14.4, let labels = geom.labelsByLayer[grade], !labels.isEmpty {
                 let invZoom = 1.0 / max(1e-6, zoomScale)
                 for lbl in labels where visibleRect.contains(lbl.mapPoint) {
-                    if zoomLevel < 15.8 && !lbl.isMajor { continue }
+                    if zoomLevel < 15.3 && !lbl.isMajor { continue }
                     let p = point(for: lbl.mapPoint)
                     drawRoadLabelWithHalo(
                         text: lbl.text,
