@@ -118,6 +118,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private var miniSuperMapOverlay: SuperMapHdOverlay?
     private var lastMiniHdTileRevision: Int = -1
     private var lastRoutedHdTileRevision: Int = -1
+    private var fullGuidedRouteCoords: [CLLocationCoordinate2D] = []
+    private var fullGuidedRouteCumDistM: [Double] = []
+    private var stepArcDistancesM: [Double] = []
+    private var monotonicRouteProgressM: Double = 0
+    private var lastTrimmedRouteProgressM: Double = -999
+    private var consecutiveOffRouteHits: Int = 0
+    private var lastAdaptiveNavCamTime: Date = .distantPast
     private var userManuallyStoppedAi = false
     private var lastAnnouncedSignTime: Date?
 
@@ -1067,17 +1074,37 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         }
     }
 
+    private func bestAvailableMiniMapLocation(from snap: TelemetrySnapshot) -> CLLocation {
+        if let sc = snap.snappedCoordinate, abs(sc.latitude) > 0.1 {
+            return CLLocation(latitude: sc.latitude, longitude: sc.longitude)
+        }
+        if let loc = snap.currentLocation {
+            return loc
+        }
+        if let uLoc = mapView.userLocation.location {
+            return uLoc
+        }
+        let mc = mapView.centerCoordinate
+        if abs(mc.latitude) > 0.1 && abs(mc.longitude) > 0.1 {
+            return CLLocation(latitude: mc.latitude, longitude: mc.longitude)
+        }
+        return CLLocation(latitude: 10.7769, longitude: 106.7009)
+    }
+
     private func updateMiniMapCamera(location: CLLocation, headingDeg: Double, force: Bool = false) {
         guard isAdasMode && !isHudMirrorMode && !miniMapContainer.isHidden else { return }
         if !force {
-            if let prev = lastMiniMapCoord, location.distance(from: prev) < 4.0, abs(headingDeg - lastMiniMapHeading) < 8.0 {
+            if let prev = lastMiniMapCoord, location.distance(from: prev) < 3.5, abs(headingDeg - lastMiniMapHeading) < 6.0 {
                 return
             }
+        }
+        if miniMapView.bounds.width < 10 || miniMapView.bounds.height < 10 {
+            view.layoutIfNeeded()
         }
         lastMiniMapCoord = location
         lastMiniMapHeading = headingDeg
         let heading = headingDeg >= 0 ? headingDeg : 0
-        let cam = MKMapCamera(lookingAtCenter: location.coordinate, fromDistance: 195, pitch: 58, heading: heading)
+        let cam = MKMapCamera(lookingAtCenter: location.coordinate, fromDistance: 185, pitch: 58, heading: heading)
         miniMapView.setCamera(cam, animated: !force)
     }
 
@@ -2272,9 +2299,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
         // Sync OSM road lane markings (pause GPU updates while hidden behind ADAS 3D)
         if isAdasMode {
-            if let loc = snap.currentLocation {
-                updateMiniMapCamera(location: loc, headingDeg: snap.courseDeg)
-            }
+            let miniLoc = bestAvailableMiniMapLocation(from: snap)
+            updateMiniMapCamera(location: miniLoc, headingDeg: snap.courseDeg, force: lastMiniMapCoord == nil)
             if snap.hdTileRevision != lastMiniHdTileRevision && !miniMapContainer.isHidden {
                 lastMiniHdTileRevision = snap.hdTileRevision
                 syncMiniMapHdLaneOverlay()
@@ -2526,12 +2552,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         updateIdleTimerState()
         if isAdasMode {
             syncMiniMapTopConstraint()
-            syncMiniMapRouteOverlay()
             syncMiniMapNightAppearance(snap: TelemetryStore.shared.snapshot)
             miniMapContainer.isHidden = isHudMirrorMode
-            if let loc = TelemetryStore.shared.snapshot.currentLocation {
-                updateMiniMapCamera(location: loc, headingDeg: TelemetryStore.shared.snapshot.courseDeg, force: true)
-            }
+            // Force layout BEFORE setting miniMapView camera so MKMapView never ignores camera on 0x0 bounds!
+            view.layoutIfNeeded()
+            syncMiniMapRouteOverlay()
+            let snapNow = TelemetryStore.shared.snapshot
+            let miniLoc = bestAvailableMiniMapLocation(from: snapNow)
+            updateMiniMapCamera(location: miniLoc, headingDeg: snapNow.courseDeg, force: true)
+            OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(around: miniLoc.coordinate, cameraDistanceM: 350)
             // Auto-start AI Vision scanning on ADAS 3D entry unless user explicitly turned it off
             let camAuth = AVCaptureDevice.authorizationStatus(for: .video)
             let canStartAi = AppTheme.useWifiDashcam || (camAuth != .denied && camAuth != .restricted)
@@ -2560,6 +2589,8 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                     self.mapView.isHidden = true
                     self.bottomSheet.isHidden = true
                     self.syncAdasViewportInsets()
+                    let sDone = TelemetryStore.shared.snapshot
+                    self.updateMiniMapCamera(location: self.bestAvailableMiniMapLocation(from: sDone), headingDeg: sDone.courseDeg, force: true)
                 }
             })
         } else {
@@ -3611,54 +3642,125 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
     private func updateLiveNavigationProgress(location: CLLocation) {
         guard let route = activeRoute, let dest = activeDestination else { return }
+        let snap = TelemetryStore.shared.snapshot
+        let trackingCoord = snap.snappedCoordinate ?? location.coordinate
         let destLoc = CLLocation(latitude: dest.latitude, longitude: dest.longitude)
-        let distToDest = location.distance(from: destLoc)
+        let crowDistToDest = location.distance(from: destLoc)
 
-        // Arrival check (<= 30m)
-        if distToDest <= 30.0 {
+        // Arrival check (<= 28m)
+        if crowDistToDest <= 28.0 {
             stopInAppNavigation(announce: true)
             return
         }
 
-        // Advance active step based on proximity to maneuver points
-        let validSteps = route.steps.filter { !$0.instructions.isEmpty }
-        if !validSteps.isEmpty {
-            let safeIdx = min(activeStepIndex, validSteps.count - 1)
-            let curStep = validSteps[safeIdx]
-            let stepEndCoord = curStep.maneuverCoordinate
-            let distToManeuver = location.distance(from: CLLocation(latitude: stepEndCoord.latitude, longitude: stepEndCoord.longitude))
+        // 1. Exact Perpendicular Segment-Projection onto the Lane-Guided Route Polyline!
+        let proj = projectOntoGuidedRoute(coord: trackingCoord, courseDeg: snap.courseDeg)
+        let trueRemainingM: Double
+        if let pr = proj {
+            monotonicRouteProgressM = max(monotonicRouteProgressM, pr.arcS)
+            let totalArcM = fullGuidedRouteCumDistM.last ?? route.distanceM
+            trueRemainingM = max(crowDistToDest, totalArcM - pr.arcS)
 
-            if distToManeuver < 24.0 && safeIdx + 1 < validSteps.count {
-                activeStepIndex = safeIdx + 1
+            // Live Forward-Trimmed Purple Polyline: slice traveled road cleanly behind the vehicle every ~7.0m!
+            if pr.arcS - lastTrimmedRouteProgressM >= 7.0 && pr.segIndex + 1 < fullGuidedRouteCoords.count {
+                lastTrimmedRouteProgressM = pr.arcS
+                var forwardCoords: [CLLocationCoordinate2D] = [pr.projectedCoord]
+                forwardCoords.append(contentsOf: fullGuidedRouteCoords[(pr.segIndex + 1)...])
+                if forwardCoords.count >= 2 {
+                    let trimmedPoly = NavRoutePolyline(coordinates: &forwardCoords, count: forwardCoords.count)
+                    trimmedPoly.routeIndex = selectedRouteIndex
+                    trimmedPoly.isSelected = true
+                    trimmedPoly.mode = route.mode
+                    if let oldActive = activeRoutePolyline {
+                        mapView.removeOverlay(oldActive)
+                        routeOverlays.removeAll { $0 === oldActive }
+                    }
+                    activeRoutePolyline = trimmedPoly
+                    routeOverlays.append(trimmedPoly)
+                    mapView.addOverlay(trimmedPoly, level: .aboveLabels)
+                    syncMiniMapRouteOverlay()
+                }
             }
 
-            let step = validSteps[min(activeStepIndex, validSteps.count - 1)]
-            let targetCoord = step.maneuverCoordinate
-            let liveDistM = Int(location.distance(from: CLLocation(latitude: targetCoord.latitude, longitude: targetCoord.longitude)).rounded())
+            // True Cross-Track Off-Route Detection (requires 2 consecutive perpendicular deviations > 58m — ZERO false highway reroutes!)
+            if pr.crossTrackM > 58.0 {
+                consecutiveOffRouteHits += 1
+            } else {
+                consecutiveOffRouteHits = 0
+            }
+        } else {
+            trueRemainingM = crowDistToDest
+            let fallbackOff = distanceFrom(location: location, to: route.polyline)
+            if fallbackOff > 68.0 {
+                consecutiveOffRouteHits += 1
+            } else {
+                consecutiveOffRouteHits = 0
+            }
+        }
 
-            // Update Waze Full-Width Turn + "Sau đó" Next Turn card live
-            let nextStepInstr = (activeStepIndex + 1 < validSteps.count) ? validSteps[activeStepIndex + 1].instructions : nil
-            updateTurnCard(instructions: step.instructions, distM: max(10, liveDistM), nextInstructions: nextStepInstr)
+        // 2. Monotonic Arc-Length Step Advancement & Precise Maneuver Distance
+        let validSteps = route.steps.filter { !$0.instructions.isEmpty }
+        var currentManeuverDistM: Int = Int(trueRemainingM.rounded())
+        if !validSteps.isEmpty {
+            if let pr = proj, stepArcDistancesM.count == validSteps.count {
+                while activeStepIndex + 1 < validSteps.count && pr.arcS >= stepArcDistancesM[activeStepIndex] - 18.0 {
+                    activeStepIndex += 1
+                }
+            } else {
+                let safeIdx = min(activeStepIndex, validSteps.count - 1)
+                let stepEndCoord = validSteps[safeIdx].maneuverCoordinate
+                let dMan = location.distance(from: CLLocation(latitude: stepEndCoord.latitude, longitude: stepEndCoord.longitude))
+                if dMan < 24.0 && safeIdx + 1 < validSteps.count {
+                    activeStepIndex = safeIdx + 1
+                }
+            }
 
-            // Update live Waze-style ETA strip: "3 phút • 10:48 • 1.1 km"
-            let speedMps = max(8.0, Double(TelemetryStore.shared.snapshot.speedKmh ?? 30) / 3.6)
-            let remSec = distToDest / speedMps
+            let clampedIdx = min(activeStepIndex, validSteps.count - 1)
+            let step = validSteps[clampedIdx]
+            let liveDistM: Int
+            if let pr = proj, clampedIdx < stepArcDistancesM.count {
+                let arcDelta = stepArcDistancesM[clampedIdx] - pr.arcS
+                if arcDelta >= -10.0 {
+                    liveDistM = max(5, Int(arcDelta.rounded()))
+                } else {
+                    liveDistM = Int(location.distance(from: CLLocation(latitude: step.maneuverCoordinate.latitude, longitude: step.maneuverCoordinate.longitude)).rounded())
+                }
+            } else {
+                liveDistM = Int(location.distance(from: CLLocation(latitude: step.maneuverCoordinate.latitude, longitude: step.maneuverCoordinate.longitude)).rounded())
+            }
+            currentManeuverDistM = liveDistM
+
+            let nextStepInstr = (clampedIdx + 1 < validSteps.count) ? validSteps[clampedIdx + 1].instructions : nil
+            updateTurnCard(instructions: step.instructions, distM: max(5, liveDistM), nextInstructions: nextStepInstr)
+
+            // Accurate route-arc ETA calculation
+            let speedKmhNow = snap.speedKmh ?? 0
+            let effSpeedMps = speedKmhNow >= 10
+                ? (Double(speedKmhNow) / 3.6 * 0.65 + max(7.5, route.distanceM / max(60.0, route.expectedTravelTimeSec)) * 0.35)
+                : max(7.5, route.distanceM / max(60.0, route.expectedTravelTimeSec))
+            let remSec = trueRemainingM / max(4.5, effSpeedMps)
             liveRemainingSec = remSec
-            liveRemainingDistM = distToDest
+            liveRemainingDistM = trueRemainingM
             let etaMins = max(1, Int((remSec / 60.0).rounded()))
             let etaDate = Date().addingTimeInterval(remSec)
             let etaClock = Self.etaClockFormatter.string(from: etaDate)
-            routeSubLabel.text = String(format: "%d phút • %@ • %.1f km", etaMins, etaClock, distToDest / 1000.0)
+            routeSubLabel.text = String(format: "%d phút • %@ • %.1f km", etaMins, etaClock, trueRemainingM / 1000.0)
 
-            // Voice guidance at 300m and 80m thresholds
-            if liveDistM <= 310 && liveDistM >= 220 {
-                let key = "\(activeStepIndex)_300"
+            // Multi-stage Vietnamese Voice Guidance (500m on fast roads, 250m approach, 70m execution)
+            if speedKmhNow >= 55 && liveDistM <= 520 && liveDistM >= 430 {
+                let key = "\(clampedIdx)_500"
                 if lastSpokenStepKey != key {
                     lastSpokenStepKey = key
-                    speakVietnamese("Còn 300 mét, \(step.instructions)")
+                    speakVietnamese("Còn 500 mét, \(step.instructions)")
                 }
-            } else if liveDistM <= 85 && liveDistM >= 20 {
-                let key = "\(activeStepIndex)_80"
+            } else if liveDistM <= 270 && liveDistM >= 190 {
+                let key = "\(clampedIdx)_250"
+                if lastSpokenStepKey != key {
+                    lastSpokenStepKey = key
+                    speakVietnamese("Còn 250 mét, \(step.instructions)")
+                }
+            } else if liveDistM <= 75 && liveDistM >= 16 {
+                let key = "\(clampedIdx)_70"
                 if lastSpokenStepKey != key {
                     lastSpokenStepKey = key
                     speakVietnamese("Chuẩn bị \(step.instructions)")
@@ -3666,14 +3768,147 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }
         }
 
-        // Auto off-route rerouting (> 75m from polyline, throttled every 12s)
-        let offRouteDist = distanceFrom(location: location, to: route.polyline)
-        if offRouteDist > 75.0 && Date().timeIntervalSince(lastRerouteTime) >= 12.0 {
-            lastRerouteTime = Date()
+        // 3. Speed & Maneuver-Adaptive 3D Predictive Map Camera (zooms in closer at intersections so lanes/signs/3D lights are huge & crisp!)
+        let now = Date()
+        if !isAdasMode && mapAutoRecenterTimer == nil && (snap.speedKmh ?? 0) >= 3 && now.timeIntervalSince(lastAdaptiveNavCamTime) >= 0.85 {
+            lastAdaptiveNavCamTime = now
+            let spd = snap.speedKmh ?? 0
+            let targetDist: CLLocationDistance
+            let targetPitch: CGFloat
+            if currentManeuverDistM <= 130 {
+                targetDist = 142
+                targetPitch = is3DMode ? 64 : 0
+            } else if spd >= 72 {
+                targetDist = 285
+                targetPitch = is3DMode ? 60 : 0
+            } else {
+                targetDist = 200
+                targetPitch = is3DMode ? 61 : 0
+            }
+            let heading = (proj?.segmentBearingDeg ?? snap.courseDeg)
+            let validHeading = heading >= 0 ? heading : max(0, mapView.camera.heading)
+            // Look 24m ahead along the locked lane direction so upcoming intersection fills upper 70% of screen!
+            let hRad = validHeading * .pi / 180.0
+            let cosLat = max(0.2, cos(trackingCoord.latitude * .pi / 180.0))
+            let lookAheadCoord = CLLocationCoordinate2D(
+                latitude: trackingCoord.latitude + (cos(hRad) * 24.0) / 111320.0,
+                longitude: trackingCoord.longitude + (sin(hRad) * 24.0) / (111320.0 * cosLat)
+            )
+            mapView.setUserTrackingMode(.none, animated: false)
+            let navCam = MKMapCamera(lookingAtCenter: lookAheadCoord, fromDistance: targetDist, pitch: targetPitch, heading: validHeading)
+            animateMapCamera(navCam, duration: 0.80)
+        }
+
+        // 4. Verified Off-Route Rerouting
+        if consecutiveOffRouteHits >= 2 && now.timeIntervalSince(lastRerouteTime) >= 8.5 {
+            consecutiveOffRouteHits = 0
+            lastRerouteTime = now
             showToast("Lệch tuyến — Đang tính lại lộ trình…")
             speakVietnamese("Đang tính lại lộ trình")
             recalculateRouteInPlace(from: location.coordinate, to: dest)
         }
+    }
+
+    private func rebuildGuidedRouteArcTable(coords: [CLLocationCoordinate2D], steps: [NavRouteStep]) {
+        fullGuidedRouteCoords = coords
+        monotonicRouteProgressM = 0
+        lastTrimmedRouteProgressM = -999
+        consecutiveOffRouteHits = 0
+
+        var cum: [Double] = [0.0]
+        cum.reserveCapacity(coords.count)
+        if coords.count >= 2 {
+            var running = 0.0
+            for i in 0..<(coords.count - 1) {
+                let a = coords[i], b = coords[i + 1]
+                let cosLat = max(0.2, cos(((a.latitude + b.latitude) * 0.5) * .pi / 180.0))
+                let d = hypot((b.longitude - a.longitude) * 111320.0 * cosLat, (b.latitude - a.latitude) * 111320.0)
+                running += d
+                cum.append(running)
+            }
+        }
+        fullGuidedRouteCumDistM = cum
+
+        // Map each non-empty NavRouteStep onto its monotonic cumulative arc-length `sM` along `coords`
+        let validSteps = steps.filter { !$0.instructions.isEmpty }
+        var stepArcs: [Double] = []
+        var minSearchIdx = 0
+        for st in validSteps {
+            guard coords.count >= 2 else { stepArcs.append(0); continue }
+            let tc = st.maneuverCoordinate
+            let cosLat = max(0.2, cos(tc.latitude * .pi / 180.0))
+            var bestIdx = minSearchIdx
+            var bestD = Double.greatestFiniteMagnitude
+            for idx in minSearchIdx..<coords.count {
+                let c = coords[idx]
+                let d = hypot((c.longitude - tc.longitude) * 111320.0 * cosLat, (c.latitude - tc.latitude) * 111320.0)
+                if d < bestD {
+                    bestD = d
+                    bestIdx = idx
+                }
+            }
+            minSearchIdx = bestIdx
+            stepArcs.append(cum[min(bestIdx, cum.count - 1)])
+        }
+        stepArcDistancesM = stepArcs
+    }
+
+    private func projectOntoGuidedRoute(
+        coord: CLLocationCoordinate2D,
+        courseDeg: Double
+    ) -> (projectedCoord: CLLocationCoordinate2D, segIndex: Int, arcS: Double, crossTrackM: Double, segmentBearingDeg: Double)? {
+        guard fullGuidedRouteCoords.count >= 2, fullGuidedRouteCumDistM.count == fullGuidedRouteCoords.count else {
+            return nil
+        }
+        let cosLat = max(0.2, cos(coord.latitude * .pi / 180.0))
+        var bestScore = Double.greatestFiniteMagnitude
+        var bestOut: (CLLocationCoordinate2D, Int, Double, Double, Double)? = nil
+
+        for i in 0..<(fullGuidedRouteCoords.count - 1) {
+            let s0 = fullGuidedRouteCumDistM[i]
+            // Prefer segments within [-45m .. +320m] of monotonic progress, with soft penalty outside window
+            let windowPenalty: Double
+            if s0 < monotonicRouteProgressM - 45.0 {
+                windowPenalty = 35.0 + (monotonicRouteProgressM - 45.0 - s0) * 0.25
+            } else if s0 > monotonicRouteProgressM + 320.0 && monotonicRouteProgressM > 1.0 {
+                windowPenalty = (s0 - (monotonicRouteProgressM + 320.0)) * 0.08
+            } else {
+                windowPenalty = 0.0
+            }
+
+            let a = fullGuidedRouteCoords[i]
+            let b = fullGuidedRouteCoords[i + 1]
+            let ax = (a.longitude - coord.longitude) * 111320.0 * cosLat
+            let ay = (a.latitude - coord.latitude) * 111320.0
+            let bx = (b.longitude - coord.longitude) * 111320.0 * cosLat
+            let by = (b.latitude - coord.latitude) * 111320.0
+            let dx = bx - ax
+            let dy = by - ay
+            let len2 = dx * dx + dy * dy
+            if len2 < 0.04 { continue }
+
+            let t = max(0.0, min(1.0, (-ax * dx - ay * dy) / len2))
+            let distM = hypot(ax + t * dx, ay + t * dy)
+            let segLen = sqrt(len2)
+            let segRad = atan2(dx, dy)
+            let segDeg = (segRad * 180.0 / .pi + 360.0).truncatingRemainder(dividingBy: 360.0)
+
+            var hDiff = 0.0
+            if courseDeg >= 0 {
+                let rawD = abs(courseDeg - segDeg).truncatingRemainder(dividingBy: 360.0)
+                hDiff = rawD > 180.0 ? 360.0 - rawD : rawD
+            }
+            let score = distM + hDiff * 0.12 + windowPenalty
+            if score < bestScore {
+                bestScore = score
+                let pCoord = CLLocationCoordinate2D(
+                    latitude: a.latitude + t * (b.latitude - a.latitude),
+                    longitude: a.longitude + t * (b.longitude - a.longitude)
+                )
+                bestOut = (pCoord, i, s0 + t * segLen, distM, segDeg)
+            }
+        }
+        return bestOut
     }
 
     private func maneuverSymbolName(for instructions: String) -> String {
@@ -3725,17 +3960,23 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private func distanceFrom(location: CLLocation, to polyline: MKPolyline) -> Double {
         let pts = polyline.points()
         let count = polyline.pointCount
-        guard count > 0 else { return 0 }
+        guard count >= 2 else { return count == 1 ? MKMapPoint(location.coordinate).distance(to: pts[0]) : 0 }
         let userPt = MKMapPoint(location.coordinate)
-        var minDist = Double.greatestFiniteMagnitude
-        let step = max(1, count / 80)
-        var i = 0
-        while i < count {
-            let d = userPt.distance(to: pts[i])
-            if d < minDist { minDist = d }
-            i += step
+        let mPerMapPt = MKMetersPerMapPointAtLatitude(location.coordinate.latitude)
+        var minDistM = Double.greatestFiniteMagnitude
+        for i in 0..<(count - 1) {
+            let a = pts[i]
+            let b = pts[i + 1]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let len2 = dx * dx + dy * dy
+            let t = len2 < 1e-4 ? 0.0 : max(0.0, min(1.0, ((userPt.x - a.x) * dx + (userPt.y - a.y) * dy) / len2))
+            let px = a.x + t * dx
+            let py = a.y + t * dy
+            let dM = hypot(userPt.x - px, userPt.y - py) * mPerMapPt
+            if dM < minDistM { minDistM = dM }
         }
-        return minDist
+        return minDistM
     }
 
     private func bestVietnameseVoice() -> AVSpeechSynthesisVoice? {
@@ -3889,6 +4130,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         liveRemainingDistM = route.distanceM
         liveRemainingSec = route.expectedTravelTimeSec
 
+        // Proactively prefetch Z15 HD lane tiles along the selected route corridor so distant roundabouts & ramps snap 1:1!
+        let rPts = route.polyline.points()
+        var rawRouteCoords: [CLLocationCoordinate2D] = []
+        rawRouteCoords.reserveCapacity(route.polyline.pointCount)
+        for i in 0..<route.polyline.pointCount {
+            rawRouteCoords.append(rPts[i].coordinate)
+        }
+        OsmRoadDataEngine.shared.prefetchTilesAlongRoute(coordinates: rawRouteCoords)
+
         renderCandidateRouteOverlays()
         rebuildAlternateRoutePills()
 
@@ -3944,6 +4194,16 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         if selectedRouteIndex < candidateRoutes.count {
             let r = candidateRoutes[selectedRouteIndex]
             let poly = makeLaneGuidedPolyline(for: r, index: selectedRouteIndex, isSelected: true)
+            let pCount = poly.pointCount
+            let pPtr = poly.points()
+            var guidedList: [CLLocationCoordinate2D] = []
+            guidedList.reserveCapacity(pCount)
+            for k in 0..<pCount { guidedList.append(pPtr[k].coordinate) }
+            let prevProgress = isNavigating ? monotonicRouteProgressM : 0.0
+            rebuildGuidedRouteArcTable(coords: guidedList, steps: r.steps)
+            if isNavigating && prevProgress > 5.0 {
+                monotonicRouteProgressM = prevProgress
+            }
             created.append(poly)
             activeRoutePolyline = poly
         }

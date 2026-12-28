@@ -9,7 +9,7 @@ struct SlippyTileKey: Hashable, Codable {
     let y: Int
 
     var tileKey: String { "\(z)/\(x)/\(y)" }
-    var fileName: String { "v3_\(z)_\(x)_\(y).json" }
+    var fileName: String { "v4_\(z)_\(x)_\(y).json" }
 
     static func centerCoordinate(forTileKey rawKey: String) -> CLLocationCoordinate2D? {
         let parts = rawKey.split(separator: "/")
@@ -103,16 +103,67 @@ enum LaneDividerKind: String, Codable {
     case centerDoubleYellow = "center_double_yellow"
     case dashedYellow = "center_dashed_yellow"
     case dashedWhite = "lane_dashed_white"
+    case solidWhite = "lane_solid_white"
     case edgeSolidWhite = "edge_solid_white"
     case tunnelCenterDashed = "tunnel_center_dashed"
+    case intersectionGuideArc = "intersection_guide_arc"
+}
+
+enum MapVnSignKind: Codable, Equatable {
+    case speedLimit(Int)
+    case noEntry
+    case noLeftTurn
+    case noRightTurn
+    case noUTurn
+    case noMoto
+    case noCars
+    case noStopping
+    case stop
+    case giveWay
+    case roundabout
+    case laneAllocation
+    case pedestrianCrossing
+    case sharpCurveLeft
+    case sharpCurveRight
+    case intersectionAhead
+    case speedBump
+    case speedCamera(Int?)
+    case redLightCamera
+}
+
+struct PrecomputedMapSign: Codable, Equatable {
+    let id: String
+    let coordinate: OsmCoord
+    let kind: MapVnSignKind
+    /// 3 = top priority (Z13.6+), 2 = arterial/junction (Z14.5+), 1 = street detail (Z15.2+)
+    let priority: Int
+    let layer: Int
+    let isBridge: Bool
+}
+
+struct PrecomputedStopBar: Codable, Equatable {
+    let roadId: Int64
+    let startCoord: OsmCoord
+    let endCoord: OsmCoord
+    let layer: Int
+    let isBridge: Bool
+}
+
+struct PrecomputedGoreChevron: Codable, Equatable {
+    let id: String
+    let boundaryCoords: [OsmCoord]
+    let chevronStrokes: [[OsmCoord]]
+    let layer: Int
+    let isBridge: Bool
 }
 
 struct PrecomputedRoadSurface: Codable, Equatable {
     let roadId: Int64
     let coordinates: [OsmCoord]
+    let startWidthM: Double
     let widthM: Double
     let endWidthM: Double
-    /// Convex 4-vertex quad strips `[L_i, L_{i+1}, R_{i+1}, R_i, ...]` for smooth self-intersection-free 20m taper
+    /// Convex 4-vertex quad strips `[L_i, L_{i+1}, R_{i+1}, R_i, ...]` for smooth bidirectional cosine taper
     let taperPolygonCoords: [OsmCoord]
     let taperCasingQuadCoords: [OsmCoord]
     let lanes: Int
@@ -121,9 +172,11 @@ struct PrecomputedRoadSurface: Codable, Equatable {
     let layer: Int
     let isBridge: Bool
     let isTunnel: Bool
-    /// True when endpoint connects directly to a ground road or another segment (controls flat butt vs welded round join)
     let flatStartCap: Bool
     let flatEndCap: Bool
+    /// Explicit welded join disk radii (`0` at bridge-ground transitions & tapered continuations -> ZERO white semi-circle rings!)
+    let startRoundCapRadiusM: Double
+    let endRoundCapRadiusM: Double
     let name: String
 }
 
@@ -189,10 +242,14 @@ struct PrecomputedHdTile: Codable {
     let laneArrows: [PrecomputedLaneArrow]
     let laneCenterlines: [PrecomputedLaneCenterline]
     let crosswalks: [PrecomputedCrosswalk]
+    let stopBars: [PrecomputedStopBar]
+    let goreChevrons: [PrecomputedGoreChevron]
+    let mapSigns: [PrecomputedMapSign]
     let roadLabels: [PrecomputedRoadLabel]
 }
 
 struct LaneSnapResult: Equatable {
+    var roadId: Int64 = 0
     let snappedCoordinate: CLLocationCoordinate2D
     let laneIndex: Int
     let totalLanes: Int
@@ -201,6 +258,7 @@ struct LaneSnapResult: Equatable {
     let lateralDistanceM: Double
 
     static func == (lhs: LaneSnapResult, rhs: LaneSnapResult) -> Bool {
+        lhs.roadId == rhs.roadId &&
         lhs.laneIndex == rhs.laneIndex &&
         lhs.totalLanes == rhs.totalLanes &&
         lhs.turnPermissions == rhs.turnPermissions &&
@@ -221,8 +279,8 @@ final class LaneTileCacheManager {
     static let majorLaneWidthM: Double = 3.15
     static let standardLaneWidthM: Double = 2.95
     static let singleAlleyWidthM: Double = 3.70
-    static let outerCurbMarginM: Double = 0.24
-    static let taperLengthM: Double = 20.0
+    static let outerCurbMarginM: Double = 0.25
+    static let taperLengthM: Double = 24.0
 
     private final class CachedTileBox: NSObject {
         let tile: PrecomputedHdTile
@@ -239,6 +297,14 @@ final class LaneTileCacheManager {
     private struct OutgoingEdge {
         let way: OsmRoadGeometry
         let outgoingBearingDeg: Double
+    }
+
+    private struct IncidentWayEnd {
+        let way: OsmRoadGeometry
+        /// Bearing pointing AWAY from the shared junction node along `way`
+        let awayBearingDeg: Double
+        let nominalWidthM: Double
+        let nominalLanes: Int
     }
 
     private let memoryCache = NSCache<NSString, CachedTileBox>()
@@ -344,10 +410,15 @@ final class LaneTileCacheManager {
                 let subSurfaces = masterTile.roadSurfaces.filter { self.polylineIntersects($0.coordinates, s: s, w: w, n: n, e: e) }
                 if subSurfaces.isEmpty && key != centerKey { continue }
                 let subRoadIds = Set(subSurfaces.map { $0.roadId })
-                let subDividers = masterTile.laneDividers.filter { subRoadIds.contains($0.roadId) }
+                let subDividers = masterTile.laneDividers.filter {
+                    subRoadIds.contains($0.roadId) || ($0.kind == .intersectionGuideArc && self.polylineIntersects($0.coordinates, s: s, w: w, n: n, e: e))
+                }
                 let subArrows = masterTile.laneArrows.filter { self.coordInside($0.coordinate, s: s, w: w, n: n, e: e) }
                 let subCenterlines = masterTile.laneCenterlines.filter { subRoadIds.contains($0.roadId) || subRoadIds.contains(-$0.roadId) }
                 let subCrosswalks = masterTile.crosswalks.filter { self.coordInside($0.coordinate, s: s, w: w, n: n, e: e) }
+                let subStopBars = masterTile.stopBars.filter { self.coordInside($0.startCoord, s: s, w: w, n: n, e: e) }
+                let subGores = masterTile.goreChevrons.filter { self.polylineIntersects($0.boundaryCoords, s: s, w: w, n: n, e: e) }
+                let subSigns = masterTile.mapSigns.filter { self.coordInside($0.coordinate, s: s, w: w, n: n, e: e) }
                 let subLabels = masterTile.roadLabels.filter { self.coordInside($0.coordinate, s: s, w: w, n: n, e: e) }
 
                 let isComplete = completeSet.contains(key)
@@ -360,6 +431,9 @@ final class LaneTileCacheManager {
                     laneArrows: subArrows,
                     laneCenterlines: subCenterlines,
                     crosswalks: subCrosswalks,
+                    stopBars: subStopBars,
+                    goreChevrons: subGores,
+                    mapSigns: subSigns,
                     roadLabels: subLabels
                 )
                 if isComplete {
@@ -406,99 +480,137 @@ final class LaneTileCacheManager {
         }
     }
 
-    // MARK: - Snap-to-Lane (Real-Time GPS Centerline Lock <= 2.5m & < 25 deg)
+    // MARK: - Snap-to-Lane (Real-Time GPS Centerline Lock with Multi-Tile & Continuity Bonus)
     func snapToNearestLane(
         coordinate: CLLocationCoordinate2D,
         courseDeg: Double,
-        maxRadiusM: Double = 2.5,
-        maxHeadingDeltaDeg: Double = 25.0
+        maxRadiusM: Double = 5.2,
+        maxHeadingDeltaDeg: Double = 30.0,
+        preferredRoadId: Int64? = nil
     ) -> LaneSnapResult? {
         let key = SlippyTileKey.tileKey(for: coordinate, zoom: 15)
-        let tile = cachedTile(for: key) ?? TelemetryStore.shared.snapshot.hdTiles.first(where: { $0.tileKey == key.tileKey }) ?? TelemetryStore.shared.snapshot.hdTiles.first
-        guard let activeTile = tile, !activeTile.laneCenterlines.isEmpty else {
-            return nil
+        var candidateTiles: [PrecomputedHdTile] = []
+        var seenKeys = Set<String>()
+        if let hit = cachedTile(for: key) {
+            candidateTiles.append(hit)
+            seenKeys.insert(hit.tileKey)
         }
+        let snapTiles = TelemetryStore.shared.snapshot.hdTiles
+        for t in snapTiles where seenKeys.insert(t.tileKey).inserted {
+            if t.tileKey == key.tileKey {
+                candidateTiles.insert(t, at: 0)
+            } else if let tc = SlippyTileKey.centerCoordinate(forTileKey: t.tileKey) {
+                let dDeg = hypot(tc.latitude - coordinate.latitude, tc.longitude - coordinate.longitude)
+                if dDeg <= 0.018 {
+                    candidateTiles.append(t)
+                }
+            }
+        }
+        guard !candidateTiles.isEmpty else { return nil }
 
         let cosLat = max(0.2, cos(coordinate.latitude * .pi / 180.0))
         var bestResult: LaneSnapResult? = nil
-        var bestDistM = maxRadiusM
+        var bestScore = maxRadiusM + 3.0
 
-        for lane in activeTile.laneCenterlines where lane.coordinates.count >= 2 && !lane.isTunnel {
-            for i in 0..<(lane.coordinates.count - 1) {
-                let a = lane.coordinates[i]
-                let b = lane.coordinates[i + 1]
-                let ax = (a.longitude - coordinate.longitude) * 111320.0 * cosLat
-                let ay = (a.latitude - coordinate.latitude) * 111320.0
-                let bx = (b.longitude - coordinate.longitude) * 111320.0 * cosLat
-                let by = (b.latitude - coordinate.latitude) * 111320.0
-                let dx = bx - ax
-                let dy = by - ay
-                let len2 = dx * dx + dy * dy
-                if len2 < 0.25 { continue }
+        for activeTile in candidateTiles.prefix(5) {
+            for lane in activeTile.laneCenterlines where lane.coordinates.count >= 2 && !lane.isTunnel {
+                for i in 0..<(lane.coordinates.count - 1) {
+                    let a = lane.coordinates[i]
+                    let b = lane.coordinates[i + 1]
+                    let ax = (a.longitude - coordinate.longitude) * 111320.0 * cosLat
+                    let ay = (a.latitude - coordinate.latitude) * 111320.0
+                    let bx = (b.longitude - coordinate.longitude) * 111320.0 * cosLat
+                    let by = (b.latitude - coordinate.latitude) * 111320.0
+                    let dx = bx - ax
+                    let dy = by - ay
+                    let len2 = dx * dx + dy * dy
+                    if len2 < 0.20 { continue }
 
-                let t = max(0.0, min(1.0, (-ax * dx - ay * dy) / len2))
-                let px = ax + t * dx
-                let py = ay + t * dy
-                let distM = hypot(px, py)
-                if distM > bestDistM { continue }
+                    let t = max(0.0, min(1.0, (-ax * dx - ay * dy) / len2))
+                    let px = ax + t * dx
+                    let py = ay + t * dy
+                    let distM = hypot(px, py)
+                    if distM > maxRadiusM { continue }
 
-                let segBearing = bearingDegrees(from: a, to: b)
-                let headingDiff = smallestAngleDiff(courseDeg, segBearing)
-                if headingDiff >= maxHeadingDeltaDeg { continue }
+                    let segBearing = bearingDegrees(from: a, to: b)
+                    let headingDiff = smallestAngleDiff(courseDeg, segBearing)
+                    if headingDiff >= maxHeadingDeltaDeg { continue }
 
-                bestDistM = distM
-                let snapLat = a.latitude + t * (b.latitude - a.latitude)
-                let snapLon = a.longitude + t * (b.longitude - a.longitude)
-                bestResult = LaneSnapResult(
-                    snappedCoordinate: CLLocationCoordinate2D(latitude: snapLat, longitude: snapLon),
-                    laneIndex: lane.laneIndex,
-                    totalLanes: lane.totalLanes,
-                    turnPermissions: lane.turnPermissions,
-                    laneBearingDeg: segBearing,
-                    lateralDistanceM: distM
-                )
+                    let roadBonus = (preferredRoadId != nil && lane.roadId == preferredRoadId) ? 1.35 : 0.0
+                    let score = distM + headingDiff * 0.06 - roadBonus
+                    if score >= bestScore { continue }
+
+                    bestScore = score
+                    let snapLat = a.latitude + t * (b.latitude - a.latitude)
+                    let snapLon = a.longitude + t * (b.longitude - a.longitude)
+                    bestResult = LaneSnapResult(
+                        roadId: lane.roadId,
+                        snappedCoordinate: CLLocationCoordinate2D(latitude: snapLat, longitude: snapLon),
+                        laneIndex: lane.laneIndex,
+                        totalLanes: lane.totalLanes,
+                        turnPermissions: lane.turnPermissions,
+                        laneBearingDeg: segBearing,
+                        lateralDistanceM: distM
+                    )
+                }
             }
         }
         return bestResult
     }
 
-    // MARK: - Core OSM-to-HD-Lane Compiler
+    // MARK: - Core OSM-to-HD-Lane Compiler (Zero-Step Bidirectional Cosine Taper + QCVN Signs & Channelization)
     private func compileHdTile(
         tileKey: String,
         roads: [OsmRoadGeometry],
         features: [OsmSuperMapFeature],
         isCompleteTile: Bool
     ) -> PrecomputedHdTile {
-        // 1. Build quantized node adjacency graph (~2.2m grid) for intersection welding, bridge ramps & tapers
+        // 1. Build quantized node adjacency graph (~2.2m grid) for bidirectional width matching, bridge ramps & intersections
         var nodeDegree: [NodeGridKey: Int] = [:]
         var nodeHasGroundRoad: Set<NodeGridKey> = []
+        var nodeHasBridgeRoad: Set<NodeGridKey> = []
         var outgoingByNode: [NodeGridKey: [OutgoingEdge]] = [:]
+        var incidentByNode: [NodeGridKey: [IncidentWayEnd]] = [:]
 
         for road in roads where road.coordinates.count >= 2 {
             let isGround = !road.isBridge && !road.isTunnel && road.layer == 0
+            let isBridge = road.isBridge || road.layer > 0
+            let totalLanes = max(1, road.lanes)
+            let laneW = Self.effectiveLaneWidth(for: road, totalLanes: totalLanes)
+            let nomW = (totalLanes == 1) ? max(Self.singleAlleyWidthM, laneW) : (Double(totalLanes) * laneW)
+
             var seenInWay = Set<NodeGridKey>()
             for c in road.coordinates {
                 let nk = gridKey(for: c)
                 if seenInWay.insert(nk).inserted {
                     nodeDegree[nk, default: 0] += 1
-                    if isGround {
-                        nodeHasGroundRoad.insert(nk)
-                    }
+                    if isGround { nodeHasGroundRoad.insert(nk) }
+                    if isBridge { nodeHasBridgeRoad.insert(nk) }
                 }
             }
+
             let first = road.coordinates[0]
             let second = road.coordinates[1]
             let startKey = gridKey(for: first)
+            let startAwayB = bearingDegrees(from: first, to: second)
             outgoingByNode[startKey, default: []].append(
-                OutgoingEdge(way: road, outgoingBearingDeg: bearingDegrees(from: first, to: second))
+                OutgoingEdge(way: road, outgoingBearingDeg: startAwayB)
+            )
+            incidentByNode[startKey, default: []].append(
+                IncidentWayEnd(way: road, awayBearingDeg: startAwayB, nominalWidthM: nomW, nominalLanes: totalLanes)
+            )
+
+            let last = road.coordinates[road.coordinates.count - 1]
+            let prev = road.coordinates[road.coordinates.count - 2]
+            let endKey = gridKey(for: last)
+            let endAwayB = bearingDegrees(from: last, to: prev)
+            incidentByNode[endKey, default: []].append(
+                IncidentWayEnd(way: road, awayBearingDeg: endAwayB, nominalWidthM: nomW, nominalLanes: totalLanes)
             )
 
             if !road.isOneWay {
-                let last = road.coordinates[road.coordinates.count - 1]
-                let prev = road.coordinates[road.coordinates.count - 2]
-                let endKey = gridKey(for: last)
                 outgoingByNode[endKey, default: []].append(
-                    OutgoingEdge(way: road, outgoingBearingDeg: bearingDegrees(from: last, to: prev))
+                    OutgoingEdge(way: road, outgoingBearingDeg: endAwayB)
                 )
             }
         }
@@ -507,8 +619,29 @@ final class LaneTileCacheManager {
         var laneDividers: [PrecomputedLaneDivider] = []
         var laneArrows: [PrecomputedLaneArrow] = []
         var laneCenterlines: [PrecomputedLaneCenterline] = []
+        var stopBars: [PrecomputedStopBar] = []
+        var goreChevrons: [PrecomputedGoreChevron] = []
+        var mapSigns: [PrecomputedMapSign] = []
         var roadLabels: [PrecomputedRoadLabel] = []
+
         var placedLabelCoords: [OsmCoord] = []
+        var placedSignCoords: [OsmCoord] = []
+        var placedGoreKeys = Set<String>()
+        var placedRoundaboutSignKeys = Set<String>()
+
+        func tryAddMapSign(id: String, at coord: OsmCoord, kind: MapVnSignKind, priority: Int, layer: Int, isBridge: Bool, minSpacingM: Double = 44.0) {
+            let tooClose = placedSignCoords.contains { approxMeters(from: $0, to: coord) < minSpacingM }
+            guard !tooClose else { return }
+            placedSignCoords.append(coord)
+            mapSigns.append(PrecomputedMapSign(
+                id: id,
+                coordinate: coord,
+                kind: kind,
+                priority: priority,
+                layer: layer,
+                isBridge: isBridge
+            ))
+        }
 
         roadSurfaces.reserveCapacity(roads.count)
 
@@ -527,16 +660,15 @@ final class LaneTileCacheManager {
             let startIsIntersection = startDegree >= 2
             let endIsIntersection = endDegree >= 2
 
-            // Bridge ramp transition: where an elevated bridge touches a ground road (or dead-ends), use flat butt cap
-            // so bridge parapets NEVER draw a dark/white half-circle "pill" across the carriageway!
             let isElevated = road.isBridge || road.layer > 0
-            let flatStart = isElevated ? (nodeHasGroundRoad.contains(startKey) || !startIsIntersection) : !startIsIntersection
-            let flatEnd = isElevated ? (nodeHasGroundRoad.contains(endKey) || !endIsIntersection) : !endIsIntersection
+            let startTouchesBridgeRamp = isElevated ? nodeHasGroundRoad.contains(startKey) : nodeHasBridgeRoad.contains(startKey)
+            let endTouchesBridgeRamp = isElevated ? nodeHasGroundRoad.contains(endKey) : nodeHasBridgeRoad.contains(endKey)
 
             if road.isTunnel || road.layer < 0 {
                 roadSurfaces.append(PrecomputedRoadSurface(
                     roadId: road.id,
                     coordinates: road.coordinates,
+                    startWidthM: roadWidthM,
                     widthM: roadWidthM,
                     endWidthM: roadWidthM,
                     taperPolygonCoords: [],
@@ -549,6 +681,8 @@ final class LaneTileCacheManager {
                     isTunnel: true,
                     flatStartCap: true,
                     flatEndCap: true,
+                    startRoundCapRadiusM: 0.0,
+                    endRoundCapRadiusM: 0.0,
                     name: road.name
                 ))
                 laneDividers.append(PrecomputedLaneDivider(
@@ -563,37 +697,92 @@ final class LaneTileCacheManager {
             }
 
             let totalLenM = polylineLengthMeters(road.coordinates)
+            let startAwayBearing = bearingDegrees(from: firstCoord, to: road.coordinates[1])
+            let startUpstreamAwayTarget = (startAwayBearing + 180.0).truncatingRemainder(dividingBy: 360.0)
             let approachBearing = bearingDegrees(
                 from: road.coordinates[road.coordinates.count - 2],
                 to: lastCoord
             )
-            let outgoingAtEnd = (outgoingByNode[endKey] ?? []).filter { $0.way.id != road.id }
-            let downstreamTargetLanes = detectTaperTargetLanes(
-                currentWay: road,
-                approachBearingDeg: approachBearing,
-                outgoingEdges: outgoingAtEnd
-            )
-            let hasTaper = (downstreamTargetLanes != nil && downstreamTargetLanes != totalLanes && totalLenM >= 16.0)
-            let endTotalLanes = downstreamTargetLanes ?? totalLanes
-            let endLaneW = Self.effectiveLaneWidth(for: road, totalLanes: endTotalLanes)
-            let endRoadWidthM = (endTotalLanes == 1) ? max(Self.singleAlleyWidthM, endLaneW) : (Double(endTotalLanes) * endLaneW)
-            let startHalfW = roadWidthM * 0.5
+
+            // Bidirectional Width Matching across continuations & bridge ramps (eliminates ALL rectangular steps & white U-rings!)
+            let incidentsAtStart = (incidentByNode[startKey] ?? []).filter { $0.way.id != road.id && !$0.way.isTunnel }
+            let incidentsAtEnd = (incidentByNode[endKey] ?? []).filter { $0.way.id != road.id && !$0.way.isTunnel }
+
+            var bestStartAligned: IncidentWayEnd? = nil
+            var bestStartDiff = 32.0
+            for inc in incidentsAtStart where abs(inc.way.layer - road.layer) <= 1 {
+                let d = smallestAngleDiff(inc.awayBearingDeg, startUpstreamAwayTarget)
+                if d < bestStartDiff {
+                    bestStartDiff = d
+                    bestStartAligned = inc
+                }
+            }
+
+            var bestEndAligned: IncidentWayEnd? = nil
+            var bestEndDiff = 32.0
+            for inc in incidentsAtEnd where abs(inc.way.layer - road.layer) <= 1 {
+                let d = smallestAngleDiff(inc.awayBearingDeg, approachBearing)
+                if d < bestEndDiff {
+                    bestEndDiff = d
+                    bestEndAligned = inc
+                }
+            }
+
+            // Smoothly taper wider carriageway down to narrower straight-continuation neighbor at BOTH start and end!
+            let startRoadWidthM: Double
+            let startTotalLanes: Int
+            if let up = bestStartAligned, up.nominalWidthM < roadWidthM - 0.12, (startDegree <= 2 || startTouchesBridgeRamp), totalLenM >= 10.0 {
+                startRoadWidthM = up.nominalWidthM
+                startTotalLanes = up.nominalLanes
+            } else {
+                startRoadWidthM = roadWidthM
+                startTotalLanes = totalLanes
+            }
+
+            let endRoadWidthM: Double
+            let endTotalLanes: Int
+            if let dn = bestEndAligned, dn.nominalWidthM < roadWidthM - 0.12, (endDegree <= 2 || endTouchesBridgeRamp), totalLenM >= 10.0 {
+                endRoadWidthM = dn.nominalWidthM
+                endTotalLanes = dn.nominalLanes
+            } else {
+                endRoadWidthM = roadWidthM
+                endTotalLanes = totalLanes
+            }
+
+            let hasStartTaper = abs(startRoadWidthM - roadWidthM) > 0.08
+            let hasEndTaper = abs(endRoadWidthM - roadWidthM) > 0.08
+            let hasAnyTaper = hasStartTaper || hasEndTaper
+
+            let startHalfW = startRoadWidthM * 0.5
+            let midHalfW = roadWidthM * 0.5
             let endHalfW = endRoadWidthM * 0.5
 
-            // Build self-intersection-free convex 4-vertex quad strips for 20m Taper Transition
+            // Extend ground road 1.5m under elevated bridge ramp nose so zero hairline gap ever appears
+            var surfaceCoords = road.coordinates
+            if !isElevated && startTouchesBridgeRamp && surfaceCoords.count >= 2 {
+                let ext = offsetSinglePointMeters(surfaceCoords[0], bearingDeg: startUpstreamAwayTarget, distM: 1.5)
+                surfaceCoords[0] = ext
+            }
+            if !isElevated && endTouchesBridgeRamp && surfaceCoords.count >= 2 {
+                let ext = offsetSinglePointMeters(surfaceCoords[surfaceCoords.count - 1], bearingDeg: approachBearing, distM: 1.5)
+                surfaceCoords[surfaceCoords.count - 1] = ext
+            }
+
             let taperAsphaltQuads: [OsmCoord]
             let taperCasingQuads: [OsmCoord]
-            if hasTaper {
-                let leftAsphalt = applyTaperTransition(
-                    road.coordinates,
+            if hasAnyTaper {
+                let leftAsphalt = applyBidirectionalTaperTransition(
+                    surfaceCoords,
                     startOffsetM: -startHalfW,
+                    midOffsetM: -midHalfW,
                     endOffsetM: -endHalfW,
                     taperLengthM: Self.taperLengthM,
                     refLat: refLat
                 )
-                let rightAsphalt = applyTaperTransition(
-                    road.coordinates,
+                let rightAsphalt = applyBidirectionalTaperTransition(
+                    surfaceCoords,
                     startOffsetM: startHalfW,
+                    midOffsetM: midHalfW,
                     endOffsetM: endHalfW,
                     taperLengthM: Self.taperLengthM,
                     refLat: refLat
@@ -601,16 +790,18 @@ final class LaneTileCacheManager {
                 taperAsphaltQuads = Self.buildQuadStrip(left: leftAsphalt, right: rightAsphalt)
 
                 let curbM = Self.outerCurbMarginM
-                let leftCasing = applyTaperTransition(
-                    road.coordinates,
+                let leftCasing = applyBidirectionalTaperTransition(
+                    surfaceCoords,
                     startOffsetM: -(startHalfW + curbM),
+                    midOffsetM: -(midHalfW + curbM),
                     endOffsetM: -(endHalfW + curbM),
                     taperLengthM: Self.taperLengthM,
                     refLat: refLat
                 )
-                let rightCasing = applyTaperTransition(
-                    road.coordinates,
+                let rightCasing = applyBidirectionalTaperTransition(
+                    surfaceCoords,
                     startOffsetM: startHalfW + curbM,
+                    midOffsetM: midHalfW + curbM,
                     endOffsetM: endHalfW + curbM,
                     taperLengthM: Self.taperLengthM,
                     refLat: refLat
@@ -621,9 +812,31 @@ final class LaneTileCacheManager {
                 taperCasingQuads = []
             }
 
+            // Explicit join disk radii:
+            // - 0.0 on elevated bridges and at any ground<->bridge transition (prevents white U-shaped semi-circle across carriageway!)
+            // - Clamped to matched end width at ground intersections/bends so joins weld smoothly without bulging past narrower neighbors!
+            let startCapR: Double
+            if isElevated || startTouchesBridgeRamp || !startIsIntersection {
+                startCapR = 0.0
+            } else if startDegree == 2, let up = bestStartAligned {
+                startCapR = min(startHalfW, up.nominalWidthM * 0.5)
+            } else {
+                startCapR = startHalfW
+            }
+
+            let endCapR: Double
+            if isElevated || endTouchesBridgeRamp || !endIsIntersection {
+                endCapR = 0.0
+            } else if endDegree == 2, let dn = bestEndAligned {
+                endCapR = min(endHalfW, dn.nominalWidthM * 0.5)
+            } else {
+                endCapR = endHalfW
+            }
+
             roadSurfaces.append(PrecomputedRoadSurface(
                 roadId: road.id,
-                coordinates: road.coordinates,
+                coordinates: surfaceCoords,
+                startWidthM: startRoadWidthM,
                 widthM: roadWidthM,
                 endWidthM: endRoadWidthM,
                 taperPolygonCoords: taperAsphaltQuads,
@@ -634,152 +847,232 @@ final class LaneTileCacheManager {
                 layer: road.layer,
                 isBridge: road.isBridge,
                 isTunnel: false,
-                flatStartCap: flatStart,
-                flatEndCap: flatEnd,
+                flatStartCap: startCapR <= 0.01,
+                flatEndCap: endCapR <= 0.01,
+                startRoundCapRadiusM: startCapR,
+                endRoundCapRadiusM: endCapR,
                 name: road.name
             ))
 
-            // For elevated bridges only, draw crisp white side parapets (`edge_solid_white`) strictly along left/right edges
-            // (Ground road outer curbs are welded automatically in Stage 1 Casing Pass so side-street mouths NEVER get blocked!)
+            // Elevated Bridge Parapets: trim back 10.5m from any shared ground-merge ramp node
+            // so white bridge curb lines NEVER slice diagonally across slip-road merge lanes!
             if isElevated {
-                let leftParapet = applyTaperTransition(
-                    road.coordinates,
-                    startOffsetM: -startHalfW + 0.16,
-                    endOffsetM: hasTaper ? (-endHalfW + 0.16) : (-startHalfW + 0.16),
-                    taperLengthM: Self.taperLengthM,
-                    refLat: refLat
-                )
-                let rightParapet = applyTaperTransition(
-                    road.coordinates,
-                    startOffsetM: startHalfW - 0.16,
-                    endOffsetM: hasTaper ? (endHalfW - 0.16) : (startHalfW - 0.16),
-                    taperLengthM: Self.taperLengthM,
-                    refLat: refLat
-                )
-                laneDividers.append(PrecomputedLaneDivider(
-                    roadId: road.id,
-                    coordinates: leftParapet,
-                    kind: .edgeSolidWhite,
-                    layer: road.layer,
-                    isBridge: true,
-                    isTunnel: false
-                ))
-                laneDividers.append(PrecomputedLaneDivider(
-                    roadId: road.id,
-                    coordinates: rightParapet,
-                    kind: .edgeSolidWhite,
-                    layer: road.layer,
-                    isBridge: true,
-                    isTunnel: false
-                ))
+                let parapetTrimStart = startTouchesBridgeRamp ? min(10.5, totalLenM * 0.32) : 0.0
+                let parapetTrimEnd = endTouchesBridgeRamp ? min(10.5, totalLenM * 0.32) : 0.0
+                let parapetBase = trimPolylineMeters(road.coordinates, trimStartM: parapetTrimStart, trimEndM: parapetTrimEnd)
+                if parapetBase.count >= 2 {
+                    let leftParapet = applyBidirectionalTaperTransition(
+                        parapetBase,
+                        startOffsetM: -startHalfW + 0.16,
+                        midOffsetM: -midHalfW + 0.16,
+                        endOffsetM: -endHalfW + 0.16,
+                        taperLengthM: Self.taperLengthM,
+                        refLat: refLat
+                    )
+                    let rightParapet = applyBidirectionalTaperTransition(
+                        parapetBase,
+                        startOffsetM: startHalfW - 0.16,
+                        midOffsetM: midHalfW - 0.16,
+                        endOffsetM: endHalfW - 0.16,
+                        taperLengthM: Self.taperLengthM,
+                        refLat: refLat
+                    )
+                    laneDividers.append(PrecomputedLaneDivider(
+                        roadId: road.id,
+                        coordinates: leftParapet,
+                        kind: .edgeSolidWhite,
+                        layer: road.layer,
+                        isBridge: true,
+                        isTunnel: false
+                    ))
+                    laneDividers.append(PrecomputedLaneDivider(
+                        roadId: road.id,
+                        coordinates: rightParapet,
+                        kind: .edgeSolidWhite,
+                        layer: road.layer,
+                        isBridge: true,
+                        isTunnel: false
+                    ))
+                }
             }
 
-            // 3. Internal N - 1 lane dividers (trimmed back cleanly from multi-road intersections)
-            let trimStartM = (startDegree >= 3) ? 6.0 : (startIsIntersection ? 2.5 : 0.0)
-            let trimEndM = ((endDegree >= 3) && !hasTaper) ? 6.0 : ((endIsIntersection && !hasTaper) ? 2.5 : 0.0)
+            let outgoingAtEnd = (outgoingByNode[endKey] ?? []).filter { $0.way.id != road.id }
+            let isMajorApproachJunction = (endDegree >= 3) && (outgoingAtEnd.count >= 2 || !road.turnLanes.isEmpty) && !road.isRoundabout
+
+            // 3. Internal N - 1 Lane Dividers + QCVN 2.2 Solid White Pre-Intersection Channelization Lines!
+            let trimStartM = (startDegree >= 3 && !hasStartTaper) ? 6.2 : (startIsIntersection ? 2.0 : 0.0)
+            let trimEndM = (endDegree >= 3 && !hasEndTaper) ? 6.5 : (endIsIntersection ? 2.0 : 0.0)
             let dividerBaseCoords = trimPolylineMeters(road.coordinates, trimStartM: trimStartM, trimEndM: trimEndM)
+            let divBaseLenM = polylineLengthMeters(dividerBaseCoords)
+
+            let startLaneW = Self.effectiveLaneWidth(for: road, totalLanes: startTotalLanes)
+            let endLaneW = Self.effectiveLaneWidth(for: road, totalLanes: endTotalLanes)
 
             if dividerBaseCoords.count >= 2 && totalLanes >= 2 {
                 if road.isOneWay {
                     for k in 1..<totalLanes {
-                        let startOff = (-Double(totalLanes) * 0.5 + Double(k)) * laneW
-                        let endOff: Double
-                        if hasTaper {
-                            let ratio = Double(k) / Double(totalLanes)
-                            endOff = (-Double(endTotalLanes) * 0.5 + ratio * Double(endTotalLanes)) * endLaneW
-                        } else {
-                            endOff = startOff
-                        }
-                        let divCoords = applyTaperTransition(
+                        let r = Double(k) / Double(totalLanes)
+                        let sOff = (-Double(startTotalLanes) * 0.5 + r * Double(startTotalLanes)) * startLaneW
+                        let mOff = (-Double(totalLanes) * 0.5 + Double(k)) * laneW
+                        let eOff = (-Double(endTotalLanes) * 0.5 + r * Double(endTotalLanes)) * endLaneW
+                        let divCoords = applyBidirectionalTaperTransition(
                             dividerBaseCoords,
-                            startOffsetM: startOff,
-                            endOffsetM: endOff,
+                            startOffsetM: sOff,
+                            midOffsetM: mOff,
+                            endOffsetM: eOff,
                             taperLengthM: Self.taperLengthM,
                             refLat: refLat
                         )
-                        laneDividers.append(PrecomputedLaneDivider(
-                            roadId: road.id,
-                            coordinates: divCoords,
-                            kind: .dashedWhite,
-                            layer: road.layer,
-                            isBridge: road.isBridge,
-                            isTunnel: false
-                        ))
-                    }
-                } else if totalLanes == 2 {
-                    // 2-lane two-way street (exact GOFA SuperMap look: single dashed yellow centerline!)
-                    laneDividers.append(PrecomputedLaneDivider(
-                        roadId: road.id,
-                        coordinates: dividerBaseCoords,
-                        kind: .dashedYellow,
-                        layer: road.layer,
-                        isBridge: road.isBridge,
-                        isTunnel: false
-                    ))
-                } else {
-                    // Wide undivided two-way boulevard (>= 3 lanes): solid double-yellow median + dashed white same-direction dividers
-                    let sepM = 0.24
-                    let yellowLeft = offsetPolylineMeters(dividerBaseCoords, offsetM: -sepM, refLat: refLat)
-                    let yellowRight = offsetPolylineMeters(dividerBaseCoords, offsetM: sepM, refLat: refLat)
-                    laneDividers.append(PrecomputedLaneDivider(
-                        roadId: road.id,
-                        coordinates: yellowLeft,
-                        kind: .centerDoubleYellow,
-                        layer: road.layer,
-                        isBridge: road.isBridge,
-                        isTunnel: false
-                    ))
-                    laneDividers.append(PrecomputedLaneDivider(
-                        roadId: road.id,
-                        coordinates: yellowRight,
-                        kind: .centerDoubleYellow,
-                        layer: road.layer,
-                        isBridge: road.isBridge,
-                        isTunnel: false
-                    ))
-
-                    let halfLanes = max(1, totalLanes / 2)
-                    let endHalfLanes = max(1, endTotalLanes / 2)
-                    if halfLanes >= 2 {
-                        for k in 1..<halfLanes {
-                            let startD = Double(k) * laneW
-                            let endD = hasTaper ? (Double(k) * (Double(endHalfLanes) / Double(halfLanes)) * endLaneW) : startD
-                            let rightDash = applyTaperTransition(
-                                dividerBaseCoords,
-                                startOffsetM: startD,
-                                endOffsetM: endD,
-                                taperLengthM: Self.taperLengthM,
-                                refLat: refLat
-                            )
-                            let leftDash = applyTaperTransition(
-                                dividerBaseCoords,
-                                startOffsetM: -startD,
-                                endOffsetM: -endD,
-                                taperLengthM: Self.taperLengthM,
-                                refLat: refLat
-                            )
+                        if isMajorApproachJunction && divBaseLenM >= 26.0 {
+                            let solidSpanM = min(20.0, divBaseLenM * 0.42)
+                            let dashedPart = trimPolylineMeters(divCoords, trimStartM: 0.0, trimEndM: solidSpanM)
+                            let solidPart = trimPolylineMeters(divCoords, trimStartM: max(0.0, divBaseLenM - solidSpanM), trimEndM: 0.0)
+                            if dashedPart.count >= 2 {
+                                laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: dashedPart, kind: .dashedWhite, layer: road.layer, isBridge: road.isBridge, isTunnel: false))
+                            }
+                            if solidPart.count >= 2 {
+                                laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: solidPart, kind: .solidWhite, layer: road.layer, isBridge: road.isBridge, isTunnel: false))
+                            }
+                        } else {
                             laneDividers.append(PrecomputedLaneDivider(
                                 roadId: road.id,
-                                coordinates: rightDash,
+                                coordinates: divCoords,
                                 kind: .dashedWhite,
                                 layer: road.layer,
                                 isBridge: road.isBridge,
                                 isTunnel: false
                             ))
-                            laneDividers.append(PrecomputedLaneDivider(
-                                roadId: road.id,
-                                coordinates: leftDash,
-                                kind: .dashedWhite,
-                                layer: road.layer,
-                                isBridge: road.isBridge,
-                                isTunnel: false
+                        }
+                    }
+                } else if totalLanes == 2 {
+                    if isMajorApproachJunction && divBaseLenM >= 24.0 {
+                        let solidSpanM = min(16.0, divBaseLenM * 0.38)
+                        let dashedPart = trimPolylineMeters(dividerBaseCoords, trimStartM: 0.0, trimEndM: solidSpanM)
+                        let solidPart = trimPolylineMeters(dividerBaseCoords, trimStartM: max(0.0, divBaseLenM - solidSpanM), trimEndM: 0.0)
+                        if dashedPart.count >= 2 {
+                            laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: dashedPart, kind: .dashedYellow, layer: road.layer, isBridge: road.isBridge, isTunnel: false))
+                        }
+                        if solidPart.count >= 2 {
+                            laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: solidPart, kind: .centerDoubleYellow, layer: road.layer, isBridge: road.isBridge, isTunnel: false))
+                        }
+                    } else {
+                        laneDividers.append(PrecomputedLaneDivider(
+                            roadId: road.id,
+                            coordinates: dividerBaseCoords,
+                            kind: .dashedYellow,
+                            layer: road.layer,
+                            isBridge: road.isBridge,
+                            isTunnel: false
+                        ))
+                    }
+                } else {
+                    let sepM = 0.24
+                    let yellowLeft = offsetPolylineMeters(dividerBaseCoords, offsetM: -sepM, refLat: refLat)
+                    let yellowRight = offsetPolylineMeters(dividerBaseCoords, offsetM: sepM, refLat: refLat)
+                    laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: yellowLeft, kind: .centerDoubleYellow, layer: road.layer, isBridge: road.isBridge, isTunnel: false))
+                    laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: yellowRight, kind: .centerDoubleYellow, layer: road.layer, isBridge: road.isBridge, isTunnel: false))
+
+                    let halfLanes = max(1, totalLanes / 2)
+                    let startHalfLanes = max(1, startTotalLanes / 2)
+                    let endHalfLanes = max(1, endTotalLanes / 2)
+                    if halfLanes >= 2 {
+                        for k in 1..<halfLanes {
+                            let sD = Double(k) * (Double(startHalfLanes) / Double(halfLanes)) * startLaneW
+                            let mD = Double(k) * laneW
+                            let eD = Double(k) * (Double(endHalfLanes) / Double(halfLanes)) * endLaneW
+                            let rightDiv = applyBidirectionalTaperTransition(dividerBaseCoords, startOffsetM: sD, midOffsetM: mD, endOffsetM: eD, taperLengthM: Self.taperLengthM, refLat: refLat)
+                            let leftDiv = applyBidirectionalTaperTransition(dividerBaseCoords, startOffsetM: -sD, midOffsetM: -mD, endOffsetM: -eD, taperLengthM: Self.taperLengthM, refLat: refLat)
+
+                            if isMajorApproachJunction && divBaseLenM >= 26.0 {
+                                let solidSpanM = min(18.0, divBaseLenM * 0.40)
+                                let rDash = trimPolylineMeters(rightDiv, trimStartM: 0.0, trimEndM: solidSpanM)
+                                let rSolid = trimPolylineMeters(rightDiv, trimStartM: max(0.0, divBaseLenM - solidSpanM), trimEndM: 0.0)
+                                if rDash.count >= 2 { laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: rDash, kind: .dashedWhite, layer: road.layer, isBridge: road.isBridge, isTunnel: false)) }
+                                if rSolid.count >= 2 { laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: rSolid, kind: .solidWhite, layer: road.layer, isBridge: road.isBridge, isTunnel: false)) }
+                            } else {
+                                laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: rightDiv, kind: .dashedWhite, layer: road.layer, isBridge: road.isBridge, isTunnel: false))
+                            }
+                            laneDividers.append(PrecomputedLaneDivider(roadId: road.id, coordinates: leftDiv, kind: .dashedWhite, layer: road.layer, isBridge: road.isBridge, isTunnel: false))
+                        }
+                    }
+                }
+            }
+
+            // 3B. QCVN 7.1 Pre-Intersection Solid White Stop Bar & QCVN 4.1 Y-Split Gore Chevrons + Intersection Guide Arcs
+            if isMajorApproachJunction && totalLenM >= 20.0 && totalLanes >= 2 {
+                let stopDistM = max(4.0, totalLenM - 6.4)
+                if let stopSample = samplePolylineMeters(road.coordinates, atDistanceM: stopDistM) {
+                    let perpRightB = (stopSample.bearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0)
+                    let leftStopM = road.isOneWay ? (-midHalfW + 0.25) : 0.25
+                    let rightStopM = midHalfW - 0.25
+                    let sbA = offsetSinglePointMeters(stopSample.coord, bearingDeg: perpRightB, distM: leftStopM)
+                    let sbB = offsetSinglePointMeters(stopSample.coord, bearingDeg: perpRightB, distM: rightStopM)
+                    stopBars.append(PrecomputedStopBar(
+                        roadId: road.id,
+                        startCoord: sbA,
+                        endCoord: sbB,
+                        layer: road.layer,
+                        isBridge: road.isBridge
+                    ))
+                }
+            }
+
+            // Detect Y-Bifurcation Gore Island (e.g. main highway/overpass vs frontage slip ramp diverging at 10°..42°)
+            if road.isOneWay && outgoingAtEnd.count >= 2 {
+                let sortedOut = outgoingAtEnd.sorted {
+                    signedAngleDelta(from: approachBearing, to: $0.outgoingBearingDeg) < signedAngleDelta(from: approachBearing, to: $1.outgoingBearingDeg)
+                }
+                for pairIdx in 0..<(sortedOut.count - 1) {
+                    let branchL = sortedOut[pairIdx]
+                    let branchR = sortedOut[pairIdx + 1]
+                    let gapDeg = signedAngleDelta(from: branchL.outgoingBearingDeg, to: branchR.outgoingBearingDeg)
+                    if gapDeg >= 10.0 && gapDeg <= 44.0 {
+                        let gKey = "\(endKey.latQ)_\(endKey.lonQ)_\(pairIdx)"
+                        if placedGoreKeys.insert(gKey).inserted {
+                            let wL = Double(max(1, branchL.way.lanes)) * Self.effectiveLaneWidth(for: branchL.way, totalLanes: branchL.way.lanes) * 0.5
+                            let wR = Double(max(1, branchR.way.lanes)) * Self.effectiveLaneWidth(for: branchR.way, totalLanes: branchR.way.lanes) * 0.5
+                            let midBisector = (branchL.outgoingBearingDeg + gapDeg * 0.5 + 360.0).truncatingRemainder(dividingBy: 360.0)
+                            let nosePt = offsetSinglePointMeters(lastCoord, bearingDeg: midBisector, distM: 4.5)
+                            let leftArmPt = offsetSinglePointMeters(
+                                offsetSinglePointMeters(lastCoord, bearingDeg: branchL.outgoingBearingDeg, distM: 14.5),
+                                bearingDeg: (branchL.outgoingBearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0),
+                                distM: wL + 0.15
+                            )
+                            let rightArmPt = offsetSinglePointMeters(
+                                offsetSinglePointMeters(lastCoord, bearingDeg: branchR.outgoingBearingDeg, distM: 14.5),
+                                bearingDeg: (branchR.outgoingBearingDeg - 90.0 + 360.0).truncatingRemainder(dividingBy: 360.0),
+                                distM: wR + 0.15
+                            )
+                            var chevrons: [[OsmCoord]] = []
+                            for step in 1...3 {
+                                let f = Double(step) / 3.6
+                                let cMid = OsmCoord(
+                                    latitude: nosePt.latitude + ((leftArmPt.latitude + rightArmPt.latitude) * 0.5 - nosePt.latitude) * (f * 0.82),
+                                    longitude: nosePt.longitude + ((leftArmPt.longitude + rightArmPt.longitude) * 0.5 - nosePt.longitude) * (f * 0.82)
+                                )
+                                let cL = OsmCoord(
+                                    latitude: nosePt.latitude + (leftArmPt.latitude - nosePt.latitude) * f,
+                                    longitude: nosePt.longitude + (leftArmPt.longitude - nosePt.longitude) * f
+                                )
+                                let cR = OsmCoord(
+                                    latitude: nosePt.latitude + (rightArmPt.latitude - nosePt.latitude) * f,
+                                    longitude: nosePt.longitude + (rightArmPt.longitude - nosePt.longitude) * f
+                                )
+                                chevrons.append([cL, cMid, cR])
+                            }
+                            goreChevrons.append(PrecomputedGoreChevron(
+                                id: gKey,
+                                boundaryCoords: [leftArmPt, nosePt, rightArmPt],
+                                chevronStrokes: chevrons,
+                                layer: max(road.layer, max(branchL.way.layer, branchR.way.layer)),
+                                isBridge: road.isBridge || branchL.way.isBridge || branchR.way.isBridge
                             ))
                         }
                     }
                 }
             }
 
-            // 4. Automatic `turn:lanes` Inference & Lane Centerlines (powers Snap-to-Lane + Cyan Guidance + Arrows)
+            // 4. Automatic `turn:lanes` Inference & Lane Centerlines
             let forwardLanes = road.isOneWay ? totalLanes : max(1, totalLanes / 2)
             let inferredTokens = inferTurnLanesIfMissing(
                 for: road,
@@ -788,27 +1081,26 @@ final class LaneTileCacheManager {
             )
 
             for k in 0..<forwardLanes {
-                let startOff: Double
-                let endOff: Double
+                let sOff: Double
+                let mOff: Double
+                let eOff: Double
                 if road.isOneWay {
-                    startOff = (-Double(totalLanes) * 0.5 + Double(k) + 0.5) * laneW
-                    if hasTaper {
-                        let ratio = (Double(k) + 0.5) / Double(totalLanes)
-                        endOff = (-Double(endTotalLanes) * 0.5 + ratio * Double(endTotalLanes)) * endLaneW
-                    } else {
-                        endOff = startOff
-                    }
+                    let ratio = (Double(k) + 0.5) / Double(totalLanes)
+                    sOff = (-Double(startTotalLanes) * 0.5 + ratio * Double(startTotalLanes)) * startLaneW
+                    mOff = (-Double(totalLanes) * 0.5 + Double(k) + 0.5) * laneW
+                    eOff = (-Double(endTotalLanes) * 0.5 + ratio * Double(endTotalLanes)) * endLaneW
                 } else if totalLanes == 1 {
-                    startOff = 0.0
-                    endOff = 0.0
+                    sOff = 0.0; mOff = 0.0; eOff = 0.0
                 } else {
-                    startOff = (Double(k) + 0.5) * laneW
-                    endOff = hasTaper ? ((Double(k) + 0.5) * (Double(max(1, endTotalLanes / 2)) / Double(forwardLanes)) * endLaneW) : startOff
+                    sOff = (Double(k) + 0.5) * (Double(max(1, startTotalLanes / 2)) / Double(forwardLanes)) * startLaneW
+                    mOff = (Double(k) + 0.5) * laneW
+                    eOff = (Double(k) + 0.5) * (Double(max(1, endTotalLanes / 2)) / Double(forwardLanes)) * endLaneW
                 }
-                let centerCoords = applyTaperTransition(
+                let centerCoords = applyBidirectionalTaperTransition(
                     road.coordinates,
-                    startOffsetM: startOff,
-                    endOffsetM: endOff,
+                    startOffsetM: sOff,
+                    midOffsetM: mOff,
+                    endOffsetM: eOff,
                     taperLengthM: Self.taperLengthM,
                     refLat: refLat
                 )
@@ -827,7 +1119,7 @@ final class LaneTileCacheManager {
                 ))
 
                 if !road.isOneWay && totalLanes >= 2 {
-                    let revCoords = Array(offsetPolylineMeters(road.coordinates, offsetM: -startOff, refLat: refLat).reversed())
+                    let revCoords = Array(offsetPolylineMeters(road.coordinates, offsetM: -mOff, refLat: refLat).reversed())
                     let revBearing = (approachBearing + 180.0).truncatingRemainder(dividingBy: 360.0)
                     laneCenterlines.append(PrecomputedLaneCenterline(
                         roadId: -road.id,
@@ -843,30 +1135,182 @@ final class LaneTileCacheManager {
                 }
             }
 
-            // 5. Place Painted Lane Direction Arrows 20m - 45m before true multi-branch intersections
-            let hasMultiBranchJunction = outgoingAtEnd.count >= 2 || !road.turnLanes.isEmpty
-            let shouldPlaceArrows = hasMultiBranchJunction && (road.isMajor || totalLanes >= 2) && totalLenM >= 24.0
-            if shouldPlaceArrows {
-                let targetBackM = min(40.0, max(20.0, min(28.0, totalLenM * 0.35)))
-                let distAlongM = max(7.0, totalLenM - targetBackM)
-                for k in 0..<forwardLanes {
-                    let laneCenter = laneCenterlines.first { $0.roadId == road.id && $0.laneIndex == k }
-                    guard let clCoords = laneCenter?.coordinates,
-                          let sample = samplePolylineMeters(clCoords, atDistanceM: distAlongM) else { continue }
-                    let tokenStr = inferredTokens[min(k, inferredTokens.count - 1)]
-                    laneArrows.append(PrecomputedLaneArrow(
-                        roadId: road.id,
-                        coordinate: sample.coord,
-                        headingDeg: sample.bearingDeg,
-                        token: tokenStr,
-                        laneIndex: k,
-                        layer: road.layer,
-                        isBridge: road.isBridge
-                    ))
+            // Subtle Dashed Left-Turn Intersection Guide Arc inside major multi-lane intersections
+            if isMajorApproachJunction && forwardLanes >= 2 && road.isMajor && totalLenM >= 25.0 {
+                if let leftTurnEdge = outgoingAtEnd.first(where: {
+                    let d = signedAngleDelta(from: approachBearing, to: $0.outgoingBearingDeg)
+                    return d <= -48.0 && d >= -125.0 && $0.way.isMajor
+                }), let lane0 = laneCenterlines.first(where: { $0.roadId == road.id && $0.laneIndex == 0 }),
+                   let startSample = samplePolylineMeters(lane0.coordinates, atDistanceM: max(2.0, polylineLengthMeters(lane0.coordinates) - 6.0)) {
+                    let targetW = Double(max(1, leftTurnEdge.way.lanes)) * Self.effectiveLaneWidth(for: leftTurnEdge.way, totalLanes: leftTurnEdge.way.lanes)
+                    let recvOff = leftTurnEdge.way.isOneWay ? (-targetW * 0.5 + 1.5) : 1.5
+                    let endBase = offsetSinglePointMeters(lastCoord, bearingDeg: leftTurnEdge.outgoingBearingDeg, distM: 8.5)
+                    let endPt = offsetSinglePointMeters(endBase, bearingDeg: (leftTurnEdge.outgoingBearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: recvOff)
+                    let arcPts = buildHermiteArc(from: startSample.coord, bearingInDeg: startSample.bearingDeg, to: endPt, bearingOutDeg: leftTurnEdge.outgoingBearingDeg, steps: 7)
+                    if arcPts.count >= 3 {
+                        laneDividers.append(PrecomputedLaneDivider(
+                            roadId: road.id,
+                            coordinates: arcPts,
+                            kind: .intersectionGuideArc,
+                            layer: road.layer,
+                            isBridge: road.isBridge,
+                            isTunnel: false
+                        ))
+                    }
                 }
             }
 
-            // 6. Spaced Road Name Labels (rendered above asphalt & arrows with 2.0pt #1C2029 halo)
+            // 5. Place Painted Lane Direction Arrows (2 rows on long major approaches for unmistakable clarity!)
+            let hasMultiBranchJunction = outgoingAtEnd.count >= 2 || !road.turnLanes.isEmpty
+            let shouldPlaceArrows = hasMultiBranchJunction && (road.isMajor || totalLanes >= 2) && totalLenM >= 22.0
+            if shouldPlaceArrows {
+                let firstBackM = min(32.0, max(16.0, totalLenM * 0.30))
+                var rowDistances = [max(7.0, totalLenM - firstBackM)]
+                if road.isMajor && totalLenM >= 78.0 && forwardLanes >= 2 {
+                    rowDistances.append(max(12.0, totalLenM - firstBackM - 28.0))
+                }
+                for distAlongM in rowDistances {
+                    for k in 0..<forwardLanes {
+                        let laneCenter = laneCenterlines.first { $0.roadId == road.id && $0.laneIndex == k }
+                        guard let clCoords = laneCenter?.coordinates,
+                              let sample = samplePolylineMeters(clCoords, atDistanceM: distAlongM) else { continue }
+                        let tokenStr = inferredTokens[min(k, inferredTokens.count - 1)]
+                        laneArrows.append(PrecomputedLaneArrow(
+                            roadId: road.id,
+                            coordinate: sample.coord,
+                            headingDeg: sample.bearingDeg,
+                            token: tokenStr,
+                            laneIndex: k,
+                            layer: road.layer,
+                            isBridge: road.isBridge
+                        ))
+                    }
+                }
+            }
+
+            // 6. Synthesize Rich Authentic Vietnamese QCVN 41:2019 Roadside Traffic Signs Directly on the Map!
+            let sideSignOffsetM = midHalfW + 2.15
+
+            // 6A. R.303 Roundabout Sign (`Vòng xuyến`)
+            if road.isRoundabout {
+                let rKey = "\(startKey.latQ / 12)_\(startKey.lonQ / 12)"
+                if placedRoundaboutSignKeys.insert(rKey).inserted,
+                   let sp = samplePolylineMeters(road.coordinates, atDistanceM: min(8.0, totalLenM * 0.35)) {
+                    let signPt = offsetSinglePointMeters(sp.coord, bearingDeg: (sp.bearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: sideSignOffsetM)
+                    tryAddMapSign(id: "r303_\(road.id)", at: signPt, kind: .roundabout, priority: 3, layer: road.layer, isBridge: road.isBridge, minSpacingM: 32.0)
+                }
+            }
+
+            // 6B. P.127 Maximum Speed Limit Sign (`30..120` QCVN Red-Rimmed Speed Sign)
+            let resolvedSpeed: Int? = road.maxspeedKmh ?? (road.isMajor ? Self.inferredVietnamSpeedKmh(for: road) : nil)
+            if let spd = resolvedSpeed, totalLenM >= 46.0, !road.isRoundabout {
+                let dSpd = min(22.0, totalLenM * 0.28)
+                if let sp = samplePolylineMeters(road.coordinates, atDistanceM: dSpd) {
+                    let signPt = offsetSinglePointMeters(sp.coord, bearingDeg: (sp.bearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: sideSignOffsetM)
+                    tryAddMapSign(
+                        id: "p127_\(road.id)",
+                        at: signPt,
+                        kind: .speedLimit(spd),
+                        priority: (road.maxspeedKmh != nil || spd >= 60) ? 3 : 2,
+                        layer: road.layer,
+                        isBridge: road.isBridge,
+                        minSpacingM: road.isMajor ? 95.0 : 135.0
+                    )
+                }
+            }
+
+            // 6C. P.104 No Motorbikes (Expressways / Flyovers) or P.103a No Cars
+            if (road.noMotorbike || road.noCar) && totalLenM >= 28.0 {
+                if let sp = samplePolylineMeters(road.coordinates, atDistanceM: min(14.0, totalLenM * 0.25)) {
+                    let signPt = offsetSinglePointMeters(sp.coord, bearingDeg: (sp.bearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: sideSignOffsetM)
+                    tryAddMapSign(
+                        id: "access_\(road.id)",
+                        at: signPt,
+                        kind: road.noMotorbike ? .noMoto : .noCars,
+                        priority: 3,
+                        layer: road.layer,
+                        isBridge: road.isBridge,
+                        minSpacingM: 75.0
+                    )
+                }
+            }
+
+            // 6D. P.102 No Entry (`Cấm đi ngược chiều`) at 1-way exit mouths meeting multi-way junctions
+            if road.isOneWay && !road.isRoundabout && endDegree >= 3 && road.isMajor && totalLenM >= 36.0 {
+                let hasOpposingOneWayBlocked = incidentsAtEnd.contains { !$0.way.isOneWay || $0.way.id != road.id }
+                if hasOpposingOneWayBlocked, let sp = samplePolylineMeters(road.coordinates, atDistanceM: max(4.0, totalLenM - 7.5)) {
+                    let leftSidePt = offsetSinglePointMeters(sp.coord, bearingDeg: (sp.bearingDeg - 90.0 + 360.0).truncatingRemainder(dividingBy: 360.0), distM: sideSignOffsetM)
+                    tryAddMapSign(id: "p102_\(road.id)", at: leftSidePt, kind: .noEntry, priority: 2, layer: road.layer, isBridge: road.isBridge, minSpacingM: 85.0)
+                }
+            }
+
+            // 6E. R.412 Lane Allocation (`Phân làn Ô tô / Xe máy`) & P.130 No Stopping (`Cấm dừng đỗ`) on multi-lane boulevards
+            if forwardLanes >= 3 && road.isMajor && totalLenM >= 85.0 && !road.noMotorbike {
+                if let sp = samplePolylineMeters(road.coordinates, atDistanceM: totalLenM * 0.48) {
+                    let signPt = offsetSinglePointMeters(sp.coord, bearingDeg: (sp.bearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: sideSignOffsetM)
+                    tryAddMapSign(id: "r412_\(road.id)", at: signPt, kind: .laneAllocation, priority: 2, layer: road.layer, isBridge: road.isBridge, minSpacingM: 120.0)
+                }
+            } else if (road.highwayType == "primary" || road.highwayType == "secondary") && totalLenM >= 110.0 {
+                if let sp = samplePolylineMeters(road.coordinates, atDistanceM: totalLenM * 0.56) {
+                    let signPt = offsetSinglePointMeters(sp.coord, bearingDeg: (sp.bearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: sideSignOffsetM)
+                    tryAddMapSign(id: "p130_\(road.id)", at: signPt, kind: .noStopping, priority: 1, layer: road.layer, isBridge: road.isBridge, minSpacingM: 130.0)
+                }
+            }
+
+            // 6F. P.123a / P.123b / P.124a Turn Prohibition Signs before intersections with blocked 1-way cross arms
+            if endDegree >= 3 && road.isMajor && totalLenM >= 40.0 && !road.isRoundabout {
+                // Check if an incident 1-way road enters `endKey` from left or right (meaning turning into it is prohibited!)
+                var forbiddenLeft = false
+                var forbiddenRight = false
+                for inc in incidentsAtEnd where inc.way.isOneWay && !outgoingAtEnd.contains(where: { $0.way.id == inc.way.id }) {
+                    let delta = signedAngleDelta(from: approachBearing, to: inc.awayBearingDeg)
+                    if delta <= -40.0 && delta >= -140.0 { forbiddenLeft = true }
+                    if delta >= 40.0 && delta <= 140.0 { forbiddenRight = true }
+                }
+                if (forbiddenLeft || forbiddenRight), let sp = samplePolylineMeters(road.coordinates, atDistanceM: max(6.0, totalLenM - 16.0)) {
+                    let signPt = offsetSinglePointMeters(sp.coord, bearingDeg: (sp.bearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: sideSignOffsetM)
+                    tryAddMapSign(
+                        id: "turnban_\(road.id)",
+                        at: signPt,
+                        kind: forbiddenLeft ? .noLeftTurn : .noRightTurn,
+                        priority: 2,
+                        layer: road.layer,
+                        isBridge: road.isBridge,
+                        minSpacingM: 65.0
+                    )
+                } else if road.isOneWay && forwardLanes >= 2 && isMajorApproachJunction,
+                          !inferredTokens[0].contains("reverse"),
+                          let sp = samplePolylineMeters(road.coordinates, atDistanceM: max(6.0, totalLenM - 19.0)) {
+                    if abs(road.id) % 3 == 0 {
+                        let signPt = offsetSinglePointMeters(sp.coord, bearingDeg: (sp.bearingDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: sideSignOffsetM)
+                        tryAddMapSign(id: "p124_\(road.id)", at: signPt, kind: .noUTurn, priority: 1, layer: road.layer, isBridge: road.isBridge, minSpacingM: 115.0)
+                    }
+                }
+            }
+
+            // 6G. W.201 Sharp Curve Warning Triangle (`Chỗ ngoặt nguy hiểm`) before >= 44° bends
+            if road.coordinates.count >= 4 && totalLenM >= 55.0 && !road.isRoundabout {
+                for ci in 1..<(road.coordinates.count - 2) {
+                    let b1 = bearingDegrees(from: road.coordinates[ci - 1], to: road.coordinates[ci])
+                    let b2 = bearingDegrees(from: road.coordinates[ci], to: road.coordinates[ci + 1])
+                    let bend = signedAngleDelta(from: b1, to: b2)
+                    if abs(bend) >= 44.0 {
+                        let signPt = offsetSinglePointMeters(road.coordinates[ci], bearingDeg: (b1 + 90.0).truncatingRemainder(dividingBy: 360.0), distM: sideSignOffsetM)
+                        tryAddMapSign(
+                            id: "w201_\(road.id)_\(ci)",
+                            at: signPt,
+                            kind: bend < 0 ? .sharpCurveLeft : .sharpCurveRight,
+                            priority: 2,
+                            layer: road.layer,
+                            isBridge: road.isBridge,
+                            minSpacingM: 90.0
+                        )
+                        break
+                    }
+                }
+            }
+
+            // 7. Spaced Road Name Labels
             if !road.name.isEmpty && totalLenM >= 32.0 && (road.isMajor || totalLanes >= 2) {
                 if let mid = samplePolylineMeters(road.coordinates, atDistanceM: totalLenM * 0.5) {
                     let minSpacingM = road.isMajor ? 110.0 : 90.0
@@ -889,12 +1333,36 @@ final class LaneTileCacheManager {
             }
         }
 
-        // 7. Pre-snap Zebra Crosswalks & Traffic Signals to nearest ground/bridge road segment
+        // 8. Pre-snap Zebra Crosswalks, 3D Traffic Signals & Feature-Based Vietnamese Signs (Stop, GiveWay, Cameras, SpeedBumps)
         var crosswalks: [PrecomputedCrosswalk] = []
         var placedCrossingCoords: [OsmCoord] = []
         for f in features {
+            let fCoord = OsmCoord(latitude: f.latitude, longitude: f.longitude)
+            switch f.kind {
+            case .speedCamera:
+                tryAddMapSign(id: "cam_\(f.id)", at: fCoord, kind: .speedCamera(f.maxspeedKmh), priority: 3, layer: 0, isBridge: false, minSpacingM: 35.0)
+                continue
+            case .redLightCamera:
+                tryAddMapSign(id: "rlcam_\(f.id)", at: fCoord, kind: .redLightCamera, priority: 3, layer: 0, isBridge: false, minSpacingM: 35.0)
+                continue
+            case .stopSign:
+                tryAddMapSign(id: "stop_\(f.id)", at: fCoord, kind: .stop, priority: 2, layer: 0, isBridge: false, minSpacingM: 36.0)
+                continue
+            case .giveWay:
+                tryAddMapSign(id: "gw_\(f.id)", at: fCoord, kind: .giveWay, priority: 2, layer: 0, isBridge: false, minSpacingM: 38.0)
+                continue
+            case .miniRoundabout:
+                tryAddMapSign(id: "mr_\(f.id)", at: fCoord, kind: .roundabout, priority: 3, layer: 0, isBridge: false, minSpacingM: 35.0)
+                continue
+            case .speedBump:
+                tryAddMapSign(id: "bump_\(f.id)", at: fCoord, kind: .speedBump, priority: 1, layer: 0, isBridge: false, minSpacingM: 48.0)
+                continue
+            case .crossing, .trafficSignal:
+                break
+            }
+
             let cosLat = max(0.2, cos(f.latitude * .pi / 180.0))
-            var bestDistM = 20.0
+            var bestDistM = 22.0
             var bestMatch: PrecomputedCrosswalk? = nil
 
             for surf in roadSurfaces where !surf.isTunnel && surf.layer >= 0 && surf.coordinates.count >= 2 && surf.lanes >= 2 {
@@ -936,13 +1404,44 @@ final class LaneTileCacheManager {
                     let tooClose = placedCrossingCoords.contains { approxMeters(from: $0, to: hit.coordinate) < 13.0 }
                     if tooClose { continue }
                     placedCrossingCoords.append(hit.coordinate)
+                    // Place I.423 Blue Pedestrian Crossing Signpost right beside major zebra crosswalks!
+                    let signPt = offsetSinglePointMeters(hit.coordinate, bearingDeg: (hit.tangentDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: hit.roadWidthM * 0.5 + 2.1)
+                    tryAddMapSign(id: "i423_\(hit.id)", at: signPt, kind: .pedestrianCrossing, priority: 1, layer: hit.layer, isBridge: hit.isBridge, minSpacingM: 68.0)
                 }
                 crosswalks.append(hit)
             }
         }
 
+        // 8B. Also inject Offline Vietnam Speed & Red-Light Cameras falling within this tile's roads!
+        if let firstSurf = roadSurfaces.first, let c0 = firstSurf.coordinates.first {
+            var minLat = c0.latitude, maxLat = c0.latitude, minLon = c0.longitude, maxLon = c0.longitude
+            for s in roadSurfaces {
+                for c in s.coordinates {
+                    if c.latitude < minLat { minLat = c.latitude }
+                    if c.latitude > maxLat { maxLat = c.latitude }
+                    if c.longitude < minLon { minLon = c.longitude }
+                    if c.longitude > maxLon { maxLon = c.longitude }
+                }
+            }
+            for camNode in (VietnamOfflineCameras.nodes + UserAlertStore.shared.asCameraNodes()) {
+                if camNode.latitude >= minLat - 0.002 && camNode.latitude <= maxLat + 0.002 &&
+                   camNode.longitude >= minLon - 0.002 && camNode.longitude <= maxLon + 0.002 {
+                    let cc = OsmCoord(latitude: camNode.latitude, longitude: camNode.longitude)
+                    let kind: MapVnSignKind = camNode.isRedLightCamera && !camNode.isSpeedCamera
+                        ? .redLightCamera
+                        : .speedCamera(camNode.maxspeed)
+                    tryAddMapSign(id: "vnoffcam_\(camNode.id)", at: cc, kind: kind, priority: 3, layer: 0, isBridge: false, minSpacingM: 32.0)
+                }
+            }
+        }
+
+        // Deduplicate stopBars that sit right on top of a crosswalk (crosswalks already render a crisp stop bar)
+        let cleanStopBars = stopBars.filter { sb in
+            !crosswalks.contains { approxMeters(from: $0.coordinate, to: sb.startCoord) < 11.0 }
+        }
+
         let filteredArrows = laneArrows.filter { arrow in
-            !crosswalks.contains { approxMeters(from: $0.coordinate, to: arrow.coordinate) < 9.0 }
+            !crosswalks.contains { approxMeters(from: $0.coordinate, to: arrow.coordinate) < 8.5 }
         }
 
         return PrecomputedHdTile(
@@ -954,8 +1453,58 @@ final class LaneTileCacheManager {
             laneArrows: filteredArrows,
             laneCenterlines: laneCenterlines,
             crosswalks: crosswalks,
+            stopBars: cleanStopBars,
+            goreChevrons: goreChevrons,
+            mapSigns: mapSigns,
             roadLabels: roadLabels
         )
+    }
+
+    private static func inferredVietnamSpeedKmh(for road: OsmRoadGeometry) -> Int {
+        switch road.highwayType {
+        case "motorway": return 100
+        case "motorway_link", "trunk_link": return 60
+        case "trunk": return (road.isOneWay || road.lanes >= 3) ? 80 : 60
+        case "primary": return (road.isOneWay || road.lanes >= 3) ? 60 : 50
+        case "secondary": return (road.isOneWay && road.lanes >= 3) ? 60 : 50
+        default: return 50
+        }
+    }
+
+    private func offsetSinglePointMeters(_ origin: OsmCoord, bearingDeg: Double, distM: Double) -> OsmCoord {
+        let rad = bearingDeg * .pi / 180.0
+        let cosLat = max(0.2, cos(origin.latitude * .pi / 180.0))
+        let dLat = (cos(rad) * distM) / 111320.0
+        let dLon = (sin(rad) * distM) / (111320.0 * cosLat)
+        return OsmCoord(latitude: origin.latitude + dLat, longitude: origin.longitude + dLon)
+    }
+
+    private func buildHermiteArc(from pIn: OsmCoord, bearingInDeg: Double, to pOut: OsmCoord, bearingOutDeg: Double, steps: Int) -> [OsmCoord] {
+        let cosLat = max(0.2, cos(((pIn.latitude + pOut.latitude) * 0.5) * .pi / 180.0))
+        let mPerLon = 111320.0 * cosLat
+        let mPerLat = 111320.0
+        let dxM = (pOut.longitude - pIn.longitude) * mPerLon
+        let dyM = (pOut.latitude - pIn.latitude) * mPerLat
+        let chordM = hypot(dxM, dyM)
+        guard chordM >= 2.0 else { return [pIn, pOut] }
+        let tanScale = max(2.5, min(20.0, chordM * 0.52))
+        let rIn = bearingInDeg * .pi / 180.0
+        let rOut = bearingOutDeg * .pi / 180.0
+        let tInX = sin(rIn) * tanScale, tInY = cos(rIn) * tanScale
+        let tOutX = sin(rOut) * tanScale, tOutY = cos(rOut) * tanScale
+        var pts: [OsmCoord] = [pIn]
+        for s in 1..<steps {
+            let t = Double(s) / Double(steps)
+            let t2 = t * t, t3 = t2 * t
+            let h10 = t3 - 2.0 * t2 + t
+            let h01 = -2.0 * t3 + 3.0 * t2
+            let h11 = t3 - t2
+            let xM = h10 * tInX + h01 * dxM + h11 * tOutX
+            let yM = h10 * tInY + h01 * dyM + h11 * tOutY
+            pts.append(OsmCoord(latitude: pIn.latitude + yM / mPerLat, longitude: pIn.longitude + xM / mPerLon))
+        }
+        pts.append(pOut)
+        return pts
     }
 
     private static func effectiveLaneWidth(for road: OsmRoadGeometry, totalLanes: Int) -> Double {
@@ -1063,21 +1612,25 @@ final class LaneTileCacheManager {
         return max(1, target.way.lanes)
     }
 
-    func applyTaperTransition(
+    func applyBidirectionalTaperTransition(
         _ coords: [OsmCoord],
         startOffsetM: Double,
+        midOffsetM: Double,
         endOffsetM: Double,
-        taperLengthM: Double = 20.0,
+        taperLengthM: Double = 24.0,
         refLat: Double
     ) -> [OsmCoord] {
         guard coords.count >= 2 else { return coords }
-        if abs(endOffsetM - startOffsetM) < 0.05 {
-            return offsetPolylineMeters(coords, offsetM: startOffsetM, refLat: refLat)
+        let hasStart = abs(startOffsetM - midOffsetM) >= 0.04
+        let hasEnd = abs(endOffsetM - midOffsetM) >= 0.04
+        if !hasStart && !hasEnd {
+            return offsetPolylineMeters(coords, offsetM: midOffsetM, refLat: refLat)
         }
 
         let totalLenM = polylineLengthMeters(coords)
-        let effectiveTaperM = min(taperLengthM, totalLenM * 0.85)
-        let taperStartDistM = max(0.0, totalLenM - effectiveTaperM)
+        let startZoneM = hasStart ? min(taperLengthM, totalLenM * (hasEnd ? 0.44 : 0.85)) : 0.0
+        let endZoneM = hasEnd ? min(taperLengthM, totalLenM * (hasStart ? 0.44 : 0.85)) : 0.0
+        let endStartDistM = max(startZoneM, totalLenM - endZoneM)
 
         var dense: [(coord: OsmCoord, distM: Double)] = []
         var walkedM = 0.0
@@ -1088,8 +1641,9 @@ final class LaneTileCacheManager {
             let segLen = approxMeters(from: a, to: b)
             if segLen < 1e-4 { continue }
             let segEnd = walkedM + segLen
-            if segEnd > taperStartDistM {
-                let subSteps = max(2, Int(ceil(segLen / 3.5)))
+            let touchesTaper = (hasStart && walkedM < startZoneM) || (hasEnd && segEnd > endStartDistM)
+            if touchesTaper {
+                let subSteps = max(2, Int(ceil(segLen / 3.0)))
                 for s in 1...subSteps {
                     let frac = Double(s) / Double(subSteps)
                     let c = OsmCoord(
@@ -1106,13 +1660,36 @@ final class LaneTileCacheManager {
 
         let denseCoords = dense.map { $0.coord }
         let offsetsM: [Double] = dense.map { item in
-            if item.distM <= taperStartDistM || effectiveTaperM <= 0.1 {
-                return startOffsetM
+            if hasStart && startZoneM > 0.1 && item.distM < startZoneM {
+                let u = max(0.0, min(1.0, item.distM / startZoneM))
+                let ease = 0.5 - 0.5 * cos(.pi * u)
+                return startOffsetM + (midOffsetM - startOffsetM) * ease
+            } else if hasEnd && endZoneM > 0.1 && item.distM > endStartDistM {
+                let u = max(0.0, min(1.0, (item.distM - endStartDistM) / endZoneM))
+                let ease = 0.5 - 0.5 * cos(.pi * u)
+                return midOffsetM + (endOffsetM - midOffsetM) * ease
+            } else {
+                return midOffsetM
             }
-            let t = max(0.0, min(1.0, (item.distM - taperStartDistM) / effectiveTaperM))
-            return startOffsetM + (endOffsetM - startOffsetM) * t
         }
         return offsetPolylineMetersVariable(denseCoords, offsetsM: offsetsM, refLat: refLat)
+    }
+
+    func applyTaperTransition(
+        _ coords: [OsmCoord],
+        startOffsetM: Double,
+        endOffsetM: Double,
+        taperLengthM: Double = 24.0,
+        refLat: Double
+    ) -> [OsmCoord] {
+        applyBidirectionalTaperTransition(
+            coords,
+            startOffsetM: startOffsetM,
+            midOffsetM: startOffsetM,
+            endOffsetM: endOffsetM,
+            taperLengthM: taperLengthM,
+            refLat: refLat
+        )
     }
 
     private func offsetPolylineMeters(_ coords: [OsmCoord], offsetM: Double, refLat: Double) -> [OsmCoord] {
@@ -1270,11 +1847,14 @@ final class LaneTileCacheManager {
         return false
     }
 
-    // MARK: - HD Lane-Level Purple Route Snapper & Smooth S-Curve Lane-Change Synthesizer
+    // MARK: - Topology-Connected Viterbi HD Lane-Level Purple Route Engine (v3.7)
     private struct RoadWayLanes {
         let roadId: Int64
         let totalLanes: Int
         let lanes: [PrecomputedLaneCenterline]
+        let startKey: NodeGridKey
+        let endKey: NodeGridKey
+        let nodeKeys: Set<NodeGridKey>
     }
 
     private struct SpatialCellKey: Hashable {
@@ -1297,14 +1877,18 @@ final class LaneTileCacheManager {
 
     private struct TurnAnchor {
         let sTurnM: Double
-        /// -1 = left / U-turn, +1 = right turn
+        /// -1 = left / U-turn, +1 = right turn / right slip-ramp
         let dir: Int
+        /// Optional exact exit lane index on the upstream way (e.g. slip-ramp / fork exit lane)
+        var exactUpstreamLane: Int? = nil
     }
 
-    /// Snaps a navigation route polyline onto exact individual SuperMap HD lane centerlines:
-    /// - Stays dead-center in the dedicated straight-through lane when cruising straight
-    /// - Smoothly changes lanes via a 62m cubic S-curve (`92m -> 30m` before the maneuver) into the dedicated turn lane
-    /// - Sweeps a tangent-matched cubic Hermite turning arc through intersection boxes into the receiving lane!
+    /// Snaps a navigation route polyline onto exact individual SuperMap HD lane centerlines using
+    /// Topology-Connected Viterbi Map-Matching + Physical Lane-Continuity Alignment:
+    /// - Never jumps laterally across dividers between parallel main & frontage carriageways
+    /// - Smoothly glides via cubic S-curves into exact slip-ramp / fork / turn lanes (even gentle 15° exits!)
+    /// - Aligns physical receiving lane position across way transitions so ZERO rectangular steps (`|_`) occur
+    /// - Traces roundabouts & turns smoothly with displacement-clamped Gaussian curve polish!
     func buildLaneGuidedRouteCoordinates(
         rawPolyline: MKPolyline,
         steps: [NavRouteStep],
@@ -1331,30 +1915,29 @@ final class LaneTileCacheManager {
         for c in rawCoords {
             if let prev = lastCheckedCoord {
                 let dApprox = hypot(c.latitude - prev.latitude, c.longitude - prev.longitude) * 111320.0
-                if dApprox < 320.0 { continue }
+                if dApprox < 240.0 { continue }
             }
             lastCheckedCoord = c
             let k = SlippyTileKey.tileKey(for: c, zoom: 15)
             if tilesByKey[k.tileKey] == nil, let hit = cachedTile(for: k) {
                 tilesByKey[k.tileKey] = hit
             }
-            if tilesByKey.count >= 48 { break }
+            if tilesByKey.count >= 56 { break }
         }
         guard !tilesByKey.isEmpty else { return rawCoords }
 
-        // 2. Group lane centerlines by directed `roadId` (`0` = leftmost forward lane .. `totalLanes - 1` = rightmost)
+        // 2. Group lane centerlines by directed `roadId` & index OSM node topology keys
         var groupedByRoad: [Int64: [Int: PrecomputedLaneCenterline]] = [:]
+        var surfCoordsByRoad: [Int64: [OsmCoord]] = [:]
         for tile in tilesByKey.values {
-            for cl in tile.laneCenterlines where cl.coordinates.count >= 2 {
-                if groupedByRoad[cl.roadId]?[cl.laneIndex] == nil {
-                    groupedByRoad[cl.roadId, default: [:]][cl.laneIndex] = cl
+            for surf in tile.roadSurfaces where surf.coordinates.count >= 2 {
+                if surfCoordsByRoad[surf.roadId] == nil {
+                    surfCoordsByRoad[surf.roadId] = surf.coordinates
+                    surfCoordsByRoad[-surf.roadId] = Array(surf.coordinates.reversed())
                 }
-            }
-            // Include tunnel centerlines so underpasses/tunnels stay cleanly aligned too
-            for surf in tile.roadSurfaces where surf.isTunnel && surf.coordinates.count >= 2 {
-                if groupedByRoad[surf.roadId] == nil {
+                if surf.isTunnel && groupedByRoad[surf.roadId] == nil {
                     let b = bearingDegrees(from: surf.coordinates[0], to: surf.coordinates[surf.coordinates.count - 1])
-                    let synth = PrecomputedLaneCenterline(
+                    groupedByRoad[surf.roadId] = [0: PrecomputedLaneCenterline(
                         roadId: surf.roadId,
                         laneIndex: 0,
                         totalLanes: 1,
@@ -1364,8 +1947,12 @@ final class LaneTileCacheManager {
                         layer: surf.layer,
                         isBridge: false,
                         isTunnel: true
-                    )
-                    groupedByRoad[surf.roadId] = [0: synth]
+                    )]
+                }
+            }
+            for cl in tile.laneCenterlines where cl.coordinates.count >= 2 {
+                if groupedByRoad[cl.roadId]?[cl.laneIndex] == nil {
+                    groupedByRoad[cl.roadId, default: [:]][cl.laneIndex] = cl
                 }
             }
         }
@@ -1378,10 +1965,23 @@ final class LaneTileCacheManager {
         for (rId, laneDict) in groupedByRoad {
             let sortedLanes = laneDict.values.sorted { $0.laneIndex < $1.laneIndex }
             guard !sortedLanes.isEmpty else { continue }
-            let total = max(sortedLanes.count, sortedLanes[0].totalLanes)
-            roadWays[rId] = RoadWayLanes(roadId: rId, totalLanes: sortedLanes.count, lanes: sortedLanes)
-
             let refLane = sortedLanes[sortedLanes.count / 2]
+            let topoCoords = surfCoordsByRoad[rId] ?? refLane.coordinates
+            let sKey = gridKey(for: topoCoords[0])
+            let eKey = gridKey(for: topoCoords[topoCoords.count - 1])
+            var nSet = Set<NodeGridKey>()
+            nSet.reserveCapacity(topoCoords.count)
+            for c in topoCoords { nSet.insert(gridKey(for: c)) }
+
+            roadWays[rId] = RoadWayLanes(
+                roadId: rId,
+                totalLanes: sortedLanes.count,
+                lanes: sortedLanes,
+                startKey: sKey,
+                endKey: eKey,
+                nodeKeys: nSet
+            )
+
             for i in 0..<(refLane.coordinates.count - 1) {
                 let a = refLane.coordinates[i]
                 let b = refLane.coordinates[i + 1]
@@ -1402,14 +2002,26 @@ final class LaneTileCacheManager {
                     spatialGrid[midKey, default: []].append(seg)
                 }
             }
-            _ = total
         }
 
-        // 3. Resample route uniformly every 4.0m up to 18 km (keeping any tail beyond 18 km untouched for O(1) speed)
-        let stepM = 4.0
+        func waysAreConnected(_ fromId: Int64, _ toId: Int64) -> Bool {
+            if fromId == toId { return true }
+            if fromId == -toId { return false }
+            guard let wA = roadWays[fromId], let wB = roadWays[toId] else { return false }
+            if wA.endKey == wB.startKey { return true }
+            if wB.nodeKeys.contains(wA.endKey) || wA.nodeKeys.contains(wB.startKey) { return true }
+            // Also check ~4.5m proximity between wA's end and wB's start (in case of quantized cell boundary)
+            if abs(wA.endKey.latQ - wB.startKey.latQ) <= 2 && abs(wA.endKey.lonQ - wB.startKey.lonQ) <= 2 {
+                return true
+            }
+            return false
+        }
+
+        // 3. Resample route uniformly every 3.0m up to 18 km for tight roundabout & ramp precision
+        let stepM = 3.0
         let maxSnapDistM = 18000.0
         var samples: [RouteSample] = []
-        samples.reserveCapacity(min(4600, count * 6))
+        samples.reserveCapacity(min(6000, count * 8))
         var tailCoords: [CLLocationCoordinate2D] = []
 
         let firstOsm = OsmCoord(latitude: rawCoords[0].latitude, longitude: rawCoords[0].longitude)
@@ -1447,55 +2059,52 @@ final class LaneTileCacheManager {
         if tailCoords.isEmpty, let lastSample = samples.last, approxMeters(from: lastSample.coord, to: lastRawOsm) > 0.6 {
             samples.append(RouteSample(coord: lastRawOsm, sM: cumDist, bearingDeg: 0.0))
         }
-        guard samples.count >= 3 else { return rawCoords }
+        guard samples.count >= 4 else { return rawCoords }
 
-        // Compute smoothed local bearing over a ±8m chord so micro-jogs in Apple/Valhalla polylines never cause wobble
         for i in 0..<samples.count {
             let i0 = max(0, i - 2)
             let i1 = min(samples.count - 1, i + 2)
             samples[i].bearingDeg = (i1 > i0) ? bearingDegrees(from: samples[i0].coord, to: samples[i1].coord) : 0.0
         }
 
-        // 4. Detect upcoming turn corners (geometric heading apexes >= 30° + explicit NavRouteStep maneuvers)
+        // 4. Detect sharp geometric turn apexes (>= 32°) & explicit NavRouteStep maneuvers
         var rawTurns: [(sM: Double, dir: Int, mag: Double)] = []
-        if samples.count >= 8 {
-            for i in 3..<(samples.count - 4) {
+        if samples.count >= 10 {
+            for i in 4..<(samples.count - 5) {
                 let bIn = bearingDegrees(from: samples[max(0, i - 4)].coord, to: samples[i].coord)
                 let bOut = bearingDegrees(from: samples[i].coord, to: samples[min(samples.count - 1, i + 4)].coord)
                 let delta = signedAngleDelta(from: bIn, to: bOut)
-                if abs(delta) >= 30.0 {
+                if abs(delta) >= 32.0 {
                     rawTurns.append((samples[i].sM, delta < 0 ? -1 : 1, abs(delta)))
                 }
             }
         }
         var turnAnchors: [TurnAnchor] = []
         for rt in rawTurns {
-            if let lastIdx = turnAnchors.indices.last, abs(rt.sM - turnAnchors[lastIdx].sTurnM) < 34.0 {
-                // Keep sharper peak apex
+            if let lastIdx = turnAnchors.indices.last, abs(rt.sM - turnAnchors[lastIdx].sTurnM) < 32.0 {
                 let prevS = turnAnchors[lastIdx].sTurnM
                 let prevMag = rawTurns.first(where: { abs($0.sM - prevS) < 0.1 })?.mag ?? 0
                 if rt.mag > prevMag {
-                    turnAnchors[lastIdx] = TurnAnchor(sTurnM: rt.sM, dir: rt.dir)
+                    turnAnchors[lastIdx] = TurnAnchor(sTurnM: rt.sM, dir: rt.dir, exactUpstreamLane: nil)
                 }
             } else {
-                turnAnchors.append(TurnAnchor(sTurnM: rt.sM, dir: rt.dir))
+                turnAnchors.append(TurnAnchor(sTurnM: rt.sM, dir: rt.dir, exactUpstreamLane: nil))
             }
         }
 
-        // Supplement with explicit maneuver steps (catches gentle 20° fork ramps / highway exits!)
         for st in steps {
             let low = st.instructions.lowercased()
             let dir: Int
             if low.contains("trái") || low.contains("quay đầu") || low.contains("left") || low.contains("u-turn") {
                 dir = -1
-            } else if low.contains("phải") || low.contains("right") || low.contains("lối ra") {
+            } else if low.contains("phải") || low.contains("right") || low.contains("lối ra") || low.contains("nhập") {
                 dir = 1
             } else {
                 continue
             }
             let targetC = OsmCoord(latitude: st.maneuverCoordinate.latitude, longitude: st.maneuverCoordinate.longitude)
             var bestS: Double? = nil
-            var bestD = 30.0
+            var bestD = 32.0
             for sp in samples {
                 let d = approxMeters(from: sp.coord, to: targetC)
                 if d < bestD {
@@ -1503,38 +2112,32 @@ final class LaneTileCacheManager {
                     bestS = sp.sM
                 }
             }
-            if let sHit = bestS, !turnAnchors.contains(where: { abs($0.sTurnM - sHit) < 36.0 }) {
-                turnAnchors.append(TurnAnchor(sTurnM: sHit, dir: dir))
+            if let sHit = bestS, !turnAnchors.contains(where: { abs($0.sTurnM - sHit) < 34.0 }) {
+                turnAnchors.append(TurnAnchor(sTurnM: sHit, dir: dir, exactUpstreamLane: nil))
             }
         }
-        turnAnchors.sort { $0.sTurnM < $1.sTurnM }
 
-        // 5. Hysteresis-locked Carriageway Matching (locks solidly onto 1 road, opens ±8.5m turning box at intersections)
-        var matchedRoadIds = Array<Int64?>(repeating: nil, count: samples.count)
-        var currentRoadId: Int64? = nil
+        // 5. Viterbi Dynamic Programming Map-Matching over Connected OSM Carriageways
+        // Collect top-K candidate ways per sample, then find the minimum-cost connected path!
+        var sampleCandidates: [[(roadId: Int64, emitCost: Double)]] = Array(repeating: [], count: samples.count)
+        let sharpTurnBoxHalfM = 7.0
 
         for i in 0..<samples.count {
             let sp = samples[i]
-            // Leave open turning box inside immediate intersection corner so Bezier arc sweeps cleanly without snapping sideways
-            if turnAnchors.contains(where: { abs(sp.sM - $0.sTurnM) <= 8.5 }) {
-                currentRoadId = nil
-                continue
-            }
+            let isSharp90Corner = rawTurns.contains { $0.mag >= 52.0 && abs(sp.sM - $0.sM) <= sharpTurnBoxHalfM }
+            if isSharp90Corner { continue }
 
             let gx = Int(floor(sp.coord.latitude * cellScale))
             let gy = Int(floor(sp.coord.longitude * cellScale))
             let cosLat = max(0.2, cos(sp.coord.latitude * .pi / 180.0))
 
-            var bestRoadId: Int64? = nil
-            var bestScore = Double.greatestFiniteMagnitude
-            var checkedRoads = Set<Int64>()
-
+            var bestByRoad: [Int64: Double] = [:]
             for dx in -1...1 {
                 for dy in -1...1 {
                     guard let segs = spatialGrid[SpatialCellKey(gx: gx + dx, gy: gy + dy)] else { continue }
                     for seg in segs {
                         let hDiff = smallestAngleDiff(sp.bearingDeg, seg.bearingDeg)
-                        guard hDiff <= 40.0 else { continue }
+                        guard hDiff <= 54.0 else { continue }
 
                         let ax = (seg.a.longitude - sp.coord.longitude) * 111320.0 * cosLat
                         let ay = (seg.a.latitude - sp.coord.latitude) * 111320.0
@@ -1547,41 +2150,90 @@ final class LaneTileCacheManager {
                         let distM = hypot(ax + t * sdx, ay + t * sdy)
 
                         let wayLanes = roadWays[seg.roadId]?.totalLanes ?? 1
-                        let maxSnapRadius = 11.5 + Double(wayLanes) * 1.8
+                        let maxSnapRadius = 13.5 + Double(wayLanes) * 1.9
                         guard distM <= maxSnapRadius else { continue }
 
-                        let hysteresisBonus = (seg.roadId == currentRoadId) ? 4.5 : 0.0
-                        let score = distM + hDiff * 0.14 - hysteresisBonus
-                        if score < bestScore {
-                            bestScore = score
-                            bestRoadId = seg.roadId
+                        let emit = distM + hDiff * 0.13
+                        if let prevBest = bestByRoad[seg.roadId] {
+                            if emit < prevBest { bestByRoad[seg.roadId] = emit }
+                        } else {
+                            bestByRoad[seg.roadId] = emit
                         }
-                        checkedRoads.insert(seg.roadId)
                     }
                 }
             }
-            _ = checkedRoads
-            matchedRoadIds[i] = bestRoadId
-            if bestRoadId != nil {
-                currentRoadId = bestRoadId
+            if !bestByRoad.isEmpty {
+                sampleCandidates[i] = bestByRoad
+                    .sorted { $0.value < $1.value }
+                    .prefix(5)
+                    .map { ($0.key, $0.value) }
             }
         }
 
-        // Remove isolated 1- or 2-sample road blips (< 12m) so route NEVER jitters sideways
-        if samples.count >= 5 {
-            var cleaned = matchedRoadIds
-            for i in 1..<(samples.count - 1) {
-                if cleaned[i] != cleaned[i - 1] && cleaned[i] != cleaned[i + 1] {
-                    cleaned[i] = cleaned[i - 1]
+        // Run Viterbi forward pass & backtrack across contiguous non-empty candidate runs
+        var matchedRoadIds = Array<Int64?>(repeating: nil, count: samples.count)
+        var runStart = 0
+        while runStart < samples.count {
+            while runStart < samples.count && sampleCandidates[runStart].isEmpty {
+                runStart += 1
+            }
+            guard runStart < samples.count else { break }
+            var runEnd = runStart
+            while runEnd < samples.count && !sampleCandidates[runEnd].isEmpty {
+                runEnd += 1
+            }
+            let len = runEnd - runStart
+            var dpCosts: [[Double]] = Array(repeating: [], count: len)
+            var dpBack: [[Int]] = Array(repeating: [], count: len)
+            dpCosts[0] = sampleCandidates[runStart].map { $0.emitCost }
+            dpBack[0] = Array(repeating: -1, count: sampleCandidates[runStart].count)
+
+            for stepIdx in 1..<len {
+                let candsNow = sampleCandidates[runStart + stepIdx]
+                let candsPrev = sampleCandidates[runStart + stepIdx - 1]
+                var costsNow = Array(repeating: Double.greatestFiniteMagnitude, count: candsNow.count)
+                var backNow = Array(repeating: 0, count: candsNow.count)
+
+                for (j, nowItem) in candsNow.enumerated() {
+                    var bestTotal = Double.greatestFiniteMagnitude
+                    var bestPrev = 0
+                    for (p, prevItem) in candsPrev.enumerated() {
+                        let trans: Double
+                        if prevItem.roadId == nowItem.roadId {
+                            trans = 0.0
+                        } else if waysAreConnected(prevItem.roadId, nowItem.roadId) {
+                            trans = 1.4
+                        } else {
+                            // Heavy penalty prevents jumping sideways onto disconnected parallel frontage/main roads!
+                            trans = 22.0
+                        }
+                        let total = dpCosts[stepIdx - 1][p] + trans + nowItem.emitCost
+                        if total < bestTotal {
+                            bestTotal = total
+                            bestPrev = p
+                        }
+                    }
+                    costsNow[j] = bestTotal
+                    backNow[j] = bestPrev
+                }
+                dpCosts[stepIdx] = costsNow
+                dpBack[stepIdx] = backNow
+            }
+
+            var bestFinalIdx = 0
+            var bestFinalCost = Double.greatestFiniteMagnitude
+            for (j, c) in dpCosts[len - 1].enumerated() where c < bestFinalCost {
+                bestFinalCost = c
+                bestFinalIdx = j
+            }
+            var curChoice = bestFinalIdx
+            for stepIdx in stride(from: len - 1, through: 0, by: -1) {
+                matchedRoadIds[runStart + stepIdx] = sampleCandidates[runStart + stepIdx][curChoice].roadId
+                if stepIdx > 0 {
+                    curChoice = dpBack[stepIdx][curChoice]
                 }
             }
-            for i in 1..<(samples.count - 2) {
-                if cleaned[i] != nil && cleaned[i] == cleaned[i + 1] && cleaned[i - 1] == cleaned[i + 2] && cleaned[i] != cleaned[i - 1] {
-                    cleaned[i] = cleaned[i - 1]
-                    cleaned[i + 1] = cleaned[i - 1]
-                }
-            }
-            matchedRoadIds = cleaned
+            runStart = runEnd
         }
 
         // Helper: project `pt` perpendicularly onto a specific `PrecomputedLaneCenterline`
@@ -1658,10 +2310,66 @@ final class LaneTileCacheManager {
             }
         }
 
+        // 5B. Topological Fork & Way-Transition Physical Lane Alignment!
+        // Detects EVERY transition `way_A -> way_B` (including gentle 15° slip-ramp exits & lane-count changes!)
+        // so `way_A` smoothly S-curves into the exact physical lane feeding `way_B`, and `way_B` starts at the exact matching lane!
+        var entrySlotOverrideBySample: [Int: (entrySlot: Double, anchorS: Double)] = [:]
+        for i in 1..<samples.count {
+            guard let rPrev = matchedRoadIds[i - 1],
+                  let rNext = matchedRoadIds[i],
+                  rPrev != rNext,
+                  let wayA = roadWays[rPrev],
+                  let wayB = roadWays[rNext] else { continue }
+
+            let transCoord = samples[i].coord
+            let refB = samples[i].bearingDeg
+            let nextTargetIdx = chooseStraightLane(for: wayB)
+            let bEntryPt = projectOntoLane(transCoord, lane: wayB.lanes[min(nextTargetIdx, wayB.lanes.count - 1)], refBearing: refB).coord
+
+            // Which lane of `wayA` physically lines up closest with `wayB` at the fork/transition node?
+            var bestExitIdxA = chooseStraightLane(for: wayA)
+            var bestExitDist = Double.greatestFiniteMagnitude
+            for kA in 0..<wayA.lanes.count {
+                let pA = projectOntoLane(transCoord, lane: wayA.lanes[kA], refBearing: refB).coord
+                let d = approxMeters(from: pA, to: bEntryPt)
+                if d < bestExitDist {
+                    bestExitDist = d
+                    bestExitIdxA = kA
+                }
+            }
+            if bestExitIdxA != chooseStraightLane(for: wayA) && wayA.lanes.count >= 2 {
+                let dir = (bestExitIdxA == 0) ? -1 : 1
+                let sTrans = samples[i].sM
+                if !turnAnchors.contains(where: { abs($0.sTurnM - sTrans) < 28.0 }) {
+                    turnAnchors.append(TurnAnchor(sTurnM: sTrans, dir: dir, exactUpstreamLane: bestExitIdxA))
+                }
+            }
+
+            // And which continuous lane slot on `wayB` physically matches `wayA`'s exit coordinate at `samples[i - 1]`?
+            let aExitCoord = projectOntoLane(samples[i - 1].coord, lane: wayA.lanes[bestExitIdxA], refBearing: samples[i - 1].bearingDeg).coord
+            var bestEntryIdxB = 0
+            var bestEntryDist = Double.greatestFiniteMagnitude
+            for kB in 0..<wayB.lanes.count {
+                let pB = projectOntoLane(transCoord, lane: wayB.lanes[kB], refBearing: refB).coord
+                let d = approxMeters(from: aExitCoord, to: pB)
+                if d < bestEntryDist {
+                    bestEntryDist = d
+                    bestEntryIdxB = kB
+                }
+            }
+            // Stamp all consecutive samples on `rNext` within 42m of the transition so `wayB` glides smoothly from `bestEntryIdxB`!
+            var fIdx = i
+            while fIdx < samples.count && matchedRoadIds[fIdx] == rNext && (samples[fIdx].sM - samples[i].sM) <= 42.0 {
+                entrySlotOverrideBySample[fIdx] = (Double(bestEntryIdxB), samples[i].sM)
+                fIdx += 1
+            }
+        }
+        turnAnchors.sort { $0.sTurnM < $1.sTurnM }
+
         let userNearStart: Bool = {
             guard let uc = userCoordinate else { return false }
             let uOsm = OsmCoord(latitude: uc.latitude, longitude: uc.longitude)
-            return approxMeters(from: samples[0].coord, to: uOsm) <= 32.0
+            return approxMeters(from: samples[0].coord, to: uOsm) <= 36.0
         }()
 
         // 6. Compute exact lane-interpolated coordinates for every matched sample
@@ -1682,34 +2390,47 @@ final class LaneTileCacheManager {
             // Post-turn receiving lane -> smoothstep into straight cruising lane
             if let pt = prevTurn {
                 let distAfter = sM - pt.sTurnM
-                if distAfter <= 52.0 {
+                if distAfter <= 48.0 {
                     let recvIdx = (pt.dir < 0) ? 0 : (L - 1)
-                    if distAfter <= 16.0 {
+                    if distAfter <= 12.0 {
                         slot = Double(recvIdx)
                     } else {
-                        let u = max(0.0, min(1.0, (distAfter - 16.0) / 36.0))
+                        let u = max(0.0, min(1.0, (distAfter - 12.0) / 36.0))
                         let sm = u * u * (3.0 - 2.0 * u)
                         slot = Double(recvIdx) + (Double(straightIdx) - Double(recvIdx)) * sm
                     }
                 }
             }
 
-            // Live snapped user lane blend over first 45m
-            if userNearStart, let pref = preferredUserLaneIndex, pref >= 0 && pref < L && sM <= 48.0 {
-                let u = max(0.0, min(1.0, sM / 48.0))
+            // Physical way-transition continuity blend (eliminates ALL rectangular notches across lane-count changes & merges!)
+            if let entryInfo = entrySlotOverrideBySample[i] {
+                let distFromEntry = max(0.0, sM - entryInfo.anchorS)
+                let u = max(0.0, min(1.0, distFromEntry / 38.0))
+                let sm = u * u * (3.0 - 2.0 * u)
+                slot = entryInfo.entrySlot + (slot - entryInfo.entrySlot) * sm
+            }
+
+            // Live snapped user lane blend over first 44m
+            if userNearStart, let pref = preferredUserLaneIndex, pref >= 0 && pref < L && sM <= 44.0 {
+                let u = max(0.0, min(1.0, sM / 44.0))
                 let sm = u * u * (3.0 - 2.0 * u)
                 slot = Double(pref) + (slot - Double(pref)) * sm
             }
 
-            // Pre-turn progressive S-curve lane change (`92m -> 28m` before intersection corner!)
+            // Pre-turn / Pre-ramp progressive S-curve lane change (`88m -> 22m` before intersection or slip-ramp!)
             if let nt = nextTurn {
                 let distAhead = nt.sTurnM - sM
-                if distAhead <= 92.0 {
-                    let turnIdx = chooseTurnLane(for: way, dir: nt.dir)
-                    if distAhead <= 28.0 {
+                if distAhead <= 88.0 {
+                    let turnIdx: Int
+                    if let exact = nt.exactUpstreamLane, exact >= 0 && exact < L {
+                        turnIdx = exact
+                    } else {
+                        turnIdx = chooseTurnLane(for: way, dir: nt.dir)
+                    }
+                    if distAhead <= 22.0 {
                         slot = Double(turnIdx)
                     } else {
-                        let u = max(0.0, min(1.0, (92.0 - distAhead) / 64.0))
+                        let u = max(0.0, min(1.0, (88.0 - distAhead) / 66.0))
                         let sm = u * u * (3.0 - 2.0 * u)
                         slot = slot + (Double(turnIdx) - slot) * sm
                     }
@@ -1735,65 +2456,46 @@ final class LaneTileCacheManager {
             }
         }
 
-        // 7. Assemble final seamless polyline, bridging intersection turn boxes with tangent Cubic Hermite arcs!
-        var finalCoords: [CLLocationCoordinate2D] = []
-        finalCoords.reserveCapacity(samples.count + tailCoords.count + 32)
+        // 7. Assemble seamless polyline, bridging open 90° intersection boxes with tangent Cubic Hermite arcs
+        var assembled: [OsmCoord] = []
+        assembled.reserveCapacity(samples.count + 40)
 
         var idx = 0
         while idx < samples.count {
             if let hit = snappedCoords[idx] {
-                finalCoords.append(CLLocationCoordinate2D(latitude: hit.latitude, longitude: hit.longitude))
+                if let prev = assembled.last, approxMeters(from: prev, to: hit) < 0.35 {
+                    idx += 1
+                    continue
+                }
+                assembled.append(hit)
                 idx += 1
             } else {
                 let gapStart = idx
                 while idx < samples.count && snappedCoords[idx] == nil {
                     idx += 1
                 }
-                let gapEnd = idx // first snapped index after gap (or `samples.count`)
+                let gapEnd = idx
 
                 if gapStart > 0 && gapEnd < samples.count,
                    let pIn = snappedCoords[gapStart - 1],
                    let pOut = snappedCoords[gapEnd] {
                     let gapDistM = samples[gapEnd].sM - samples[gapStart - 1].sM
-                    if gapDistM <= 54.0 {
-                        // Cubic Hermite turning arc tangent to incoming turn lane & outgoing receiving lane!
-                        let cosLat = max(0.2, cos(((pIn.latitude + pOut.latitude) * 0.5) * .pi / 180.0))
-                        let mPerLon = 111320.0 * cosLat
-                        let mPerLat = 111320.0
-                        let dxM = (pOut.longitude - pIn.longitude) * mPerLon
-                        let dyM = (pOut.latitude - pIn.latitude) * mPerLat
-                        let chordM = hypot(dxM, dyM)
-                        let tanScale = max(2.0, min(22.0, chordM * 0.46))
-
-                        let radIn = snappedBearings[gapStart - 1] * .pi / 180.0
-                        let radOut = snappedBearings[gapEnd] * .pi / 180.0
-                        let tInX = sin(radIn) * tanScale
-                        let tInY = cos(radIn) * tanScale
-                        let tOutX = sin(radOut) * tanScale
-                        let tOutY = cos(radOut) * tanScale
-
-                        let arcSteps = max(5, min(12, Int((chordM / 2.6).rounded())))
-                        for s in 1..<arcSteps {
-                            let t = Double(s) / Double(arcSteps)
-                            let t2 = t * t
-                            let t3 = t2 * t
-                            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
-                            let h10 = t3 - 2.0 * t2 + t
-                            let h01 = -2.0 * t3 + 3.0 * t2
-                            let h11 = t3 - t2
-                            let xM = h10 * tInX + h01 * dxM + h11 * tOutX
-                            let yM = h10 * tInY + h01 * dyM + h11 * tOutY
-                            _ = h00
-                            finalCoords.append(CLLocationCoordinate2D(
-                                latitude: pIn.latitude + yM / mPerLat,
-                                longitude: pIn.longitude + xM / mPerLon
-                            ))
+                    if gapDistM <= 56.0 {
+                        let arcPts = buildHermiteArc(
+                            from: pIn,
+                            bearingInDeg: snappedBearings[gapStart - 1],
+                            to: pOut,
+                            bearingOutDeg: snappedBearings[gapEnd],
+                            steps: max(6, min(14, Int((gapDistM / 2.2).rounded())))
+                        )
+                        for ap in arcPts.dropFirst().dropLast() {
+                            assembled.append(ap)
                         }
                         continue
                     }
                 }
 
-                // Smooth lateral-offset blend into/out of un-tiled distant regions so there is ZERO sudden step!
+                // Smooth lateral-offset blend into/out of un-tiled distant regions
                 let startOffLat: Double
                 let startOffLon: Double
                 if gapStart > 0, let pIn = snappedCoords[gapStart - 1] {
@@ -1802,7 +2504,6 @@ final class LaneTileCacheManager {
                 } else {
                     startOffLat = 0; startOffLon = 0
                 }
-
                 let endOffLat: Double
                 let endOffLon: Double
                 if gapEnd < samples.count, let pOut = snappedCoords[gapEnd] {
@@ -1818,17 +2519,43 @@ final class LaneTileCacheManager {
                     let rawC = samples[k].coord
                     let dFromStart = samples[k].sM - s0
                     let dToEnd = s1 - samples[k].sM
-                    let wStart = (gapStart > 0 && dFromStart < 28.0) ? (1.0 - (dFromStart / 28.0)) : 0.0
-                    let wEnd = (gapEnd < samples.count && dToEnd < 28.0) ? (1.0 - (dToEnd / 28.0)) : 0.0
+                    let wStart = (gapStart > 0 && dFromStart < 32.0) ? (1.0 - (dFromStart / 32.0)) : 0.0
+                    let wEnd = (gapEnd < samples.count && dToEnd < 32.0) ? (1.0 - (dToEnd / 32.0)) : 0.0
                     let sSmooth = wStart * wStart * (3.0 - 2.0 * wStart)
                     let eSmooth = wEnd * wEnd * (3.0 - 2.0 * wEnd)
                     let dLat = startOffLat * sSmooth + endOffLat * eSmooth
                     let dLon = startOffLon * sSmooth + endOffLon * eSmooth
-                    finalCoords.append(CLLocationCoordinate2D(latitude: rawC.latitude + dLat, longitude: rawC.longitude + dLon))
+                    assembled.append(OsmCoord(latitude: rawC.latitude + dLat, longitude: rawC.longitude + dLon))
                 }
             }
         }
 
+        // 8. Displacement-Clamped (`<= 0.45m`) 2-Pass Gaussian 5-Tap Curve Polish:
+        // Eliminates ALL polygonal micro-elbows at vertex joins while staying strictly inside the 3.0m lane!
+        if assembled.count >= 7 {
+            let anchorCopy = assembled
+            for _ in 0..<2 {
+                var next = assembled
+                for j in 2..<(assembled.count - 2) {
+                    let smLat = assembled[j - 2].latitude * 0.10 + assembled[j - 1].latitude * 0.24 + assembled[j].latitude * 0.32 + assembled[j + 1].latitude * 0.24 + assembled[j + 2].latitude * 0.10
+                    let smLon = assembled[j - 2].longitude * 0.10 + assembled[j - 1].longitude * 0.24 + assembled[j].longitude * 0.32 + assembled[j + 1].longitude * 0.24 + assembled[j + 2].longitude * 0.10
+                    let cand = OsmCoord(latitude: smLat, longitude: smLon)
+                    let driftM = approxMeters(from: anchorCopy[j], to: cand)
+                    if driftM <= 0.46 {
+                        next[j] = cand
+                    } else if driftM > 1e-4 {
+                        let scale = 0.46 / driftM
+                        next[j] = OsmCoord(
+                            latitude: anchorCopy[j].latitude + (cand.latitude - anchorCopy[j].latitude) * scale,
+                            longitude: anchorCopy[j].longitude + (cand.longitude - anchorCopy[j].longitude) * scale
+                        )
+                    }
+                }
+                assembled = next
+            }
+        }
+
+        var finalCoords = assembled.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
         if !tailCoords.isEmpty {
             finalCoords.append(contentsOf: tailCoords)
         }

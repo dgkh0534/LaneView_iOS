@@ -1,15 +1,28 @@
 import Foundation
 import CoreLocation
+import CoreMotion
 
 final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
     static let shared = UrbanGpsEngine()
 
     private let manager = CLLocationManager()
+    private let motionManager = CMMotionManager()
+    private let imuQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "vn.laneview.gps.imu"
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
     private let geocoder = CLGeocoder()
     private var started = false
     private var smoothSpeedMs: Double = 0
     private var lastValidLocation: CLLocation?
     private var lastHeadingDeg: Double = 0
+    private var fusedCourseDeg: Double = 0
+    private var hasFusedCourse: Bool = false
+    private var lastImuSampleTime: TimeInterval? = nil
+    private var imuGyroDeltaDeg: Double = 0
+    private let imuLock = NSLock()
     private var lastHeadingPublishTime: Date = .distantPast
     private var lastGeocodeTime: Date = .distantPast
     private var lastGeocodeLocation: CLLocation?
@@ -20,14 +33,15 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
     private var egoBrakeHoldUntil: Date = .distantPast
     private var brakeReleaseWorkItem: DispatchWorkItem?
     private var lastSnappedCoord: CLLocationCoordinate2D? = nil
+    private var lastSnappedRoadId: Int64? = nil
 
     private override init() {
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         manager.activityType = .automotiveNavigation
-        manager.distanceFilter = 2.0
-        manager.headingFilter = 8.0
+        manager.distanceFilter = 1.5
+        manager.headingFilter = 5.0
         manager.pausesLocationUpdatesAutomatically = false
     }
 
@@ -64,6 +78,36 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
         if CLLocationManager.headingAvailable() {
             manager.startUpdatingHeading()
         }
+        startImuGyroDeadReckoningIfNeeded()
+    }
+
+    private func startImuGyroDeadReckoningIfNeeded() {
+        guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
+        motionManager.deviceMotionUpdateInterval = 0.10 // 10 Hz low-power yaw dead-reckoning
+        motionManager.startDeviceMotionUpdates(to: imuQueue) { [weak self] motion, _ in
+            guard let self = self, let m = motion else { return }
+            // Gravity-projected vertical yaw rate (negative around UP vector = clockwise compass turn!)
+            let upYawRadPerSec = -(m.rotationRate.x * m.gravity.x + m.rotationRate.y * m.gravity.y + m.rotationRate.z * m.gravity.z)
+            let yawDegPerSec = upYawRadPerSec * 180.0 / .pi
+            self.imuLock.lock()
+            if let prevT = self.lastImuSampleTime {
+                let dt = m.timestamp - prevT
+                if dt > 0.005 && dt < 0.5 && abs(yawDegPerSec) >= 1.8 {
+                    self.imuGyroDeltaDeg += yawDegPerSec * dt
+                }
+            }
+            self.lastImuSampleTime = m.timestamp
+            self.imuLock.unlock()
+        }
+    }
+
+    private static func blendAnglesDeg(_ a: Double, _ b: Double, weightB: Double) -> Double {
+        let ra = a * .pi / 180.0
+        let rb = b * .pi / 180.0
+        let x = cos(ra) * (1.0 - weightB) + cos(rb) * weightB
+        let y = sin(ra) * (1.0 - weightB) + sin(rb) * weightB
+        let deg = atan2(y, x) * 180.0 / .pi
+        return deg >= 0 ? deg : deg + 360.0
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
@@ -145,7 +189,29 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
         }
 
         let finalKmh = Int((smoothSpeedMs * 3.6).rounded())
-        let course = (loc.course >= 0 && smoothSpeedMs >= 1.2) ? loc.course : lastHeadingDeg
+
+        // Sensor-Fused GPS Course + CoreMotion Gyroscope Yaw Dead-Reckoning (zero turn lag!)
+        imuLock.lock()
+        let gyroDelta = imuGyroDeltaDeg
+        imuGyroDeltaDeg = 0
+        imuLock.unlock()
+
+        let rawCourse = (loc.course >= 0 && smoothSpeedMs >= 1.1) ? loc.course : lastHeadingDeg
+        let course: Double
+        if smoothSpeedMs >= 1.1 && loc.course >= 0 {
+            if !hasFusedCourse {
+                fusedCourseDeg = loc.course
+                hasFusedCourse = true
+            } else {
+                let predicted = (fusedCourseDeg + gyroDelta).truncatingRemainder(dividingBy: 360.0)
+                let normPred = predicted >= 0 ? predicted : predicted + 360.0
+                let courseTrust = (loc.courseAccuracy >= 0 && loc.courseAccuracy <= 18.0) ? 0.68 : 0.52
+                fusedCourseDeg = Self.blendAnglesDeg(normPred, loc.course, weightB: courseTrust)
+            }
+            course = fusedCourseDeg
+        } else {
+            course = rawCourse
+        }
 
         // Real GPS longitudinal acceleration & braking detection (with hysteresis + auto-release when parked)
         let now = Date()
@@ -202,31 +268,42 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
             }
         }
 
-        // Snap-to-Lane: lock GPS smoothly onto nearest precomputed lane centerline (radius <= 2.5m, heading < 25 deg)
+        // Snap-to-Lane: Multi-Tile Continuity-Locked GPS Centerline Lock + 0.20s Latency Compensation!
         var snappedCoordOut: CLLocationCoordinate2D? = nil
         var snappedLaneIdxOut: Int? = nil
         var snappedPermsOut: [String] = []
-        if finalKmh >= 4 && acc <= 18.0 && course >= 0 {
+        if finalKmh >= 3 && acc <= 24.0 && course >= 0 {
             if let snapHit = LaneTileCacheManager.shared.snapToNearestLane(
                 coordinate: loc.coordinate,
                 courseDeg: course,
-                maxRadiusM: 2.5,
-                maxHeadingDeltaDeg: 25.0
+                maxRadiusM: 6.2,
+                maxHeadingDeltaDeg: 32.0,
+                preferredRoadId: lastSnappedRoadId
             ) {
+                lastSnappedRoadId = snapHit.roadId
+                // Compensate ~0.20s CoreLocation pipeline latency along the locked lane bearing
+                let leadDistM = min(3.5, smoothSpeedMs * 0.20)
+                let bRad = snapHit.laneBearingDeg * .pi / 180.0
+                let cosLat = max(0.2, cos(snapHit.snappedCoordinate.latitude * .pi / 180.0))
+                let compCoord = CLLocationCoordinate2D(
+                    latitude: snapHit.snappedCoordinate.latitude + (cos(bRad) * leadDistM) / 111320.0,
+                    longitude: snapHit.snappedCoordinate.longitude + (sin(bRad) * leadDistM) / (111320.0 * cosLat)
+                )
+
                 let blendedCoord: CLLocationCoordinate2D
                 if let prev = lastSnappedCoord {
                     let jumpM = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
-                        .distance(from: CLLocation(latitude: snapHit.snappedCoordinate.latitude, longitude: snapHit.snappedCoordinate.longitude))
-                    if jumpM <= 18.0 {
+                        .distance(from: CLLocation(latitude: compCoord.latitude, longitude: compCoord.longitude))
+                    if jumpM <= 20.0 {
                         blendedCoord = CLLocationCoordinate2D(
-                            latitude: prev.latitude * 0.35 + snapHit.snappedCoordinate.latitude * 0.65,
-                            longitude: prev.longitude * 0.35 + snapHit.snappedCoordinate.longitude * 0.65
+                            latitude: prev.latitude * 0.28 + compCoord.latitude * 0.72,
+                            longitude: prev.longitude * 0.28 + compCoord.longitude * 0.72
                         )
                     } else {
-                        blendedCoord = snapHit.snappedCoordinate
+                        blendedCoord = compCoord
                     }
                 } else {
-                    blendedCoord = snapHit.snappedCoordinate
+                    blendedCoord = compCoord
                 }
                 lastSnappedCoord = blendedCoord
                 snappedCoordOut = blendedCoord
@@ -234,8 +311,9 @@ final class UrbanGpsEngine: NSObject, CLLocationManagerDelegate {
                 snappedPermsOut = snapHit.turnPermissions
             } else {
                 lastSnappedCoord = nil
+                lastSnappedRoadId = nil
             }
-        } else if finalKmh < 2 {
+        } else if finalKmh < 3 {
             snappedCoordOut = lastSnappedCoord
         }
 

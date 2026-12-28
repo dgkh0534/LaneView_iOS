@@ -116,6 +116,12 @@ struct OsmCoord: Codable, Equatable {
 enum OsmSuperMapFeatureKind: String, Codable, Equatable {
     case crossing
     case trafficSignal
+    case stopSign
+    case giveWay
+    case speedBump
+    case miniRoundabout
+    case speedCamera
+    case redLightCamera
 }
 
 struct OsmSuperMapFeature: Codable, Equatable {
@@ -123,6 +129,18 @@ struct OsmSuperMapFeature: Codable, Equatable {
     let latitude: Double
     let longitude: Double
     let kind: OsmSuperMapFeatureKind
+    var maxspeedKmh: Int? = nil
+}
+
+struct AdjacentLaneSafetyInfo: Equatable {
+    /// Closest vehicle distance in meters on left adjacent lane (`nil` if clear)
+    var leftClosestMeters: Int? = nil
+    /// Closest vehicle distance in meters on right adjacent lane (`nil` if clear)
+    var rightClosestMeters: Int? = nil
+    /// UN R79 §5.6.4.7 required minimum safe lane-change gap in meters
+    var requiredSafeGapMeters: Int = 25
+    var leftLaneSafe: Bool = true
+    var rightLaneSafe: Bool = true
 }
 
 struct OsmRoadGeometry: Codable, Equatable {
@@ -137,6 +155,68 @@ struct OsmRoadGeometry: Codable, Equatable {
     let highwayType: String
     let name: String
     let turnLanes: [String]
+    let maxspeedKmh: Int?
+    let isRoundabout: Bool
+    let noMotorbike: Bool
+    let noCar: Bool
+
+    init(
+        id: Int64,
+        coordinates: [OsmCoord],
+        lanes: Int,
+        isOneWay: Bool,
+        isMajor: Bool,
+        layer: Int,
+        isBridge: Bool,
+        isTunnel: Bool,
+        highwayType: String,
+        name: String,
+        turnLanes: [String],
+        maxspeedKmh: Int? = nil,
+        isRoundabout: Bool = false,
+        noMotorbike: Bool = false,
+        noCar: Bool = false
+    ) {
+        self.id = id
+        self.coordinates = coordinates
+        self.lanes = lanes
+        self.isOneWay = isOneWay
+        self.isMajor = isMajor
+        self.layer = layer
+        self.isBridge = isBridge
+        self.isTunnel = isTunnel
+        self.highwayType = highwayType
+        self.name = name
+        self.turnLanes = turnLanes
+        self.maxspeedKmh = maxspeedKmh
+        self.isRoundabout = isRoundabout
+        self.noMotorbike = noMotorbike
+        self.noCar = noCar
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, coordinates, lanes, isOneWay, isMajor, layer, isBridge, isTunnel, highwayType, name, turnLanes
+        case maxspeedKmh, isRoundabout, noMotorbike, noCar
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int64.self, forKey: .id)
+        coordinates = try c.decode([OsmCoord].self, forKey: .coordinates)
+        lanes = try c.decode(Int.self, forKey: .lanes)
+        isOneWay = try c.decode(Bool.self, forKey: .isOneWay)
+        isMajor = try c.decode(Bool.self, forKey: .isMajor)
+        layer = try c.decode(Int.self, forKey: .layer)
+        isBridge = try c.decode(Bool.self, forKey: .isBridge)
+        isTunnel = try c.decode(Bool.self, forKey: .isTunnel)
+        highwayType = try c.decode(String.self, forKey: .highwayType)
+        name = try c.decode(String.self, forKey: .name)
+        turnLanes = (try? c.decode([String].self, forKey: .turnLanes)) ?? []
+        maxspeedKmh = try? c.decodeIfPresent(Int.self, forKey: .maxspeedKmh)
+        isRoundabout = (try? c.decodeIfPresent(Bool.self, forKey: .isRoundabout)) ?? false
+        noMotorbike = (try? c.decodeIfPresent(Bool.self, forKey: .noMotorbike)) ?? false
+        noCar = (try? c.decodeIfPresent(Bool.self, forKey: .noCar)) ?? false
+    }
 }
 
 struct TelemetrySnapshot {
@@ -173,6 +253,10 @@ struct TelemetrySnapshot {
     var detectedSigns: [DetectedTrafficSign] = []
     var detectedGantryBoards: [DetectedGantrySign] = []
     var neuralDepthActive: Bool = false
+    var laneSegmentationActive: Bool = false
+    var adjacentLaneSafety: AdjacentLaneSafetyInfo = AdjacentLaneSafetyInfo()
+    var upcomingSpeedLimitKmh: Int? = nil
+    var upcomingSpeedLimitDistM: Int? = nil
     var aiZoomFactor: Double = 1.0
     var isNightVisionActive: Bool = false
     var thermalStatusLabel: String? = nil

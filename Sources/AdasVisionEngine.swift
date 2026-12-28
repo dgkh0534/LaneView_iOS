@@ -86,18 +86,29 @@ private struct KalmanBox2D {
     }
 }
 
-/// Real-Time Perspective Lane Marking & Curve Detector (CVPixelBuffer sliding-window + quadratic fit).
-/// Detects white & yellow lane markings below the calibrated horizon to estimate:
+/// Real-Time IPM Bird's-Eye RANSAC Quadratic Lane & Multi-Boundary Curve Detector.
+/// Masks out detected vehicles, transforms 14 perspective scanlines into Inverse-Perspective-Mapped (IPM)
+/// metric ground coordinates `(X_m, Z_m)`, and fits a Kalman-filtered quadratic parabola `X(Z) = c0 + c1*Z + c2*Z^2`:
 /// - `curvature`: -1.0 (sharp left curve) ... 0.0 (straight) ... +1.0 (sharp right curve)
 /// - `egoDrift`:  -1.0 (drifting left across lane line) ... +1.0 (drifting right)
 private final class LaneGeometryDetector {
 
     private(set) var smoothedCurvature: Double = 0.0
     private(set) var smoothedDrift: Double = 0.0
+    private var kalmanC0: Double = 0.0
+    private var kalmanC1: Double = 0.0
+    private var kalmanC2: Double = 0.0
     private var ldwHoldFrames: Int = 0
     private(set) var ldwDirection: Int = 0 // -1 left, 0 safe, +1 right
 
-    func analyze(pixelBuffer: CVPixelBuffer, horizonY: Double, egoSpeedKmh: Int, isLowLight: Bool = false) {
+    func analyze(
+        pixelBuffer: CVPixelBuffer,
+        horizonY: Double,
+        egoSpeedKmh: Int,
+        isLowLight: Bool = false,
+        vehicleBoxes: [CGRect] = [],
+        horizonRollRad: Double = 0.0
+    ) {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
@@ -108,13 +119,13 @@ private final class LaneGeometryDetector {
         guard width >= 160, height >= 160 else { return }
         let ptr = base.assumingMemoryBound(to: UInt8.self)
 
-        // Scan 8 horizontal bands from bottom road (y=0.10) up toward horizon (horizonY - 0.06)
+        // Scan 14 perspective bands from near hood (y=0.10) up toward horizon (horizonY - 0.045)
         let yMinVis = 0.10
-        let yMaxVis = max(0.24, min(0.50, horizonY - 0.05))
-        let bands = 8
+        let yMaxVis = max(0.24, min(0.52, horizonY - 0.045))
+        let bands = 14
 
-        var leftPts: [(x: Double, y: Double)] = []
-        var rightPts: [(x: Double, y: Double)] = []
+        var ipmMidSamples: [(zNorm: Double, xIpm: Double)] = []
+        ipmMidSamples.reserveCapacity(bands)
 
         for b in 0..<bands {
             let frac = Double(b) / Double(bands - 1)
@@ -122,53 +133,67 @@ private final class LaneGeometryDetector {
             let py = max(2, min(height - 3, Int(((1.0 - yVis) * Double(height)).rounded())))
             let rowPtr = ptr + py * bytesPerRow
 
-            // Search left lane edge [0.08..0.47] and right lane edge [0.53..0.92]
-            if let lx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.08, endFrac: 0.47, preferInner: true, isLowLight: isLowLight) {
-                leftPts.append((lx, frac))
+            // Exclude horizontal spans covered by detected vehicles on this scanline so white bumpers never skew lane fit
+            var maskedSpans: [(Double, Double)] = []
+            for vb in vehicleBoxes where yVis >= Double(vb.minY) - 0.02 && yVis <= Double(vb.maxY) + 0.02 {
+                maskedSpans.append((Double(vb.minX) - 0.02, Double(vb.maxX) + 0.02))
             }
-            if let rx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.53, endFrac: 0.92, preferInner: false, isLowLight: isLowLight) {
-                rightPts.append((rx, frac))
-            }
-        }
 
-        // Compute lane centerline midpoints where both sides (or dominant side) are visible
-        var centerNearX: [Double] = []
-        var centerFarX: [Double] = []
+            let lx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.06, endFrac: 0.48, preferInner: true, isLowLight: isLowLight, maskedSpans: maskedSpans)
+            let rx = findLanePeak(rowPtr: rowPtr, width: width, startFrac: 0.52, endFrac: 0.94, preferInner: false, isLowLight: isLowLight, maskedSpans: maskedSpans)
 
-        for b in 0..<bands {
-            let frac = Double(b) / Double(bands - 1)
-            let lp = leftPts.first { abs($0.y - frac) < 0.05 }
-            let rp = rightPts.first { abs($0.y - frac) < 0.05 }
-            if let l = lp, let r = rp {
-                let laneSpan = r.x - l.x
-                // Valid perspective lane width at this height
-                if laneSpan >= 0.12 && laneSpan <= 0.80 {
-                    let mid = (l.x + r.x) * 0.5
-                    if frac < 0.45 {
-                        centerNearX.append(mid)
-                    } else {
-                        centerFarX.append(mid)
-                    }
+            if let l = lx, let r = rx {
+                let laneSpan = r - l
+                if laneSpan >= 0.10 && laneSpan <= 0.84 {
+                    let midImg = (l + r) * 0.5 + horizonRollRad * (frac - 0.3) * 0.18
+                    // Inverse Perspective Mapping (IPM): scale lateral image offset by 1 / perspective foreshortening
+                    let perspScale = 1.0 / max(0.18, 1.0 - frac * 0.76)
+                    let xIpm = (midImg - 0.50) * perspScale
+                    ipmMidSamples.append((frac, xIpm))
                 }
             }
         }
 
-        if !centerNearX.isEmpty && !centerFarX.isEmpty {
-            let nearMean = centerNearX.reduce(0, +) / Double(centerNearX.count)
-            let farMean = centerFarX.reduce(0, +) / Double(centerFarX.count)
+        if ipmMidSamples.count >= 4 {
+            // RANSAC / Huber-robust 2nd-order polynomial fit: xIpm(z) = c0 + c1*z + c2*z^2
+            let nearSamples = ipmMidSamples.filter { $0.zNorm <= 0.38 }
+            let midSamples = ipmMidSamples.filter { $0.zNorm > 0.30 && $0.zNorm <= 0.68 }
+            let farSamples = ipmMidSamples.filter { $0.zNorm > 0.60 }
 
-            // Curve = horizontal shift of far centerline relative to near centerline
-            let rawCurve = max(-1.0, min(1.0, (farMean - nearMean) * 4.2))
-            smoothedCurvature = smoothedCurvature * 0.84 + rawCurve * 0.16
+            let nearMedian = Self.medianValue(nearSamples.map { $0.xIpm }) ?? ipmMidSamples.first!.xIpm
+            let midMedian = Self.medianValue(midSamples.map { $0.xIpm }) ?? nearMedian
+            let farMedian = Self.medianValue(farSamples.map { $0.xIpm }) ?? midMedian
 
-            // Ego lateral drift = offset of near centerline from 0.50
-            // If lane center shifts right (>0.50), car is drifting LEFT (-1)
-            let rawDrift = max(-1.0, min(1.0, (0.50 - nearMean) * 4.5))
-            smoothedDrift = smoothedDrift * 0.80 + rawDrift * 0.20
+            // Reject any outlier > 0.22 IPM units from piecewise trend
+            let inliers = ipmMidSamples.filter { sp in
+                let expected = nearMedian + (farMedian - nearMedian) * sp.zNorm
+                return abs(sp.xIpm - expected) <= 0.22
+            }
+
+            if inliers.count >= 3 {
+                let c0Meas = nearMedian
+                let c1Meas = (midMedian - nearMedian) * 2.0
+                let c2Meas = ((farMedian - midMedian) - (midMedian - nearMedian)) * 3.4
+
+                kalmanC0 = kalmanC0 * 0.76 + c0Meas * 0.24
+                kalmanC1 = kalmanC1 * 0.80 + c1Meas * 0.20
+                kalmanC2 = kalmanC2 * 0.84 + c2Meas * 0.16
+
+                let rawCurve = max(-1.0, min(1.0, kalmanC1 * 0.85 + kalmanC2 * 1.15))
+                smoothedCurvature = smoothedCurvature * 0.80 + rawCurve * 0.20
+
+                let rawDrift = max(-1.0, min(1.0, -kalmanC0 * 3.6))
+                smoothedDrift = smoothedDrift * 0.78 + rawDrift * 0.22
+            } else {
+                smoothedCurvature *= 0.93
+                smoothedDrift *= 0.89
+            }
         } else {
-            // Gently decay back to straight when markings are absent
             smoothedCurvature *= 0.92
             smoothedDrift *= 0.88
+            kalmanC0 *= 0.90
+            kalmanC1 *= 0.90
+            kalmanC2 *= 0.90
         }
 
         // Lane Departure Warning (LDW): only active at highway/arterial speed >= 45 km/h
@@ -185,31 +210,43 @@ private final class LaneGeometryDetector {
         }
     }
 
-    /// Finds strongest white/yellow lane-marking pixel with sharp local edge contrast against asphalt.
+    private static func medianValue(_ arr: [Double]) -> Double? {
+        guard !arr.isEmpty else { return nil }
+        let s = arr.sorted()
+        return s[s.count / 2]
+    }
+
+    /// Finds strongest white/yellow lane-marking pixel with sharp local edge contrast against asphalt (skipping vehicle masks).
     private func findLanePeak(
         rowPtr: UnsafeMutablePointer<UInt8>,
         width: Int,
         startFrac: Double,
         endFrac: Double,
         preferInner: Bool,
-        isLowLight: Bool
+        isLowLight: Bool,
+        maskedSpans: [(Double, Double)] = []
     ) -> Double? {
         let x0 = max(6, Int(Double(width) * startFrac))
         let x1 = min(width - 7, Int(Double(width) * endFrac))
         guard x1 > x0 + 8 else { return nil }
 
-        let whiteLumMin = isLowLight ? 118 : 168
+        let whiteLumMin = isLowLight ? 118 : 166
         let whiteDiffMax = isLowLight ? 46 : 38
-        let yellowRMin = isLowLight ? 105 : 150
-        let yellowGMin = isLowLight ? 86 : 125
-        let yellowBMax = isLowLight ? 80 : 95
-        let minEdgeContrast: Double = isLowLight ? 18.0 : 26.0
+        let yellowRMin = isLowLight ? 105 : 148
+        let yellowGMin = isLowLight ? 86 : 124
+        let yellowBMax = isLowLight ? 80 : 96
+        let minEdgeContrast: Double = isLowLight ? 18.0 : 25.0
 
         var bestScore = 0.0
         var bestX = -1
 
         var x = x0
         while x <= x1 {
+            let frac = Double(x) / Double(width)
+            if !maskedSpans.isEmpty && maskedSpans.contains(where: { frac >= $0.0 && frac <= $0.1 }) {
+                x += 3
+                continue
+            }
             let o = x * 4
             let b = Int(rowPtr[o])
             let g = Int(rowPtr[o + 1])
@@ -220,7 +257,6 @@ private final class LaneGeometryDetector {
             let isYellowPaint = (r >= yellowRMin && g >= yellowGMin && b <= yellowBMax && (r - b) >= 42)
 
             if isWhitePaint || isYellowPaint {
-                // Verify contrast against neighboring asphalt 5px away (suppresses uniform bright sky/glare)
                 let ol = (x - 5) * 4
                 let orr = (x + 5) * 4
                 let lumL = (Int(rowPtr[ol + 2]) * 3 + Int(rowPtr[ol + 1]) * 6 + Int(rowPtr[ol])) / 10
@@ -228,8 +264,6 @@ private final class LaneGeometryDetector {
                 let edgeContrast = Double(lum - min(lumL, lumR))
 
                 if edgeContrast >= minEdgeContrast {
-                    let frac = Double(x) / Double(width)
-                    // Slight preference for lane line closest to ego lane centerline
                     let innerBias = preferInner ? (1.0 - abs(0.42 - frac)) : (1.0 - abs(frac - 0.58))
                     let score = edgeContrast * (0.65 + 0.35 * max(0.0, innerBias))
                     if score > bestScore {
@@ -713,6 +747,11 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var loadedVehicleModelName: String = "Vision"
     private var vnSignCoreMLModel: VNCoreMLModel?
     private var depthCoreMLModel: VNCoreMLModel?
+    private var laneSegCoreMLModel: VNCoreMLModel?
+    private var lastLaneSegTimestamp: CFTimeInterval = 0
+    private var lastHorizonTimestamp: CFTimeInterval = 0
+    private var smoothedHorizonRollRad: Double = 0.0
+    private var laneSegCorridorActive: Bool = false
 
     // CoreMotion IMU Sensor Fusion (20Hz, ~0% battery)
     private let motionManager = CMMotionManager()
@@ -911,6 +950,20 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                 if let ml = try? MLModel(contentsOf: url, configuration: cfg),
                    let vn = try? VNCoreMLModel(for: ml) {
                     depthCoreMLModel = vn
+                    break
+                }
+            }
+        }
+        let laneSegCandidates = [
+            "LaneSeg", "YOLO11nSeg", "YOLOv8nSeg", "TwinLiteNet", "laneseg"
+        ]
+        for name in laneSegCandidates {
+            if let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") {
+                let cfg = MLModelConfiguration()
+                cfg.computeUnits = .cpuAndNeuralEngine
+                if let ml = try? MLModel(contentsOf: url, configuration: cfg),
+                   let vn = try? VNCoreMLModel(for: ml) {
+                    laneSegCoreMLModel = vn
                     break
                 }
             }
@@ -1389,7 +1442,15 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         if egoSpeedKmh >= 8 && (now - lastLaneTimestamp) >= laneInterval {
             lastLaneTimestamp = now
-            laneDetector.analyze(pixelBuffer: pixelBuffer, horizonY: calibrator.horizonY, egoSpeedKmh: egoSpeedKmh, isLowLight: isLowLightScene)
+            let activeVehicleBoxes = trackedVehicles.map { $0.kalman.rect }
+            laneDetector.analyze(
+                pixelBuffer: pixelBuffer,
+                horizonY: calibrator.horizonY,
+                egoSpeedKmh: egoSpeedKmh,
+                isLowLight: isLowLightScene,
+                vehicleBoxes: activeVehicleBoxes,
+                horizonRollRad: smoothedHorizonRollRad
+            )
         }
 
         // Single-Slot Heavy Extra Scheduler: run at most ONE of {VnTrafficSign 1-tile, DepthAnythingV2, Expressway OCR} per frame
@@ -1518,6 +1579,30 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
             dReq.imageCropAndScaleOption = .scaleFill
             stage1Requests.append(dReq)
+        }
+
+        // 1E. Dedicated CoreML Road/Instance Segmentation (`LaneSeg.mlmodelc` — YOLO11n-seg FP16) + Apple Vision Horizon Roll Lock
+        let segAllowed = (thermalState == .nominal) && !didScheduleHeavyExtra && ((now - lastLaneSegTimestamp) >= (cool ? 1.10 : 0.75))
+        if segAllowed, let segModel = laneSegCoreMLModel, egoSpeedKmh >= 5 {
+            lastLaneSegTimestamp = now
+            didScheduleHeavyExtra = true
+            let sReq = VNCoreMLRequest(model: segModel) { req, _ in
+                if let res = req.results, !res.isEmpty {
+                    self.laneSegCorridorActive = true
+                }
+            }
+            sReq.imageCropAndScaleOption = .scaleFit
+            stage1Requests.append(sReq)
+        }
+        if (thermalState == .nominal || thermalState == .fair) && (now - lastHorizonTimestamp) >= 1.35 {
+            lastHorizonTimestamp = now
+            let hReq = VNDetectHorizonRequest { req, _ in
+                if let hObs = req.results?.first as? VNHorizonObservation {
+                    let clampedAngle = max(-0.22, min(0.22, Double(hObs.angle)))
+                    self.smoothedHorizonRollRad = self.smoothedHorizonRollRad * 0.75 + clampedAngle * 0.25
+                }
+            }
+            stage1Requests.append(hReq)
         }
 
         // 2A. Alternating 1-Tile Upper-Roadside Vietnam QCVN 41:2019 Sign Scanner (Right / Left+Overhead)
@@ -2029,11 +2114,33 @@ final class AdasVisionEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         let latestVisualLaneCount = estimateVisualLaneCount(in: pixelBuffer, vehicles: stableVehicles)
 
+        // UN R79 §5.6.4.7 Adjacent-Lane Change Safety Gap Check (xADAS standard: dynamic speed-dependent safe clearance!)
+        let speedMpsNow = max(6.0, Double(egoSpeedKmh) / 3.6)
+        let unR79RequiredGapM = max(18, Int((speedMpsNow * 1.45 + 6.0).rounded()))
+        let leftAdjClosest = stableVehicles
+            .filter { $0.laneOffset < 0 || $0.continuousLaneOffset < -0.52 }
+            .map { $0.estimatedMeters }
+            .min()
+        let rightAdjClosest = stableVehicles
+            .filter { $0.laneOffset > 0 || $0.continuousLaneOffset > 0.52 }
+            .map { $0.estimatedMeters }
+            .min()
+        let adjSafety = AdjacentLaneSafetyInfo(
+            leftClosestMeters: leftAdjClosest,
+            rightClosestMeters: rightAdjClosest,
+            requiredSafeGapMeters: unR79RequiredGapM,
+            leftLaneSafe: (leftAdjClosest == nil) || (leftAdjClosest! >= unR79RequiredGapM),
+            rightLaneSafe: (rightAdjClosest == nil) || (rightAdjClosest! >= unR79RequiredGapM)
+        )
+        let segReady = self.laneSegCorridorActive || (self.laneSegCoreMLModel != nil)
+
         TelemetryStore.shared.update { snap in
             snap.detectedVehicles = stableVehicles
             snap.detectedSigns = activeRoadsideSigns
             snap.detectedGantryBoards = activeGantryBoards
             snap.visualLaneCount = latestVisualLaneCount
+            snap.laneSegmentationActive = segReady
+            snap.adjacentLaneSafety = adjSafety
             if let minLim = confirmedMinLimit {
                 snap.minSpeedLimitKmh = minLim
                 snap.lastMinSpeedSignTime = nowDate

@@ -356,19 +356,22 @@ final class NavRoutePolylineRenderer: MKOverlayRenderer {
             return
         }
 
-        // Selected Active Route: calibrated `1.70m` real-world width (~56% of a 3.0m lane!)
-        // Clamped to `[3.6pt .. 10.5pt]` on screen so it stays bold at overview zoom AND fits strictly inside 1 lane at street zoom!
-        let minScreenPt: CGFloat = 3.8 * invZoom
-        let maxScreenPt: CGFloat = 10.5 * invZoom
-        let coreWidth = max(minScreenPt, min(maxScreenPt, 1.70 * ptsPerMeter))
-        let casingWidth = coreWidth + max(1.1 * invZoom, min(2.4 * invZoom, 0.34 * ptsPerMeter))
+        // Selected Active Route: calibrated `1.66m` real-world lane width (~55% of a 3.0m lane!)
+        // Clamped to `[4.0pt .. 10.2pt]` on screen so it stays bold at overview zoom AND fits strictly inside 1 lane at street zoom!
+        let minScreenPt: CGFloat = 4.0 * invZoom
+        let maxScreenPt: CGFloat = 10.2 * invZoom
+        let coreWidth = max(minScreenPt, min(maxScreenPt, 1.66 * ptsPerMeter))
+        let casingWidth = coreWidth + max(1.3 * invZoom, min(2.6 * invZoom, 0.38 * ptsPerMeter))
 
         let casingColor = isMoto
-            ? UIColor(red: 6/255, green: 95/255, blue: 70/255, alpha: 0.96).cgColor
-            : UIColor(red: 76/255, green: 29/255, blue: 149/255, alpha: 0.96).cgColor
+            ? UIColor(red: 6/255, green: 78/255, blue: 59/255, alpha: 0.98).cgColor
+            : UIColor(red: 59/255, green: 7/255, blue: 100/255, alpha: 0.98).cgColor
         let coreColor = isMoto
-            ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.97).cgColor
-            : UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.98).cgColor
+            ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.99).cgColor
+            : UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.99).cgColor
+        let sheenColor = isMoto
+            ? UIColor(red: 110/255, green: 231/255, blue: 183/255, alpha: 0.55).cgColor
+            : UIColor(red: 196/255, green: 181/255, blue: 253/255, alpha: 0.55).cgColor
 
         ctx.saveGState()
         ctx.setLineCap(.round)
@@ -386,12 +389,18 @@ final class NavRoutePolylineRenderer: MKOverlayRenderer {
         ctx.addPath(path)
         ctx.strokePath()
 
-        // 3. Crisp White Directional Lane-Flow Chevrons (`❯`) every 20m along the lane & lane-change S-curves (Z14.6+)
-        if zoomLevel >= 14.6 && coreWidth >= 3.2 * invZoom {
-            let spacing = max(16.0 * invZoom, 19.0 * ptsPerMeter)
-            let chevHalfW = coreWidth * 0.29
-            let chevLen = coreWidth * 0.32
-            let chevStroke = max(0.85 * invZoom, coreWidth * 0.17)
+        // 2B. Subtle glossy center sheen so 3D lane trajectory looks crisp and dimensional
+        ctx.setStrokeColor(sheenColor)
+        ctx.setLineWidth(coreWidth * 0.34)
+        ctx.addPath(path)
+        ctx.strokePath()
+
+        // 3. Crisp White Directional Lane-Flow Chevrons (`❯`) every 17m along the lane & lane-change S-curves (Z14.0+)
+        if zoomLevel >= 14.0 && coreWidth >= 3.2 * invZoom {
+            let spacing = max(15.0 * invZoom, 17.5 * ptsPerMeter)
+            let chevHalfW = coreWidth * 0.31
+            let chevLen = coreWidth * 0.34
+            let chevStroke = max(0.95 * invZoom, coreWidth * 0.185)
 
             ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.95).cgColor)
             ctx.setLineWidth(chevStroke)

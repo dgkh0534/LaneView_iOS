@@ -139,6 +139,8 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         let taperAsphaltQuads: [MKMapPoint]
         let taperCasingQuads: [MKMapPoint]
         let widthM: CGFloat
+        let startRoundCapRadiusM: CGFloat
+        let endRoundCapRadiusM: CGFloat
         let isMajor: Bool
         let layer: Int
         let isBridge: Bool
@@ -173,6 +175,28 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         let isBridge: Bool
     }
 
+    private struct RenderStopBar {
+        let startPoint: MKMapPoint
+        let endPoint: MKMapPoint
+        let layer: Int
+        let isBridge: Bool
+    }
+
+    private struct RenderGoreChevron {
+        let boundaryPoints: [MKMapPoint]
+        let chevronStrokes: [[MKMapPoint]]
+        let layer: Int
+        let isBridge: Bool
+    }
+
+    private struct RenderMapSign {
+        let mapPoint: MKMapPoint
+        let kind: MapVnSignKind
+        let priority: Int
+        let layer: Int
+        let isBridge: Bool
+    }
+
     private struct RenderLabel {
         let mapPoint: MKMapPoint
         let text: String
@@ -196,6 +220,9 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         let dividersByLayer: [Int: [RenderDivider]]
         let arrowsByLayer: [Int: [RenderArrow]]
         let crosswalksByLayer: [Int: [RenderCrosswalk]]
+        let stopBarsByLayer: [Int: [RenderStopBar]]
+        let goreChevronsByLayer: [Int: [RenderGoreChevron]]
+        let mapSignsByLayer: [Int: [RenderMapSign]]
         let labelsByLayer: [Int: [RenderLabel]]
         let guidanceLanesByLayer: [Int: [RenderGuidanceLane]]
     }
@@ -231,6 +258,9 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         var seenSurfaceIds = Set<Int64>()
         var seenArrowKeys = Set<String>()
         var seenCrosswalkIds = Set<Int64>()
+        var seenStopBarKeys = Set<String>()
+        var seenGoreIds = Set<String>()
+        var seenSignIds = Set<String>()
         var seenLabelIds = Set<Int64>()
         var seenCenterlineKeys = Set<String>()
 
@@ -238,6 +268,9 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         var divMap: [Int: [RenderDivider]] = [:]
         var arrMap: [Int: [RenderArrow]] = [:]
         var cwMap: [Int: [RenderCrosswalk]] = [:]
+        var sbMap: [Int: [RenderStopBar]] = [:]
+        var goreMap: [Int: [RenderGoreChevron]] = [:]
+        var signMap: [Int: [RenderMapSign]] = [:]
         var lblMap: [Int: [RenderLabel]] = [:]
         var guideMap: [Int: [RenderGuidanceLane]] = [:]
         var allLayers = Set<Int>()
@@ -265,6 +298,8 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     taperAsphaltQuads: taperAsphalt,
                     taperCasingQuads: taperCasing,
                     widthM: CGFloat(max(3.2, s.widthM)),
+                    startRoundCapRadiusM: CGFloat(max(0.0, s.startRoundCapRadiusM)),
+                    endRoundCapRadiusM: CGFloat(max(0.0, s.endRoundCapRadiusM)),
                     isMajor: s.isMajor,
                     layer: grade,
                     isBridge: s.isBridge || grade > 0,
@@ -275,7 +310,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
 
             for d in tile.laneDividers where d.coordinates.count >= 2 {
-                guard tileAcceptedRoadIds.contains(d.roadId) else { continue }
+                guard tileAcceptedRoadIds.contains(d.roadId) || d.kind == .intersectionGuideArc else { continue }
                 let grade = Self.effectiveGrade(layer: d.layer, isBridge: d.isBridge, isTunnel: d.isTunnel)
                 allLayers.insert(grade)
                 let mps = d.coordinates.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
@@ -315,6 +350,48 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     isTrafficSignal: cw.isTrafficSignal,
                     layer: grade,
                     isBridge: cw.isBridge || grade > 0
+                ))
+            }
+
+            for sb in tile.stopBars {
+                let sbKey = "\(sb.roadId)_\(Int((sb.startCoord.latitude * 10000).rounded()))"
+                if !seenStopBarKeys.insert(sbKey).inserted { continue }
+                let grade = Self.effectiveGrade(layer: sb.layer, isBridge: sb.isBridge, isTunnel: false)
+                allLayers.insert(grade)
+                sbMap[grade, default: []].append(RenderStopBar(
+                    startPoint: MKMapPoint(CLLocationCoordinate2D(latitude: sb.startCoord.latitude, longitude: sb.startCoord.longitude)),
+                    endPoint: MKMapPoint(CLLocationCoordinate2D(latitude: sb.endCoord.latitude, longitude: sb.endCoord.longitude)),
+                    layer: grade,
+                    isBridge: sb.isBridge || grade > 0
+                ))
+            }
+
+            for gc in tile.goreChevrons where gc.boundaryCoords.count >= 3 {
+                if !seenGoreIds.insert(gc.id).inserted { continue }
+                let grade = Self.effectiveGrade(layer: gc.layer, isBridge: gc.isBridge, isTunnel: false)
+                allLayers.insert(grade)
+                let bPts = gc.boundaryCoords.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+                let cStrokes = gc.chevronStrokes.map { stroke in
+                    stroke.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+                }
+                goreMap[grade, default: []].append(RenderGoreChevron(
+                    boundaryPoints: bPts,
+                    chevronStrokes: cStrokes,
+                    layer: grade,
+                    isBridge: gc.isBridge || grade > 0
+                ))
+            }
+
+            for ms in tile.mapSigns {
+                if !seenSignIds.insert(ms.id).inserted { continue }
+                let grade = Self.effectiveGrade(layer: ms.layer, isBridge: ms.isBridge, isTunnel: false)
+                allLayers.insert(grade)
+                signMap[grade, default: []].append(RenderMapSign(
+                    mapPoint: MKMapPoint(CLLocationCoordinate2D(latitude: ms.coordinate.latitude, longitude: ms.coordinate.longitude)),
+                    kind: ms.kind,
+                    priority: ms.priority,
+                    layer: grade,
+                    isBridge: ms.isBridge || grade > 0
                 ))
             }
 
@@ -369,6 +446,9 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             dividersByLayer: divMap,
             arrowsByLayer: arrMap,
             crosswalksByLayer: cwMap,
+            stopBarsByLayer: sbMap,
+            goreChevronsByLayer: goreMap,
+            mapSignsByLayer: signMap,
             labelsByLayer: lblMap,
             guidanceLanesByLayer: guideMap
         )
@@ -439,32 +519,33 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         guard ptsPerMeter > 0.0001 else { return }
 
         let isDark = geom.isDarkMode
-        // Smooth multi-zoom LOD so lane dividers stay visible in 3D pitched horizon tiles & medium zoom!
+        let invZoom: CGFloat = 1.0 / max(1e-6, CGFloat(zoomScale))
+        // Smooth multi-zoom LOD so lane dividers, arrows & QCVN signs stay razor-sharp across 2D & 60° 3D pitch!
         let showLocalStreets = (zoomLevel >= 12.6)
-        let showDetailedLanes = (zoomLevel >= 13.5)
-        let showCrosswalks = (zoomLevel >= 14.3)
-        let showArrows = (zoomLevel >= 14.8)
-        let detailAlpha: CGFloat = (zoomLevel >= 14.5) ? 1.0 : (showDetailedLanes ? 0.86 : 0.0)
+        let showDetailedLanes = (zoomLevel >= 13.3)
+        let showCrosswalks = (zoomLevel >= 14.0)
+        let showArrows = (zoomLevel >= 14.3)
+        let detailAlpha: CGFloat = (zoomLevel >= 14.0) ? 1.0 : (showDetailedLanes ? 0.92 : 0.0)
         let surfaceAlpha: CGFloat = CGFloat(min(1.0, max(0.0, (zoomLevel - 11.0) / 0.8)))
 
         // Exact pixel-matched iOS 18 MKStandardMapConfiguration(.flat, .muted) land colors on iPhone 16 Pro:
-        // Dark Land = RGB(35, 44, 61), Light Land = RGB(247, 247, 240) — tight corridor mask erases ghost roads cleanly!
         let landMaskColor = isDark
             ? UIColor(red: 35/255, green: 44/255, blue: 61/255, alpha: surfaceAlpha).cgColor
             : UIColor(red: 247/255, green: 247/255, blue: 240/255, alpha: surfaceAlpha).cgColor
 
-        // High-contrast GOFA SuperMap Cartographic Asphalt Palette
+        // High-Contrast Razor-Sharp xADAS/GOFA Cartographic Asphalt & Pure Traffic Paint Palette!
         let asphaltColor = isDark
-            ? UIColor(red: 52/255, green: 64/255, blue: 84/255, alpha: surfaceAlpha).cgColor
-            : UIColor(red: 130/255, green: 138/255, blue: 152/255, alpha: surfaceAlpha).cgColor
+            ? UIColor(red: 38/255, green: 46/255, blue: 62/255, alpha: surfaceAlpha).cgColor
+            : UIColor(red: 90/255, green: 100/255, blue: 116/255, alpha: surfaceAlpha).cgColor
         let outerCurbWhite = isDark
-            ? UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 0.78 * surfaceAlpha).cgColor
-            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.96 * surfaceAlpha).cgColor
-        let bridgeShadowColor = UIColor(red: 10/255, green: 15/255, blue: 26/255, alpha: (isDark ? 0.42 : 0.26) * surfaceAlpha).cgColor
-        let dashedWhite = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.94 * detailAlpha).cgColor
-        let centerYellow = UIColor(red: 245/255, green: 184/255, blue: 46/255, alpha: 0.94 * detailAlpha).cgColor
+            ? UIColor(red: 238/255, green: 244/255, blue: 252/255, alpha: 0.94 * surfaceAlpha).cgColor
+            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.99 * surfaceAlpha).cgColor
+        let bridgeShadowColor = UIColor(red: 8/255, green: 12/255, blue: 22/255, alpha: (isDark ? 0.48 : 0.30) * surfaceAlpha).cgColor
+        let dashedWhite = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.99 * detailAlpha).cgColor
+        let centerYellow = UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 0.99 * detailAlpha).cgColor
+        let guideArcWhite = UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.65 * detailAlpha).cgColor
         let tunnelAsphalt = UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 0.24 * surfaceAlpha).cgColor
-        let tunnelDash = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.74 * surfaceAlpha).cgColor
+        let tunnelDash = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.78 * surfaceAlpha).cgColor
 
         let visibleRect = mapRect.insetBy(dx: -mapRect.width * 0.25, dy: -mapRect.height * 0.25)
 
@@ -526,61 +607,69 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     ctx.restoreGState()
                 }
 
-                // STAGE 1: Unified Outer White Curb Casing Pass (Ground roads weld together so side-street mouths open seamlessly!)
+                // STAGE 1: Unified Outer White Curb Casing Pass (Explicit per-end join disks -> ZERO white U-shaped rings across roads!)
                 if grade == 0 && !activeSurfaces.isEmpty {
                     ctx.saveGState()
                     ctx.setStrokeColor(outerCurbWhite)
                     ctx.setFillColor(outerCurbWhite)
                     ctx.setLineJoin(.round)
-                    let curbTotalAddM: CGFloat = CGFloat(LaneTileCacheManager.outerCurbMarginM * 2.0)
+                    ctx.setLineCap(.butt)
+                    let curbMarginM = CGFloat(LaneTileCacheManager.outerCurbMarginM)
+                    let curbTotalAddM = curbMarginM * 2.0
                     for surf in activeSurfaces {
+                        let pts = toCG(surf.mapPoints)
+                        guard pts.count >= 2 else { continue }
                         if !surf.taperCasingQuads.isEmpty {
                             fillQuadStrip(toCG(surf.taperCasingQuads), in: ctx)
                         } else {
-                            let pts = toCG(surf.mapPoints)
-                            guard pts.count >= 2 else { continue }
-                            ctx.setLineCap((surf.flatStartCap && surf.flatEndCap) ? .butt : .round)
-                            ctx.setLineWidth(max(1.4, (surf.widthM + curbTotalAddM) * ptsPerMeter))
+                            ctx.setLineWidth(max(1.5 * invZoom, (surf.widthM + curbTotalAddM) * ptsPerMeter))
                             strokePolyline(pts, in: ctx)
+                        }
+                        if surf.startRoundCapRadiusM > 0.05, let p0 = pts.first {
+                            let r = (surf.startRoundCapRadiusM + curbMarginM) * ptsPerMeter
+                            ctx.fillEllipse(in: CGRect(x: p0.x - r, y: p0.y - r, width: r * 2, height: r * 2))
+                        }
+                        if surf.endRoundCapRadiusM > 0.05, let pN = pts.last {
+                            let r = (surf.endRoundCapRadiusM + curbMarginM) * ptsPerMeter
+                            ctx.fillEllipse(in: CGRect(x: pN.x - r, y: pN.y - r, width: r * 2, height: r * 2))
                         }
                     }
                     ctx.restoreGState()
                 }
 
-                // STAGE 2: Unified Monolithic Road Asphalt Surface (`#2A303C` dark / GOFA slate light)
-                // Drawn ON TOP OF Stage 1 across all roads in this grade, eliminating ALL pill rings & V-notches!
+                // STAGE 2: Unified Monolithic High-Contrast Road Asphalt Surface
+                // Drawn ON TOP OF Stage 1 across all roads in this grade, eliminating ALL pill rings, steps & V-notches!
                 if !activeSurfaces.isEmpty {
                     ctx.saveGState()
                     let fillCol = (grade < 0) ? tunnelAsphalt : asphaltColor
                     ctx.setStrokeColor(fillCol)
                     ctx.setFillColor(fillCol)
                     ctx.setLineJoin(.round)
+                    ctx.setLineCap(.butt)
 
                     for surf in activeSurfaces {
+                        let pts = toCG(surf.mapPoints)
+                        guard pts.count >= 2 else { continue }
                         if !surf.taperAsphaltQuads.isEmpty {
                             fillQuadStrip(toCG(surf.taperAsphaltQuads), in: ctx)
-                            let pts = toCG(surf.mapPoints)
-                            if !surf.flatStartCap, let p0 = pts.first {
-                                let r = surf.widthM * 0.5 * ptsPerMeter
-                                ctx.fillEllipse(in: CGRect(x: p0.x - r, y: p0.y - r, width: r * 2, height: r * 2))
-                            }
                         } else {
-                            let pts = toCG(surf.mapPoints)
-                            guard pts.count >= 2 else { continue }
-                            if grade > 0 {
-                                ctx.setLineCap(.butt)
-                            } else {
-                                ctx.setLineCap((surf.flatStartCap && surf.flatEndCap) ? .butt : .round)
-                            }
-                            ctx.setLineWidth(max(1.1, surf.widthM * ptsPerMeter))
+                            ctx.setLineWidth(max(1.2 * invZoom, surf.widthM * ptsPerMeter))
                             strokePolyline(pts, in: ctx)
+                        }
+                        if grade == 0 && surf.startRoundCapRadiusM > 0.05, let p0 = pts.first {
+                            let r = surf.startRoundCapRadiusM * ptsPerMeter
+                            ctx.fillEllipse(in: CGRect(x: p0.x - r, y: p0.y - r, width: r * 2, height: r * 2))
+                        }
+                        if grade == 0 && surf.endRoundCapRadiusM > 0.05, let pN = pts.last {
+                            let r = surf.endRoundCapRadiusM * ptsPerMeter
+                            ctx.fillEllipse(in: CGRect(x: pN.x - r, y: pN.y - r, width: r * 2, height: r * 2))
                         }
                     }
                     ctx.restoreGState()
                 }
             }
 
-            // STAGE 3: LANE DIVIDERS (`center_double_yellow`, `center_dashed_yellow`, `lane_dashed_white`, bridge parapets)
+            // STAGE 3: RAZOR-SHARP LANE DIVIDERS, SOLID CHANNELIZATION LINES & INTERSECTION GUIDE ARCS
             if let dividers = geom.dividersByLayer[grade], !dividers.isEmpty {
                 for div in dividers where intersectsTile(div.mapPoints) {
                     if div.kind == .tunnelCenterDashed {
@@ -590,14 +679,15 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                         ctx.setStrokeColor(tunnelDash)
                         ctx.setLineCap(.butt)
                         ctx.setLineJoin(.round)
-                        ctx.setLineWidth(max(1.1, 0.38 * ptsPerMeter))
-                        ctx.setLineDash(phase: 0, lengths: [max(2.0, 3.8 * ptsPerMeter), max(1.8, 3.2 * ptsPerMeter)])
+                        ctx.setLineWidth(max(1.1 * invZoom, 0.38 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(2.0 * invZoom, 3.8 * ptsPerMeter), max(1.8 * invZoom, 3.2 * ptsPerMeter)])
                         strokePolyline(pts, in: ctx)
                         ctx.restoreGState()
                         continue
                     }
 
                     guard showDetailedLanes || div.kind == .edgeSolidWhite else { continue }
+                    if div.kind == .intersectionGuideArc && !showCrosswalks { continue }
                     let pts = toCG(div.mapPoints)
                     guard pts.count >= 2 else { continue }
 
@@ -607,20 +697,28 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     switch div.kind {
                     case .edgeSolidWhite:
                         ctx.setStrokeColor(outerCurbWhite)
-                        ctx.setLineWidth(max(0.75, 0.22 * ptsPerMeter))
+                        ctx.setLineWidth(max(1.05 * invZoom, 0.26 * ptsPerMeter))
                         ctx.setLineDash(phase: 0, lengths: [])
                     case .centerDoubleYellow:
                         ctx.setStrokeColor(centerYellow)
-                        ctx.setLineWidth(max(0.75, 0.18 * ptsPerMeter))
+                        ctx.setLineWidth(max(1.0 * invZoom, 0.22 * ptsPerMeter))
                         ctx.setLineDash(phase: 0, lengths: [])
                     case .dashedYellow:
                         ctx.setStrokeColor(centerYellow)
-                        ctx.setLineWidth(max(0.8, 0.22 * ptsPerMeter))
-                        ctx.setLineDash(phase: 0, lengths: [max(2.0, 3.0 * ptsPerMeter), max(2.2, 3.4 * ptsPerMeter)])
+                        ctx.setLineWidth(max(1.05 * invZoom, 0.25 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(2.4 * invZoom, 3.2 * ptsPerMeter), max(2.2 * invZoom, 3.2 * ptsPerMeter)])
                     case .dashedWhite:
                         ctx.setStrokeColor(dashedWhite)
-                        ctx.setLineWidth(max(0.8, 0.22 * ptsPerMeter))
-                        ctx.setLineDash(phase: 0, lengths: [max(1.8, 2.8 * ptsPerMeter), max(2.0, 3.0 * ptsPerMeter)])
+                        ctx.setLineWidth(max(1.05 * invZoom, 0.25 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(2.2 * invZoom, 3.0 * ptsPerMeter), max(2.2 * invZoom, 3.0 * ptsPerMeter)])
+                    case .solidWhite:
+                        ctx.setStrokeColor(dashedWhite)
+                        ctx.setLineWidth(max(1.25 * invZoom, 0.28 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [])
+                    case .intersectionGuideArc:
+                        ctx.setStrokeColor(guideArcWhite)
+                        ctx.setLineWidth(max(0.95 * invZoom, 0.20 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(1.8 * invZoom, 1.8 * ptsPerMeter), max(1.8 * invZoom, 1.8 * ptsPerMeter)])
                     case .tunnelCenterDashed:
                         break
                     }
@@ -629,7 +727,53 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 }
             }
 
-            // STAGE 4: ZEBRA CROSSWALKS, SOLID WHITE STOP LINES & MINI 3D TRAFFIC SIGNALS
+            // STAGE 3B: QCVN 4.1 Y-BIFURCATION GORE CHEVRON ISLANDS & QCVN 7.1 MAJOR INTERSECTION STOP BARS
+            if showCrosswalks, let gores = geom.goreChevronsByLayer[grade], !gores.isEmpty {
+                ctx.saveGState()
+                ctx.setStrokeColor(dashedWhite)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                for gore in gores where intersectsTile(gore.boundaryPoints) {
+                    let bPts = toCG(gore.boundaryPoints)
+                    if bPts.count >= 3 {
+                        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.35 * detailAlpha).cgColor)
+                        ctx.beginPath()
+                        ctx.move(to: bPts[0])
+                        for i in 1..<bPts.count { ctx.addLine(to: bPts[i]) }
+                        ctx.closePath()
+                        ctx.fillPath()
+
+                        ctx.setLineWidth(max(1.05 * invZoom, 0.24 * ptsPerMeter))
+                        strokePolyline(bPts, in: ctx)
+                    }
+                    ctx.setLineWidth(max(0.95 * invZoom, 0.22 * ptsPerMeter))
+                    for ch in gore.chevronStrokes {
+                        let cPts = toCG(ch)
+                        if cPts.count >= 3 {
+                            strokePolyline(cPts, in: ctx)
+                        }
+                    }
+                }
+                ctx.restoreGState()
+            }
+
+            if showCrosswalks, let sbs = geom.stopBarsByLayer[grade], !sbs.isEmpty {
+                ctx.saveGState()
+                ctx.setStrokeColor(dashedWhite)
+                ctx.setLineCap(.butt)
+                ctx.setLineWidth(max(1.6 * invZoom, 0.54 * ptsPerMeter))
+                for sb in sbs where visibleRect.contains(sb.startPoint) || visibleRect.contains(sb.endPoint) {
+                    let a = point(for: sb.startPoint)
+                    let b = point(for: sb.endPoint)
+                    ctx.beginPath()
+                    ctx.move(to: a)
+                    ctx.addLine(to: b)
+                    ctx.strokePath()
+                }
+                ctx.restoreGState()
+            }
+
+            // STAGE 4: ZEBRA CROSSWALKS, SOLID WHITE STOP LINES & ERECTED 3D STANDING TRAFFIC LIGHT POLES
             if showCrosswalks, let crosswalks = geom.crosswalksByLayer[grade], !crosswalks.isEmpty {
                 for cw in crosswalks where visibleRect.contains(cw.mapPoint) {
                     let p = point(for: cw.mapPoint)
@@ -644,17 +788,17 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
 
                     let usableW = max(1.6, (cw.roadWidthM - 1.0) * ptsPerMeter)
                     let barLen = 3.6 * ptsPerMeter
-                    let barW = max(0.8, 0.46 * ptsPerMeter)
-                    let step = 0.90 * ptsPerMeter
+                    let barW = max(1.0 * invZoom, 0.48 * ptsPerMeter)
+                    let step = 0.92 * ptsPerMeter
                     let barCount = max(3, Int((usableW / max(0.5, step)).rounded()))
                     let actualSpan = CGFloat(barCount - 1) * step
-                    ctx.setFillColor(UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.95 * detailAlpha).cgColor)
+                    ctx.setFillColor(UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.98 * detailAlpha).cgColor)
                     for i in 0..<barCount {
                         let yOff = -actualSpan * 0.5 + CGFloat(i) * step
                         ctx.fill(CGRect(x: -barLen * 0.5, y: yOff - barW * 0.5, width: barLen, height: barW))
                     }
 
-                    let stopThick = max(0.9, 0.50 * ptsPerMeter)
+                    let stopThick = max(1.5 * invZoom, 0.54 * ptsPerMeter)
                     let stopX = -3.0 * ptsPerMeter
                     if cw.isOneWay {
                         ctx.fill(CGRect(x: stopX - stopThick * 0.5, y: -patchW * 0.48, width: stopThick, height: patchW * 0.96))
@@ -668,21 +812,29 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                         let ty = sin(cw.angleRad)
                         let rx = -ty
                         let ry = tx
-                        let poleX = p.x - tx * (2.8 * ptsPerMeter) + rx * ((cw.roadWidthM * 0.5 + 2.2) * ptsPerMeter)
-                        let poleY = p.y - ty * (2.8 * ptsPerMeter) + ry * ((cw.roadWidthM * 0.5 + 2.2) * ptsPerMeter)
-                        drawMiniTrafficSignalPole(ctx: ctx, at: CGPoint(x: poleX, y: poleY), ppm: ptsPerMeter, alpha: detailAlpha)
+                        let poleX = p.x - tx * (2.6 * ptsPerMeter) + rx * ((cw.roadWidthM * 0.5 + 1.8) * ptsPerMeter)
+                        let poleY = p.y - ty * (2.6 * ptsPerMeter) + ry * ((cw.roadWidthM * 0.5 + 1.8) * ptsPerMeter)
+                        let armDir: CGFloat = (rx < 0) ? 1.0 : -1.0
+                        draw3DStandingMapTrafficLight(
+                            ctx: ctx,
+                            at: CGPoint(x: poleX, y: poleY),
+                            invZoom: invZoom,
+                            ppm: ptsPerMeter,
+                            armDir: armDir,
+                            alpha: detailAlpha
+                        )
                     }
                 }
             }
 
-            // STAGE 5: PAINTED LANE DIRECTION ARROWS (`lane-arrows`: 20m-45m before intersection)
+            // STAGE 5: ULTRA-CRISP PAINTED LANE DIRECTION ARROWS (with dark contrast micro-outline!)
             if showArrows, let arrows = geom.arrowsByLayer[grade], !arrows.isEmpty {
                 for arrow in arrows where visibleRect.contains(arrow.mapPoint) {
                     let p = point(for: arrow.mapPoint)
                     ctx.saveGState()
                     ctx.translateBy(x: p.x, y: p.y)
                     ctx.rotate(by: arrow.headingRad)
-                    drawPaintedLaneArrow(ctx: ctx, token: arrow.token, ppm: ptsPerMeter, alpha: 0.94 * detailAlpha)
+                    drawPaintedLaneArrow(ctx: ctx, token: arrow.token, ppm: ptsPerMeter, invZoom: invZoom, alpha: 0.99 * detailAlpha)
                     ctx.restoreGState()
                 }
             }
@@ -697,10 +849,9 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             }
 
             // STAGE 7: ROAD NAME LABELS (CoreText thread-safe with `2.0pt` `#1C2029` halo)
-            if zoomLevel >= 14.4, let labels = geom.labelsByLayer[grade], !labels.isEmpty {
-                let invZoom = 1.0 / max(1e-6, zoomScale)
+            if zoomLevel >= 14.3, let labels = geom.labelsByLayer[grade], !labels.isEmpty {
                 for lbl in labels where visibleRect.contains(lbl.mapPoint) {
-                    if zoomLevel < 15.3 && !lbl.isMajor { continue }
+                    if zoomLevel < 15.2 && !lbl.isMajor { continue }
                     let p = point(for: lbl.mapPoint)
                     drawRoadLabelWithHalo(
                         text: lbl.text,
@@ -710,6 +861,21 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                         isDark: isDark,
                         isMajor: lbl.isMajor,
                         in: ctx
+                    )
+                }
+            }
+
+            // STAGE 8: RICH VIETNAMESE QCVN 41:2019 3D ROADSIDE TRAFFIC SIGNPOSTS DIRECTLY ON THE MAP!
+            if zoomLevel >= 13.6, let signs = geom.mapSignsByLayer[grade], !signs.isEmpty {
+                let minPrio = (zoomLevel >= 15.1) ? 1 : ((zoomLevel >= 14.4) ? 2 : 3)
+                for ms in signs where ms.priority >= minPrio && visibleRect.contains(ms.mapPoint) {
+                    let p = point(for: ms.mapPoint)
+                    drawMapVietnameseSignPost(
+                        ctx: ctx,
+                        at: p,
+                        kind: ms.kind,
+                        invZoom: invZoom,
+                        isDark: isDark
                     )
                 }
             }
@@ -814,33 +980,37 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         ctx.restoreGState()
     }
 
-    /// Draws crisp painted white lane-direction arrows (origin at center, facing UP = -Y)
-    private func drawPaintedLaneArrow(ctx: CGContext, token: String, ppm: CGFloat, alpha: CGFloat) {
+    /// Draws razor-sharp high-contrast white lane-direction arrows with dark micro-outline (origin at center, facing UP = -Y)
+    private func drawPaintedLaneArrow(ctx: CGContext, token: String, ppm: CGFloat, invZoom: CGFloat = 1.0, alpha: CGFloat) {
         let parts = Set(token.split(separator: ";").map { String($0).trimmingCharacters(in: .whitespaces).lowercased() })
         let hasThrough = parts.isEmpty || parts.contains("through") || parts.contains("none")
         let hasLeft = parts.contains("left") || parts.contains("slight_left") || parts.contains("sharp_left")
         let hasRight = parts.contains("right") || parts.contains("slight_right") || parts.contains("sharp_right")
         let hasReverse = parts.contains("reverse")
 
+        let effPpm = max(ppm, 2.2 * invZoom)
         let white = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: alpha).cgColor
+        let darkHalo = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.72 * alpha).cgColor
+
         ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 1.4 * invZoom, color: darkHalo)
         ctx.setFillColor(white)
         ctx.setStrokeColor(white)
         ctx.setLineCap(.butt)
         ctx.setLineJoin(.round)
 
-        let stemW = max(0.9, 0.38 * ppm)
-        let shaftTop = -2.2 * ppm
-        let shaftBot = 2.4 * ppm
-        let headW = 1.08 * ppm
-        let headH = 1.35 * ppm
+        let stemW = max(1.25 * invZoom, 0.44 * effPpm)
+        let shaftTop = -2.35 * effPpm
+        let shaftBot = 2.50 * effPpm
+        let headW = 1.24 * effPpm
+        let headH = 1.48 * effPpm
 
         if hasThrough || (!hasLeft && !hasRight && !hasReverse) {
             ctx.fill(CGRect(x: -stemW * 0.5, y: shaftTop + headH * 0.65, width: stemW, height: shaftBot - (shaftTop + headH * 0.65)))
             ctx.beginPath()
             ctx.move(to: CGPoint(x: 0, y: shaftTop))
-            ctx.addLine(to: CGPoint(x: -headW * 0.65, y: shaftTop + headH))
-            ctx.addLine(to: CGPoint(x: headW * 0.65, y: shaftTop + headH))
+            ctx.addLine(to: CGPoint(x: -headW * 0.68, y: shaftTop + headH))
+            ctx.addLine(to: CGPoint(x: headW * 0.68, y: shaftTop + headH))
             ctx.closePath()
             ctx.fillPath()
         }
@@ -848,14 +1018,14 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         if hasLeft {
             ctx.setLineWidth(stemW)
             ctx.beginPath()
-            ctx.move(to: CGPoint(x: 0, y: hasThrough ? 0.55 * ppm : shaftBot))
-            ctx.addQuadCurve(to: CGPoint(x: -0.95 * ppm, y: -0.75 * ppm), control: CGPoint(x: -0.15 * ppm, y: -0.25 * ppm))
+            ctx.move(to: CGPoint(x: 0, y: hasThrough ? 0.55 * effPpm : shaftBot))
+            ctx.addQuadCurve(to: CGPoint(x: -1.02 * effPpm, y: -0.78 * effPpm), control: CGPoint(x: -0.16 * effPpm, y: -0.25 * effPpm))
             ctx.strokePath()
 
             ctx.beginPath()
-            ctx.move(to: CGPoint(x: -1.42 * ppm, y: -1.12 * ppm))
-            ctx.addLine(to: CGPoint(x: -0.50 * ppm, y: -1.18 * ppm))
-            ctx.addLine(to: CGPoint(x: -1.06 * ppm, y: -0.22 * ppm))
+            ctx.move(to: CGPoint(x: -1.55 * effPpm, y: -1.18 * effPpm))
+            ctx.addLine(to: CGPoint(x: -0.52 * effPpm, y: -1.25 * effPpm))
+            ctx.addLine(to: CGPoint(x: -1.12 * effPpm, y: -0.20 * effPpm))
             ctx.closePath()
             ctx.fillPath()
         }
@@ -863,64 +1033,410 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         if hasRight {
             ctx.setLineWidth(stemW)
             ctx.beginPath()
-            ctx.move(to: CGPoint(x: 0, y: hasThrough ? 0.55 * ppm : shaftBot))
-            ctx.addQuadCurve(to: CGPoint(x: 0.95 * ppm, y: -0.75 * ppm), control: CGPoint(x: 0.15 * ppm, y: -0.25 * ppm))
+            ctx.move(to: CGPoint(x: 0, y: hasThrough ? 0.55 * effPpm : shaftBot))
+            ctx.addQuadCurve(to: CGPoint(x: 1.02 * effPpm, y: -0.78 * effPpm), control: CGPoint(x: 0.16 * effPpm, y: -0.25 * effPpm))
             ctx.strokePath()
 
             ctx.beginPath()
-            ctx.move(to: CGPoint(x: 1.42 * ppm, y: -1.12 * ppm))
-            ctx.addLine(to: CGPoint(x: 0.50 * ppm, y: -1.18 * ppm))
-            ctx.addLine(to: CGPoint(x: 1.06 * ppm, y: -0.22 * ppm))
+            ctx.move(to: CGPoint(x: 1.55 * effPpm, y: -1.18 * effPpm))
+            ctx.addLine(to: CGPoint(x: 0.52 * effPpm, y: -1.25 * effPpm))
+            ctx.addLine(to: CGPoint(x: 1.12 * effPpm, y: -0.20 * effPpm))
             ctx.closePath()
             ctx.fillPath()
         }
 
         if hasReverse && !hasLeft {
-            ctx.setLineWidth(stemW * 0.85)
+            ctx.setLineWidth(stemW * 0.90)
             ctx.beginPath()
-            ctx.move(to: CGPoint(x: 0.25 * ppm, y: 1.4 * ppm))
-            ctx.addLine(to: CGPoint(x: 0.25 * ppm, y: -0.55 * ppm))
-            ctx.addArc(center: CGPoint(x: -0.40 * ppm, y: -0.55 * ppm), radius: 0.65 * ppm, startAngle: 0, endAngle: .pi, clockwise: true)
-            ctx.addLine(to: CGPoint(x: -1.05 * ppm, y: 0.65 * ppm))
+            ctx.move(to: CGPoint(x: 0.28 * effPpm, y: 1.5 * effPpm))
+            ctx.addLine(to: CGPoint(x: 0.28 * effPpm, y: -0.55 * effPpm))
+            ctx.addArc(center: CGPoint(x: -0.42 * effPpm, y: -0.55 * effPpm), radius: 0.70 * effPpm, startAngle: 0, endAngle: .pi, clockwise: true)
+            ctx.addLine(to: CGPoint(x: -1.12 * effPpm, y: 0.70 * effPpm))
             ctx.strokePath()
         }
         ctx.restoreGState()
     }
 
-    /// Miniature roadside 3D traffic signal & camera icon matching GOFA SuperMap
-    private func drawMiniTrafficSignalPole(ctx: CGContext, at pt: CGPoint, ppm: CGFloat, alpha: CGFloat) {
-        let s = max(0.9, min(1.5, ppm * 0.22))
+    /// Erected 3D Standing Cantilever Traffic Light Mast (`Cây đèn đỏ dựng 3D`) on the Map!
+    /// Scaled properly in screen points (`invZoom`) + meters (`ppm`) so every signalized intersection
+    /// displays a crisp, unmistakable 3D metallic pole, overhang arm, hooded signal box & glowing Red/Amber/Green lenses!
+    private func draw3DStandingMapTrafficLight(
+        ctx: CGContext,
+        at pt: CGPoint,
+        invZoom: CGFloat,
+        ppm: CGFloat,
+        armDir: CGFloat,
+        alpha: CGFloat
+    ) {
+        let u = max(1.08 * invZoom, min(2.4 * invZoom, 0.24 * ppm))
         ctx.saveGState()
         ctx.setAlpha(alpha)
         ctx.translateBy(x: pt.x, y: pt.y)
 
-        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.25).cgColor)
-        ctx.fillEllipse(in: CGRect(x: -4.2 * s, y: 2.2 * s, width: 8.4 * s, height: 2.4 * s))
-
-        ctx.setStrokeColor(UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 0.95).cgColor)
-        ctx.setLineWidth(1.5 * s)
+        // 1. Diagonal 3D Ground Cast Shadow across sidewalk
+        ctx.setStrokeColor(UIColor.black.withAlphaComponent(0.32).cgColor)
+        ctx.setLineWidth(2.2 * u)
         ctx.setLineCap(.round)
-        ctx.move(to: CGPoint(x: 0, y: 3.2 * s))
-        ctx.addLine(to: CGPoint(x: 0, y: -4.0 * s))
-        ctx.addLine(to: CGPoint(x: -4.0 * s, y: -4.0 * s))
+        ctx.beginPath()
+        ctx.move(to: .zero)
+        ctx.addLine(to: CGPoint(x: 7.5 * u, y: 3.6 * u))
+        ctx.addLine(to: CGPoint(x: 7.5 * u + armDir * 7.0 * u, y: 4.8 * u))
         ctx.strokePath()
 
-        let box = CGRect(x: -6.0 * s, y: -6.6 * s, width: 3.2 * s, height: 5.6 * s)
-        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.96).cgColor)
-        ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 0.9 * s).cgPath)
-        ctx.fillPath()
+        // 2. Concrete Pedestal Base Flange
+        ctx.setFillColor(UIColor(red: 71/255, green: 85/255, blue: 105/255, alpha: 0.96).cgColor)
+        ctx.fillEllipse(in: CGRect(x: -2.6 * u, y: -1.2 * u, width: 5.2 * u, height: 2.4 * u))
 
-        let dotR = 0.62 * s
-        let cx = box.midX
-        ctx.setFillColor(UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1).cgColor)
-        ctx.fillEllipse(in: CGRect(x: cx - dotR, y: box.minY + 1.0 * s - dotR, width: dotR * 2, height: dotR * 2))
-        ctx.setFillColor(UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1).cgColor)
-        ctx.fillEllipse(in: CGRect(x: cx - dotR, y: box.midY - dotR, width: dotR * 2, height: dotR * 2))
-        ctx.setFillColor(UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1).cgColor)
-        ctx.fillEllipse(in: CGRect(x: cx - dotR, y: box.maxY - 1.0 * s - dotR, width: dotR * 2, height: dotR * 2))
+        // 3. 3D Cylindrical Galvanized Steel Mast + Overhang Cantilever Arm + Tension Stay
+        let mastTopY = -20.5 * u
+        let armEndX = armDir * 12.0 * u
+        let armEndY = -21.2 * u
 
-        ctx.setFillColor(UIColor(red: 217/255, green: 119/255, blue: 6/255, alpha: 0.95).cgColor)
-        ctx.fill(CGRect(x: -1.8 * s, y: -5.6 * s, width: 3.2 * s, height: 1.4 * s))
+        // Dark 3D pole shadow edge
+        ctx.setStrokeColor(UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.98).cgColor)
+        ctx.setLineWidth(2.4 * u)
+        ctx.setLineJoin(.round)
+        ctx.beginPath()
+        ctx.move(to: .zero)
+        ctx.addLine(to: CGPoint(x: 0, y: mastTopY))
+        ctx.addLine(to: CGPoint(x: armEndX, y: armEndY))
+        ctx.strokePath()
+
+        // Metallic silver 3D pole highlight
+        ctx.setStrokeColor(UIColor(red: 186/255, green: 198/255, blue: 214/255, alpha: 0.98).cgColor)
+        ctx.setLineWidth(1.25 * u)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: -0.35 * u, y: -0.5 * u))
+        ctx.addLine(to: CGPoint(x: -0.35 * u, y: mastTopY))
+        ctx.addLine(to: CGPoint(x: armEndX, y: armEndY - 0.3 * u))
+        ctx.strokePath()
+
+        // Diagonal corner knee-brace between pole & cantilever arm
+        ctx.setStrokeColor(UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.95).cgColor)
+        ctx.setLineWidth(1.0 * u)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: 0, y: mastTopY + 3.8 * u))
+        ctx.addLine(to: CGPoint(x: armDir * 3.8 * u, y: mastTopY + 0.2 * u))
+        ctx.strokePath()
+
+        // 4. 3D Extruded Dark Signal Head Housing mounted on cantilever arm
+        let headCenter = CGPoint(x: armDir * 8.6 * u, y: armEndY + 0.4 * u)
+        let boxW = 5.4 * u
+        let boxH = 12.2 * u
+        let boxRect = CGRect(x: headCenter.x - boxW * 0.5, y: headCenter.y - boxH * 0.32, width: boxW, height: boxH)
+
+        // 3D depth side bevel + white retroreflective border plate (Vietnamese signal backboard!)
+        let backPlate = boxRect.insetBy(dx: -0.8 * u, dy: -0.8 * u)
+        ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.98).cgColor)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.92).cgColor)
+        ctx.setLineWidth(0.85 * u)
+        ctx.addPath(UIBezierPath(roundedRect: backPlate, cornerRadius: 1.8 * u).cgPath)
+        ctx.drawPath(using: .fillStroke)
+
+        // 5. Three Vivid Glowing 3D LED Signal Lenses (Red, Amber, Emerald Green)
+        let lensR = 1.45 * u
+        let redY = boxRect.minY + 2.3 * u
+        let ambY = boxRect.midY
+        let grnY = boxRect.maxY - 2.3 * u
+
+        // Soft red signal halo so traffic lights pop clearly on 3D map
+        ctx.setFillColor(UIColor(red: 255/255, green: 59/255, blue: 48/255, alpha: 0.34).cgColor)
+        ctx.fillEllipse(in: CGRect(x: headCenter.x - lensR * 2.1, y: redY - lensR * 2.1, width: lensR * 4.2, height: lensR * 4.2))
+
+        ctx.setFillColor(UIColor(red: 255/255, green: 59/255, blue: 48/255, alpha: 1.0).cgColor)
+        ctx.fillEllipse(in: CGRect(x: headCenter.x - lensR, y: redY - lensR, width: lensR * 2, height: lensR * 2))
+
+        ctx.setFillColor(UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 1.0).cgColor)
+        ctx.fillEllipse(in: CGRect(x: headCenter.x - lensR, y: ambY - lensR, width: lensR * 2, height: lensR * 2))
+
+        ctx.setFillColor(UIColor(red: 34/255, green: 197/255, blue: 94/255, alpha: 1.0).cgColor)
+        ctx.fillEllipse(in: CGRect(x: headCenter.x - lensR, y: grnY - lensR, width: lensR * 2, height: lensR * 2))
+
+        ctx.restoreGState()
+    }
+
+    /// Thread-safe CoreText centered label helper for 3D Map Signposts (runs safely on MapKit background worker threads!)
+    private func drawCenteredCoreText(_ text: String, fontName: String = "HelveticaNeue-Bold", fontSize: CGFloat, color: CGColor, at center: CGPoint, in ctx: CGContext) {
+        let ctFont = CTFontCreateWithName(fontName as CFString, fontSize, nil)
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color
+        ]
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let capOffset = (ascent - descent) * 0.38
+
+        ctx.saveGState()
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        ctx.textMatrix = .identity
+        ctx.setTextDrawingMode(.fill)
+        ctx.textPosition = CGPoint(x: -width * 0.5, y: -capOffset)
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+    }
+
+    /// Renders Authentic Vietnamese QCVN 41:2019 3D Standing Roadside Traffic Signposts Directly on the Map!
+    private func drawMapVietnameseSignPost(
+        ctx: CGContext,
+        at pt: CGPoint,
+        kind: MapVnSignKind,
+        invZoom: CGFloat,
+        isDark: Bool
+    ) {
+        let u = 1.0 * invZoom
+        let r: CGFloat = 8.8 * u
+        let poleH: CGFloat = 10.5 * u
+        let center = CGPoint(x: pt.x, y: pt.y - poleH - r * 0.85)
+        let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2.0, height: r * 2.0)
+
+        let qcvnRed = UIColor(red: 225/255, green: 29/255, blue: 36/255, alpha: 1.0).cgColor
+        let qcvnBlue = UIColor(red: 2/255, green: 102/255, blue: 190/255, alpha: 1.0).cgColor
+        let qcvnAmber = UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 1.0).cgColor
+        let pureWhite = UIColor.white.cgColor
+        let pureBlack = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1.0).cgColor
+
+        ctx.saveGState()
+
+        // 1. Ground shadow + 3D metallic signpost mast
+        ctx.setFillColor(UIColor.black.withAlphaComponent(isDark ? 0.38 : 0.24).cgColor)
+        ctx.fillEllipse(in: CGRect(x: pt.x - 3.6 * u, y: pt.y - 1.3 * u, width: 7.2 * u, height: 2.6 * u))
+
+        ctx.setStrokeColor(UIColor(red: 71/255, green: 85/255, blue: 105/255, alpha: 0.96).cgColor)
+        ctx.setLineWidth(2.1 * u)
+        ctx.setLineCap(.round)
+        ctx.beginPath()
+        ctx.move(to: pt)
+        ctx.addLine(to: CGPoint(x: center.x, y: center.y + r * 0.6))
+        ctx.strokePath()
+
+        ctx.setStrokeColor(UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 0.95).cgColor)
+        ctx.setLineWidth(0.95 * u)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: pt.x - 0.3 * u, y: pt.y))
+        ctx.addLine(to: CGPoint(x: center.x - 0.3 * u, y: center.y + r * 0.6))
+        ctx.strokePath()
+
+        func drawRedProhibitionDisc() {
+            ctx.setFillColor(pureWhite)
+            ctx.fillEllipse(in: rect.insetBy(dx: -0.9 * u, dy: -0.9 * u))
+            ctx.setFillColor(pureWhite)
+            ctx.fillEllipse(in: rect)
+            ctx.setStrokeColor(qcvnRed)
+            ctx.setLineWidth(2.5 * u)
+            ctx.strokeEllipse(in: rect.insetBy(dx: 1.25 * u, dy: 1.25 * u))
+        }
+
+        func drawRedDiagonalSlash() {
+            ctx.setStrokeColor(qcvnRed)
+            ctx.setLineWidth(2.2 * u)
+            ctx.setLineCap(.butt)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: center.x - r * 0.56, y: center.y - r * 0.56))
+            ctx.addLine(to: CGPoint(x: center.x + r * 0.56, y: center.y + r * 0.56))
+            ctx.strokePath()
+        }
+
+        func drawWarningTriangle(inverted: Bool = false) {
+            let triR = r * 1.12
+            let pTop = CGPoint(x: center.x, y: center.y + (inverted ? triR * 0.95 : -triR * 0.95))
+            let pL = CGPoint(x: center.x - triR * 0.96, y: center.y + (inverted ? -triR * 0.65 : triR * 0.72))
+            let pR = CGPoint(x: center.x + triR * 0.96, y: center.y + (inverted ? -triR * 0.65 : triR * 0.72))
+            ctx.setFillColor(inverted ? pureWhite : qcvnAmber)
+            ctx.setStrokeColor(qcvnRed)
+            ctx.setLineWidth(2.2 * u)
+            ctx.setLineJoin(.round)
+            ctx.beginPath()
+            ctx.move(to: pTop)
+            ctx.addLine(to: pR)
+            ctx.addLine(to: pL)
+            ctx.closePath()
+            ctx.drawPath(using: .fillStroke)
+        }
+
+        // 2. Crisp Vector QCVN 41:2019 Sign Plate
+        switch kind {
+        case .speedLimit(let spd):
+            drawRedProhibitionDisc()
+            let fSize: CGFloat = (spd >= 100 ? 6.8 : 8.2) * u
+            drawCenteredCoreText("\(spd)", fontSize: fSize, color: pureBlack, at: center, in: ctx)
+
+        case .noEntry:
+            ctx.setFillColor(pureWhite)
+            ctx.fillEllipse(in: rect.insetBy(dx: -0.9 * u, dy: -0.9 * u))
+            ctx.setFillColor(qcvnRed)
+            ctx.fillEllipse(in: rect)
+            ctx.setFillColor(pureWhite)
+            ctx.fill(CGRect(x: center.x - r * 0.64, y: center.y - r * 0.20, width: r * 1.28, height: r * 0.40))
+
+        case .noLeftTurn, .noRightTurn:
+            drawRedProhibitionDisc()
+            let dir: CGFloat = (kind == .noLeftTurn) ? -1.0 : 1.0
+            ctx.setStrokeColor(pureBlack)
+            ctx.setLineWidth(1.8 * u)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: center.x - dir * 1.2 * u, y: center.y + 3.8 * u))
+            ctx.addLine(to: CGPoint(x: center.x - dir * 1.2 * u, y: center.y - 1.6 * u))
+            ctx.addLine(to: CGPoint(x: center.x + dir * 3.2 * u, y: center.y - 1.6 * u))
+            ctx.strokePath()
+            ctx.setFillColor(pureBlack)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: center.x + dir * 4.4 * u, y: center.y - 1.6 * u))
+            ctx.addLine(to: CGPoint(x: center.x + dir * 1.8 * u, y: center.y - 3.6 * u))
+            ctx.addLine(to: CGPoint(x: center.x + dir * 1.8 * u, y: center.y + 0.4 * u))
+            ctx.closePath()
+            ctx.fillPath()
+            drawRedDiagonalSlash()
+
+        case .noUTurn:
+            drawRedProhibitionDisc()
+            ctx.setStrokeColor(pureBlack)
+            ctx.setLineWidth(1.7 * u)
+            ctx.setLineCap(.round)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: center.x + 2.2 * u, y: center.y + 3.4 * u))
+            ctx.addLine(to: CGPoint(x: center.x + 2.2 * u, y: center.y - 0.8 * u))
+            ctx.addArc(center: CGPoint(x: center.x, y: center.y - 0.8 * u), radius: 2.2 * u, startAngle: 0, endAngle: .pi, clockwise: true)
+            ctx.addLine(to: CGPoint(x: center.x - 2.2 * u, y: center.y + 2.4 * u))
+            ctx.strokePath()
+            drawRedDiagonalSlash()
+
+        case .noMoto, .noCars:
+            drawRedProhibitionDisc()
+            let label = (kind == .noMoto) ? "XM" : "ÔTÔ"
+            drawCenteredCoreText(label, fontSize: (kind == .noMoto ? 6.4 : 5.4) * u, color: pureBlack, at: center, in: ctx)
+            drawRedDiagonalSlash()
+
+        case .noStopping:
+            ctx.setFillColor(pureWhite)
+            ctx.fillEllipse(in: rect.insetBy(dx: -0.8 * u, dy: -0.8 * u))
+            ctx.setFillColor(qcvnBlue)
+            ctx.fillEllipse(in: rect)
+            ctx.setStrokeColor(qcvnRed)
+            ctx.setLineWidth(2.3 * u)
+            ctx.strokeEllipse(in: rect.insetBy(dx: 1.15 * u, dy: 1.15 * u))
+            drawRedDiagonalSlash()
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: center.x + r * 0.56, y: center.y - r * 0.56))
+            ctx.addLine(to: CGPoint(x: center.x - r * 0.56, y: center.y + r * 0.56))
+            ctx.strokePath()
+
+        case .stop:
+            let oct = UIBezierPath()
+            for i in 0..<8 {
+                let ang = CGFloat(i) * (.pi / 4.0) + (.pi / 8.0)
+                let p = CGPoint(x: center.x + cos(ang) * r, y: center.y + sin(ang) * r)
+                if i == 0 { oct.move(to: p) } else { oct.addLine(to: p) }
+            }
+            oct.close()
+            ctx.setFillColor(qcvnRed)
+            ctx.setStrokeColor(pureWhite)
+            ctx.setLineWidth(1.5 * u)
+            ctx.addPath(oct.cgPath)
+            ctx.drawPath(using: .fillStroke)
+            drawCenteredCoreText("STOP", fontSize: 5.2 * u, color: pureWhite, at: center, in: ctx)
+
+        case .giveWay:
+            drawWarningTriangle(inverted: true)
+
+        case .roundabout:
+            ctx.setFillColor(pureWhite)
+            ctx.fillEllipse(in: rect.insetBy(dx: -0.8 * u, dy: -0.8 * u))
+            ctx.setFillColor(qcvnBlue)
+            ctx.fillEllipse(in: rect)
+            ctx.setStrokeColor(pureWhite)
+            ctx.setLineWidth(1.7 * u)
+            ctx.setLineCap(.round)
+            for k in 0..<3 {
+                let a0 = CGFloat(k) * (2.0 * .pi / 3.0)
+                ctx.beginPath()
+                ctx.addArc(center: center, radius: r * 0.50, startAngle: a0, endAngle: a0 + 1.35, clockwise: false)
+                ctx.strokePath()
+            }
+
+        case .laneAllocation:
+            let box = CGRect(x: center.x - r * 1.15, y: center.y - r * 0.85, width: r * 2.30, height: r * 1.70)
+            ctx.setFillColor(qcvnBlue)
+            ctx.setStrokeColor(pureWhite)
+            ctx.setLineWidth(1.4 * u)
+            ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 2.2 * u).cgPath)
+            ctx.drawPath(using: .fillStroke)
+            // Dashed lane divider + upward arrows inside blue R.412 board
+            ctx.setLineWidth(1.1 * u)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: center.x, y: box.minY + 2.2 * u))
+            ctx.addLine(to: CGPoint(x: center.x, y: box.maxY - 2.2 * u))
+            ctx.strokePath()
+            for offX in [-r * 0.55, r * 0.55] {
+                let ax = center.x + offX
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: ax, y: box.maxY - 2.6 * u))
+                ctx.addLine(to: CGPoint(x: ax, y: box.minY + 3.4 * u))
+                ctx.move(to: CGPoint(x: ax - 2.0 * u, y: box.minY + 5.6 * u))
+                ctx.addLine(to: CGPoint(x: ax, y: box.minY + 3.0 * u))
+                ctx.addLine(to: CGPoint(x: ax + 2.0 * u, y: box.minY + 5.6 * u))
+                ctx.strokePath()
+            }
+
+        case .pedestrianCrossing:
+            let box = CGRect(x: center.x - r * 0.92, y: center.y - r * 0.92, width: r * 1.84, height: r * 1.84)
+            ctx.setFillColor(qcvnBlue)
+            ctx.setStrokeColor(pureWhite)
+            ctx.setLineWidth(1.3 * u)
+            ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 2.0 * u).cgPath)
+            ctx.drawPath(using: .fillStroke)
+            ctx.setFillColor(pureWhite)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: center.x, y: box.minY + 2.2 * u))
+            ctx.addLine(to: CGPoint(x: box.maxX - 2.0 * u, y: box.maxY - 2.2 * u))
+            ctx.addLine(to: CGPoint(x: box.minX + 2.0 * u, y: box.maxY - 2.2 * u))
+            ctx.closePath()
+            ctx.fillPath()
+            // Person silhouette dot + bars
+            ctx.setFillColor(pureBlack)
+            ctx.fillEllipse(in: CGRect(x: center.x - 1.1 * u, y: center.y - 1.8 * u, width: 2.2 * u, height: 2.2 * u))
+            ctx.fill(CGRect(x: center.x - 1.0 * u, y: center.y + 0.6 * u, width: 2.0 * u, height: 3.5 * u))
+
+        case .sharpCurveLeft, .sharpCurveRight:
+            drawWarningTriangle()
+            let dir: CGFloat = (kind == .sharpCurveLeft) ? -1.0 : 1.0
+            ctx.setStrokeColor(pureBlack)
+            ctx.setLineWidth(1.7 * u)
+            ctx.setLineCap(.round)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: center.x - dir * 1.0 * u, y: center.y + 4.2 * u))
+            ctx.addLine(to: CGPoint(x: center.x - dir * 1.0 * u, y: center.y + 0.4 * u))
+            ctx.addLine(to: CGPoint(x: center.x + dir * 2.6 * u, y: center.y - 1.4 * u))
+            ctx.strokePath()
+
+        case .intersectionAhead, .speedBump:
+            drawWarningTriangle()
+            drawCenteredCoreText(kind == .speedBump ? "︵" : "+", fontSize: 8.0 * u, color: pureBlack, at: CGPoint(x: center.x, y: center.y + 1.5 * u), in: ctx)
+
+        case .speedCamera(let spdOpt):
+            let box = CGRect(x: center.x - r * 1.05, y: center.y - r * 1.05, width: r * 2.10, height: r * 2.10)
+            ctx.setFillColor(UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1.0).cgColor)
+            ctx.setStrokeColor(pureWhite)
+            ctx.setLineWidth(1.5 * u)
+            ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 3.0 * u).cgPath)
+            ctx.drawPath(using: .fillStroke)
+            let txt = spdOpt != nil ? "CAM \(spdOpt!)" : "CAM"
+            drawCenteredCoreText(txt, fontSize: (spdOpt != nil ? 4.8 : 6.0) * u, color: pureBlack, at: center, in: ctx)
+
+        case .redLightCamera:
+            let box = CGRect(x: center.x - r * 1.05, y: center.y - r * 1.05, width: r * 2.10, height: r * 2.10)
+            ctx.setFillColor(qcvnRed)
+            ctx.setStrokeColor(pureWhite)
+            ctx.setLineWidth(1.5 * u)
+            ctx.addPath(UIBezierPath(roundedRect: box, cornerRadius: 3.0 * u).cgPath)
+            ctx.drawPath(using: .fillStroke)
+            drawCenteredCoreText("CAM", fontSize: 5.8 * u, color: pureWhite, at: center, in: ctx)
+        }
 
         ctx.restoreGState()
     }
