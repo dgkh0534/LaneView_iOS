@@ -755,12 +755,6 @@ final class AdasRoadView: UIView {
             isExpressway: isExpressway
         )
 
-        // 4. Glowing Recommended Ego Lane Carpet + Target Turn Lane Carpet (drawn UNDER all road paint so ZERO lines blur or overlap!)
-        let glowBase = isDanger
-            ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
-            : (isMotorbike
-                ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
-                : UIColor(red: 14/255, green: 165/255, blue: 233/255, alpha: 1))
         // 4. xADAS Signature Solid Emerald Green Lead-Distance Trapezoid Carpet + Electric-Blue Target Lane Carpet!
         let visibleBottomTPreview = max(0.45, min(0.96, (visibleBottomY - horizonY) / roadSpanY))
         let egoTPreview: CGFloat = max(0.38, min(0.76, visibleBottomTPreview * (isLandscape ? 0.72 : 0.76)))
