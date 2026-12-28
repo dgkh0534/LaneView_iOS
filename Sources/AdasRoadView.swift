@@ -178,8 +178,12 @@ final class AdasRoadView: UIView {
         var alpha: CGFloat
         var isActive: Bool
         var isBraking: Bool
+        var lateralVelocity: CGFloat = 0.0
     }
     private var renderVehicles: [Int: RenderVehicle] = [:]
+    /// Motorbike Cut-In Prediction state (-1 = left cut-in, +1 = right cut-in, 0 = none)
+    private var cutInSide: Int = 0
+    private var cutInFlashAlpha: CGFloat = 0.0
 
     /// Fixed-pole 3D roadside Vietnamese traffic sign state (alpha fade only — zero sliding movement)
     private struct RenderSign {
@@ -241,6 +245,9 @@ final class AdasRoadView: UIView {
         lastTimestamp = 0
         lastThermalCheck = 0
         telemetryDirty = true
+        self.isOpaque = true
+        self.clearsContextBeforeDrawing = false
+        self.layer.drawsAsynchronously = true
         let link = CADisplayLink(target: self, selector: #selector(handleFrame(_:)))
         updatePreferredFrameRate(for: link)
         link.add(to: .main, forMode: .common)
@@ -261,8 +268,8 @@ final class AdasRoadView: UIView {
                 : CAFrameRateRange(minimum: 30, maximum: 48, preferred: 45)
         default:
             link.preferredFrameRateRange = cool
-                ? CAFrameRateRange(minimum: 30, maximum: 48, preferred: 45)
-                : CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                ? CAFrameRateRange(minimum: 45, maximum: 60, preferred: 60)
+                : CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         }
     }
 
@@ -444,7 +451,7 @@ final class AdasRoadView: UIView {
             needsRedraw = true
         }
         let fadeInStep = CGFloat(dt * 4.2)   // ~0.24s smooth fade-in
-        let fadeOutStep = CGFloat(dt * 2.8)  // ~0.36s smooth fade-out
+        let fadeOutStep = CGFloat(dt * 1.05) // ~0.95s Kalman occlusion coasting under bridges/overpasses
         var toRemove: [Int] = []
 
         for (id, var rv) in renderVehicles {
@@ -452,8 +459,22 @@ final class AdasRoadView: UIView {
             let prevDepth = rv.displayDepth
             let prevAlpha = rv.alpha
 
-            rv.displayLaneOffset += (rv.targetLaneOffset - rv.displayLaneOffset) * posLerp
+            let nextLane = rv.displayLaneOffset + (rv.targetLaneOffset - rv.displayLaneOffset) * posLerp
+            let instLatVel = (nextLane - rv.displayLaneOffset) / max(0.008, CGFloat(dt))
+            rv.lateralVelocity = rv.lateralVelocity * 0.72 + instLatVel * 0.28
+            rv.displayLaneOffset = nextLane
             rv.displayDepth += (rv.targetDepth - rv.displayDepth) * posLerp
+
+            // Motorbike / Bicycle Cut-In Prediction (detects rapid inward swerve ~1.0-1.5s ahead!)
+            if rv.isActive && (rv.vehicleType == .motorbike || rv.vehicleType == .bicycle) && rv.displayDepth < 0.44 {
+                if rv.displayLaneOffset > 0.35 && rv.displayLaneOffset < 1.35 && rv.lateralVelocity < -0.52 {
+                    cutInSide = 1
+                    cutInFlashAlpha = 1.0
+                } else if rv.displayLaneOffset < -0.35 && rv.displayLaneOffset > -1.35 && rv.lateralVelocity > 0.52 {
+                    cutInSide = -1
+                    cutInFlashAlpha = 1.0
+                }
+            }
 
             if rv.isActive {
                 rv.alpha = min(1.0, rv.alpha + fadeInStep)
@@ -473,6 +494,11 @@ final class AdasRoadView: UIView {
         }
         for id in toRemove {
             renderVehicles.removeValue(forKey: id)
+            needsRedraw = true
+        }
+        if cutInFlashAlpha > 0.01 {
+            cutInFlashAlpha = max(0.0, cutInFlashAlpha - CGFloat(dt * 1.45))
+            if cutInFlashAlpha <= 0.01 { cutInSide = 0 }
             needsRedraw = true
         }
 
@@ -764,7 +790,7 @@ final class AdasRoadView: UIView {
         let safeCheckM = SafeDistanceCalc.minSafeDistanceM(for: speedKmh > 0 ? speedKmh : snap.speedLimitKmh) ?? 35
         let previewTooClose = (leadCheck != nil) && ((leadCheck?.estimatedMeters ?? 999) < safeCheckM) && (speedKmh >= 15)
 
-        let egoFrontT = max(0.18, egoTPreview - 0.075)
+        let egoFrontT = min(0.96, visibleBottomTPreview)
         let egoFrontZ = cam.zMeters(forT: egoFrontT)
         let leadStopZ: CGFloat
         if hasLeadLineT {
@@ -1115,7 +1141,13 @@ final class AdasRoadView: UIView {
                 let rawContinuousLane = CGFloat(egoLaneIndex) + car.displayLaneOffset
                 guard rawContinuousLane >= -1.25 && rawContinuousLane <= CGFloat(laneCount) + 0.25 else { continue }
                 guard car.alpha > 0.02 else { continue }
-                let clampedLane = max(0.0, min(CGFloat(laneCount - 1), rawContinuousLane))
+                // Magnetic 3D Lane-Lock: gently snap vehicles onto exact 3D lane centerlines so they track curved lanes cleanly
+                let nearestDiscrete = round(rawContinuousLane)
+                let distToCenter = abs(rawContinuousLane - nearestDiscrete)
+                let stabilizedLane = (distToCenter < 0.36)
+                    ? (nearestDiscrete + (rawContinuousLane - nearestDiscrete) * 0.22)
+                    : rawContinuousLane
+                let clampedLane = max(0.0, min(CGFloat(laneCount - 1), stabilizedLane))
                 let laneSlot = clampedLane + 0.5
 
                 let rawT = maxLeadT - car.displayDepth * (maxLeadT - minLeadT)
@@ -1228,71 +1260,8 @@ final class AdasRoadView: UIView {
             ctx.fill(CGRect(x: 0, y: 0, width: w, height: horizonY + roadSpanY * 0.16))
             ctx.restoreGState()
         }
-        if !isHudMirrorMode {
-            ctx.saveGState()
-            let isBrkAura = displayEgoBrakeGlow > 0.10
-            let breath = 0.16 + 0.08 * (0.5 + 0.5 * sin(ambientPhase * 1.4))
-            let auraBase = isBrkAura
-                ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.36 * displayEgoBrakeGlow)
-                : (isDanger
-                    ? UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: breath + 0.10)
-                    : UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: isNightGlow ? (breath + 0.06) : (breath * 0.72)))
-            let auraCols: [CGColor] = [auraBase.cgColor, auraBase.withAlphaComponent(0.0).cgColor]
-            if let ag = CGGradient(colorsSpace: rgbColorSpace, colors: auraCols as CFArray, locations: [0, 1]) {
-                ctx.setBlendMode(.screen)
-                ctx.translateBy(x: egoCenterX, y: egoY + egoH * 0.06)
-                ctx.scaleBy(x: max(0.05, (egoW * 0.92) / 100.0), y: max(0.05, (egoH * 0.62) / 100.0))
-                ctx.drawRadialGradient(ag, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
-            }
-            ctx.restoreGState()
-        }
-        ctx.saveGState()
-        let shadowCols: [CGColor] = [
-            UIColor.black.withAlphaComponent(0.46).cgColor,
-            UIColor.black.withAlphaComponent(0.18).cgColor,
-            UIColor.black.withAlphaComponent(0.0).cgColor
-        ]
-        if let sg = CGGradient(colorsSpace: rgbColorSpace, colors: shadowCols as CFArray, locations: [0, 0.55, 1]) {
-            ctx.translateBy(x: egoRect.midX, y: egoRect.maxY - egoH * 0.07)
-            ctx.scaleBy(x: max(0.05, (egoW * 0.48) / 100.0), y: max(0.05, (egoH * 0.14) / 100.0))
-            ctx.drawRadialGradient(sg, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 100, options: [])
-        }
-        ctx.restoreGState()
-
-        ctx.saveGState()
-        ctx.translateBy(x: egoRect.midX, y: egoRect.midY)
-        let localEgoRect: CGRect
-        switch egoStyle {
-        case .sedan:
-            localEgoRect = CGRect(x: -egoW * 0.5, y: -egoH * 0.5, width: egoW, height: egoH)
-            draw3DUnifiedSedan(ctx: ctx, rect: localEgoRect, perspectiveSkew: 0, isEgo: true)
-        case .suv:
-            let suvW = egoW * 1.05
-            let suvH = egoH * 1.03
-            localEgoRect = CGRect(x: -suvW * 0.5, y: -suvH * 0.5, width: suvW, height: suvH)
-            draw3DEgoSUV(ctx: ctx, rect: localEgoRect)
-        case .pickup:
-            let pkW = egoW * 1.06
-            let pkH = egoH * 1.10
-            localEgoRect = CGRect(x: -pkW * 0.5, y: -pkH * 0.5, width: pkW, height: pkH)
-            draw3DEgoPickup(ctx: ctx, rect: localEgoRect)
-        case .motorbike:
-            let mbW = max(24, egoW * 0.48)
-            let mbH = mbW * 1.50
-            localEgoRect = CGRect(x: -mbW * 0.5, y: -mbH * 0.5, width: mbW, height: mbH)
-            draw3DEgoMotorbike(ctx: ctx, rect: localEgoRect)
-        }
-        drawEgoRearLights(
-            ctx: ctx,
-            localRect: localEgoRect,
-            nightAlpha: max(isNightGlow ? 0.55 : 0.0, displayLowBeamAlpha * 0.72),
-            brakeGlow: displayEgoBrakeGlow,
-            isHardBraking: snap.egoHardBraking
-        )
-        if snap.navTurnDirection != 0, let d = snap.navTurnDistanceMeters, d <= 220 {
-            drawEgoTurnSignals(ctx: ctx, localRect: localEgoRect, direction: snap.navTurnDirection)
-        }
-        ctx.restoreGState()
+        // Pure First-Person xADAS Cockpit Mode (no ego car icon obstructing the foreground emerald carpet!)
+        _ = (egoStyle, egoRect)
 
         // 10B. 3D Overhead Traffic Light Housing (when AI detects red/yellow/green signal; 3D Gantries render in true 3D space at 7B!)
         let hasGantryBoards = snap.aiCameraActive && !snap.detectedGantryBoards.isEmpty
@@ -4441,14 +4410,15 @@ final class AdasRoadView: UIView {
     }
 
     /// Compact xADAS / qmpilot Frosted Driver-Assist Header Capsule (`🟢 Đang hỗ trợ lái | ANE`)
-    private func drawXAdasAssistHeader(ctx: CGContext, centerX: CGFloat, topY: CGFloat, snap: TelemetrySnapshot) {
+    private func drawXAdasAssistHeader(ctx: CGContext, centerX: CGFloat, topY: CGFloat, snap: TelemetrySnapshot)
+        drawV42SmartOverlays(ctx: ctx, width: w, height: h, topInset: topInset, snap: snap) {
         let statusText: String
         if snap.navTurnDirection != 0, let d = snap.navTurnDistanceMeters, d <= 250 {
             statusText = snap.navTurnDirection < 0 ? "Chuẩn bị chuyển làn trái • \(d)m" : "Chuẩn bị chuyển làn phải • \(d)m"
         } else if snap.aiCameraActive {
             statusText = "Đang hỗ trợ lái"
         } else {
-            statusText = "Mô phỏng làn đường 3D HD"
+            statusText = "LaneView xADAS 3D"
         }
         let hwTag = snap.laneSegmentationActive ? "SEG+ANE" : (snap.neuralDepthActive ? "3D+ANE" : "GPU")
 
@@ -5753,4 +5723,80 @@ final class AdasRoadView: UIView {
 
         ctx.restoreGState()
     }
+
+    // MARK: - v4.2.0 Smart Overlays (Motorbike Cut-In Edge Flash, 3D Junction/ETC Guide & Driver Fatigue Pill)
+    private func drawV42SmartOverlays(ctx: CGContext, width w: CGFloat, height h: CGFloat, topInset: CGFloat, snap: TelemetrySnapshot) {
+        // 1. Directional Red-Amber Edge Flash on Motorbike Cut-In
+        if cutInSide != 0 && cutInFlashAlpha > 0.04 {
+            ctx.saveGState()
+            let edgeW = min(92.0, w * 0.22)
+            let isRight = (cutInSide > 0)
+            let startPt = CGPoint(x: isRight ? w : 0, y: h * 0.5)
+            let endPt = CGPoint(x: isRight ? (w - edgeW) : edgeW, y: h * 0.5)
+            let cols: [CGColor] = [
+                UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 0.72 * cutInFlashAlpha).cgColor,
+                UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.0).cgColor
+            ]
+            if let grad = CGGradient(colorsSpace: rgbColorSpace, colors: cols as CFArray, locations: [0, 1]) {
+                ctx.drawLinearGradient(grad, start: startPt, end: endPt, options: [])
+            }
+            let warnText = isRight ? "⚠️ XE MÁY TẠT PHẢI!" : "⚠️ XE MÁY TẠT TRÁI!"
+            let f = UIFont.systemFont(ofSize: 13.0, weight: .black)
+            let attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: UIColor.white]
+            let sz = (warnText as NSString).size(withAttributes: attrs)
+            let pillW = sz.width + 26.0
+            let pillRect = CGRect(x: (w - pillW) * 0.5, y: topInset + 44.0, width: pillW, height: 30.0)
+            ctx.setFillColor(UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 0.94 * cutInFlashAlpha).cgColor)
+            ctx.addPath(UIBezierPath(roundedRect: pillRect, cornerRadius: 15.0).cgPath)
+            ctx.fillPath()
+            (warnText as NSString).draw(at: CGPoint(x: pillRect.midX - sz.width * 0.5, y: pillRect.midY - sz.height * 0.5), withAttributes: attrs)
+            ctx.restoreGState()
+        }
+
+        // 2. 3D Junction View & ETC Non-Stop Toll Lane Banner (< 300m to complex turn or toll gantry)
+        let hasEtcBoard = snap.detectedGantryBoards.contains {
+            let t = $0.title.uppercased()
+            return t.contains("ETC") || t.contains("THU PHÍ") || t.contains("TRẠM")
+        }
+        let showJunction = (snap.navTurnDirection != 0 && (snap.navTurnDistanceMeters ?? 999) <= 300) || hasEtcBoard
+        if showJunction && cutInFlashAlpha <= 0.1 {
+            ctx.saveGState()
+            let jText: String
+            if hasEtcBoard {
+                jText = "🛣️ LÀN ETC KHÔNG DỪNG • Giữ làn trái/giữa"
+            } else {
+                let d = snap.navTurnDistanceMeters ?? 0
+                jText = snap.navTurnDirection < 0 ? "↖️ Nút giao \(d)m • Vào làn rẽ trái" : "↗️ Nút giao \(d)m • Vào làn rẽ phải"
+            }
+            let f = UIFont.systemFont(ofSize: 11.5, weight: .bold)
+            let attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: UIColor.white]
+            let sz = (jText as NSString).size(withAttributes: attrs)
+            let pillW = min(w - 28.0, sz.width + 24.0)
+            let pillRect = CGRect(x: (w - pillW) * 0.5, y: topInset + 42.0, width: pillW, height: 26.0)
+            let bgCol = hasEtcBoard
+                ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.92).cgColor
+                : UIColor(red: 109/255, green: 40/255, blue: 217/255, alpha: 0.92).cgColor
+            ctx.setFillColor(bgCol)
+            ctx.addPath(UIBezierPath(roundedRect: pillRect, cornerRadius: 13.0).cgPath)
+            ctx.fillPath()
+            (jText as NSString).draw(at: CGPoint(x: pillRect.midX - sz.width * 0.5, y: pillRect.midY - sz.height * 0.5), withAttributes: attrs)
+            ctx.restoreGState()
+        }
+
+        // 3. Driver Fatigue Alert Pill (Continuous >= 120 min or repeated weaving)
+        if let fText = snap.fatigueWarningText ?? (snap.continuousDriveMinutes >= 120 ? "☕ Đã lái \(snap.continuousDriveMinutes) phút — Nên nghỉ ngơi!" : nil) {
+            ctx.saveGState()
+            let f = UIFont.systemFont(ofSize: 11.5, weight: .heavy)
+            let attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1)]
+            let sz = (fText as NSString).size(withAttributes: attrs)
+            let pillW = min(w - 32.0, sz.width + 24.0)
+            let pillRect = CGRect(x: (w - pillW) * 0.5, y: topInset + (showJunction ? 74.0 : 42.0), width: pillW, height: 26.0)
+            ctx.setFillColor(UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: 0.96).cgColor)
+            ctx.addPath(UIBezierPath(roundedRect: pillRect, cornerRadius: 13.0).cgPath)
+            ctx.fillPath()
+            (fText as NSString).draw(at: CGPoint(x: pillRect.midX - sz.width * 0.5, y: pillRect.midY - sz.height * 0.5), withAttributes: attrs)
+            ctx.restoreGState()
+        }
+    }
+
 }

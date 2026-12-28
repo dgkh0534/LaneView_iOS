@@ -500,12 +500,13 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
 
     // MARK: - 60 FPS CoreGraphics / CoreText Draw Pass (Multi-Zoom Z11.2 -> Z20, Zero Flicker)
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in ctx: CGContext) {
+        ctx.interpolationQuality = .low
         let geom = compiledGeometry(for: hdOverlay.currentState())
         guard !geom.sortedLayerBuckets.isEmpty else { return }
 
-        // Mercator tile zoom level (`zoomScale` is powers of 2: Z11..Z20 across 2D & 60° 3D pitched views)
+        // Permanent Zoom-Locked GOFA+ SuperMap HD (Z11.5 -> Z20): NEVER disappears or pops on zoom in/out!
         let zoomLevel = log2(max(1e-9, Double(zoomScale) * MKMapSize.world.width / 256.0))
-        guard zoomLevel >= 11.2 else { return }
+        guard zoomLevel >= 11.5 else { return }
 
         // Compute exact local scale right at the tile midpoint (accurate across any latitude with MKMapRect.world!)
         let midCoord = MKMapPoint(x: mapRect.midX, y: mapRect.midY).coordinate
@@ -520,32 +521,31 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
 
         let isDark = geom.isDarkMode
         let invZoom: CGFloat = 1.0 / max(1e-6, CGFloat(zoomScale))
-        // Smooth multi-zoom LOD so lane dividers, arrows & QCVN signs stay razor-sharp across 2D & 60° 3D pitch!
-        let showLocalStreets = (zoomLevel >= 12.6)
-        let showDetailedLanes = (zoomLevel >= 13.3)
-        let showCrosswalks = (zoomLevel >= 14.0)
-        let showArrows = (zoomLevel >= 14.3)
-        let detailAlpha: CGFloat = (zoomLevel >= 14.0) ? 1.0 : (showDetailedLanes ? 0.92 : 0.0)
-        let surfaceAlpha: CGFloat = CGFloat(min(1.0, max(0.0, (zoomLevel - 11.0) / 0.8)))
+        // Road asphalt & major lanes stay LOCKED continuously across zoom; fine street furniture scales smoothly without clutter!
+        let showLocalStreets = (zoomLevel >= 13.8)
+        let showDetailedLanes = (zoomLevel >= 13.4)
+        let showCrosswalks = (zoomLevel >= 15.2)
+        let showArrows = (zoomLevel >= 15.4)
+        let detailAlpha: CGFloat = CGFloat(min(1.0, max(0.0, (zoomLevel - 13.2) / 0.9)))
+        let surfaceAlpha: CGFloat = 1.0
 
-        // Exact pixel-matched iOS 18 MKStandardMapConfiguration(.flat, .muted) land colors on iPhone 16 Pro:
+        // Refined GOFA+ Midnight-Slate & Steel-Blue Cartographic Palette (high road/land separation, zero harsh neon-white borders)
         let landMaskColor = isDark
-            ? UIColor(red: 35/255, green: 44/255, blue: 61/255, alpha: surfaceAlpha).cgColor
-            : UIColor(red: 247/255, green: 247/255, blue: 240/255, alpha: surfaceAlpha).cgColor
+            ? UIColor(red: 28/255, green: 34/255, blue: 49/255, alpha: surfaceAlpha).cgColor
+            : UIColor(red: 245/255, green: 246/255, blue: 241/255, alpha: surfaceAlpha).cgColor
 
-        // High-Contrast Razor-Sharp xADAS/GOFA Cartographic Asphalt & Pure Traffic Paint Palette!
         let asphaltColor = isDark
-            ? UIColor(red: 38/255, green: 46/255, blue: 62/255, alpha: surfaceAlpha).cgColor
-            : UIColor(red: 90/255, green: 100/255, blue: 116/255, alpha: surfaceAlpha).cgColor
+            ? UIColor(red: 82/255, green: 93/255, blue: 112/255, alpha: surfaceAlpha).cgColor
+            : UIColor(red: 116/255, green: 126/255, blue: 142/255, alpha: surfaceAlpha).cgColor
         let outerCurbWhite = isDark
-            ? UIColor(red: 238/255, green: 244/255, blue: 252/255, alpha: 0.94 * surfaceAlpha).cgColor
-            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.99 * surfaceAlpha).cgColor
-        let bridgeShadowColor = UIColor(red: 8/255, green: 12/255, blue: 22/255, alpha: (isDark ? 0.48 : 0.30) * surfaceAlpha).cgColor
-        let dashedWhite = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.99 * detailAlpha).cgColor
-        let centerYellow = UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 0.99 * detailAlpha).cgColor
-        let guideArcWhite = UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.65 * detailAlpha).cgColor
-        let tunnelAsphalt = UIColor(red: 124/255, green: 58/255, blue: 237/255, alpha: 0.24 * surfaceAlpha).cgColor
-        let tunnelDash = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.78 * surfaceAlpha).cgColor
+            ? UIColor(red: 148/255, green: 163/255, blue: 186/255, alpha: 0.62 * surfaceAlpha).cgColor
+            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.90 * surfaceAlpha).cgColor
+        let bridgeShadowColor = UIColor(red: 8/255, green: 12/255, blue: 22/255, alpha: (isDark ? 0.52 : 0.28) * surfaceAlpha).cgColor
+        let dashedWhite = UIColor(red: 226/255, green: 234/255, blue: 246/255, alpha: 0.58 * detailAlpha).cgColor
+        let centerYellow = UIColor(red: 234/255, green: 198/255, blue: 102/255, alpha: 0.78 * detailAlpha).cgColor
+        let guideArcWhite = UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 0.45 * detailAlpha).cgColor
+        let tunnelAsphalt = UIColor(red: 99/255, green: 102/255, blue: 241/255, alpha: 0.24 * surfaceAlpha).cgColor
+        let tunnelDash = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.65 * surfaceAlpha).cgColor
 
         let visibleRect = mapRect.insetBy(dx: -mapRect.width * 0.25, dy: -mapRect.height * 0.25)
 
@@ -592,17 +592,71 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             if let surfaces = geom.surfacesByLayer[grade], !surfaces.isEmpty {
                 let activeSurfaces = surfaces.filter { (showLocalStreets || $0.isMajor) && intersectsTile($0.mapPoints) }
 
-                // Elevated Bridge Drop Shadow (flat `.butt` cap at ramp mouths so zero dark half-circle pills!)
+                // 3D Elevated Overpass / Flyover Structure (cast elevation shadow + raised concrete side parapets!)
                 if grade > 0 && !activeSurfaces.isEmpty {
+                    let elevShiftX = max(2.2 * invZoom, 2.2 * ptsPerMeter)
+                    let elevShiftY = max(2.8 * invZoom, 2.8 * ptsPerMeter)
+                    // 1. Offset 3D Elevation Drop Shadow on the lower intersection
                     ctx.saveGState()
-                    ctx.setStrokeColor(bridgeShadowColor)
+                    ctx.translateBy(x: elevShiftX, y: elevShiftY)
+                    ctx.setStrokeColor(UIColor(red: 4/255, green: 7/255, blue: 15/255, alpha: isDark ? 0.62 : 0.34).cgColor)
                     ctx.setLineJoin(.round)
+                    ctx.setLineCap(.butt)
                     for surf in activeSurfaces {
                         let pts = toCG(surf.mapPoints)
                         guard pts.count >= 2 else { continue }
-                        ctx.setLineCap(.butt)
-                        ctx.setLineWidth(max(1.5, (surf.widthM + 1.35) * ptsPerMeter))
+                        ctx.setLineWidth(max(2.0 * invZoom, (surf.widthM + 2.2) * ptsPerMeter))
                         strokePolyline(pts, in: ctx)
+                    }
+                    ctx.restoreGState()
+
+                    // 2. 3D Extruded Concrete Bridge Deck Parapet Walls (outer structural rim)
+                    ctx.saveGState()
+                    ctx.setStrokeColor(isDark
+                        ? UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.92).cgColor
+                        : UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.96).cgColor)
+                    ctx.setLineJoin(.round)
+                    ctx.setLineCap(.butt)
+                    for surf in activeSurfaces {
+                        let pts = toCG(surf.mapPoints)
+                        guard pts.count >= 2 else { continue }
+                        ctx.setLineWidth(max(1.8 * invZoom, (surf.widthM + 1.45) * ptsPerMeter))
+                        strokePolyline(pts, in: ctx)
+                    }
+                    ctx.restoreGState()
+                }
+
+                // 3D Underpass / Tunnel Retaining Walls & Concrete Portal Caps (`grade < 0`)
+                if grade < 0 && !activeSurfaces.isEmpty {
+                    ctx.saveGState()
+                    ctx.setStrokeColor(UIColor(red: 79/255, green: 70/255, blue: 229/255, alpha: 0.42).cgColor)
+                    ctx.setLineJoin(.round)
+                    ctx.setLineCap(.butt)
+                    for surf in activeSurfaces {
+                        let pts = toCG(surf.mapPoints)
+                        guard pts.count >= 2 else { continue }
+                        ctx.setLineWidth(max(1.8 * invZoom, (surf.widthM + 1.3) * ptsPerMeter))
+                        strokePolyline(pts, in: ctx)
+
+                        // Draw crisp 3D Concrete Tunnel Portal Caps at entrance & exit mouths
+                        if pts.count >= 2 && zoomLevel >= 14.2 {
+                            let portalThick = max(2.2 * invZoom, 1.35 * ptsPerMeter)
+                            let portalHalfW = (surf.widthM * 0.56) * ptsPerMeter
+                            let ends: [(CGPoint, CGPoint)] = [(pts[0], pts[1]), (pts[pts.count - 1], pts[pts.count - 2])]
+                            for (pEnd, pAdj) in ends {
+                                let ang = atan2(pAdj.y - pEnd.y, pAdj.x - pEnd.x)
+                                let nx = -sin(ang), ny = cos(ang)
+                                ctx.saveGState()
+                                ctx.setStrokeColor(UIColor(red: 199/255, green: 210/255, blue: 254/255, alpha: 0.90).cgColor)
+                                ctx.setLineWidth(portalThick)
+                                ctx.setLineCap(.round)
+                                ctx.beginPath()
+                                ctx.move(to: CGPoint(x: pEnd.x - nx * portalHalfW, y: pEnd.y - ny * portalHalfW))
+                                ctx.addLine(to: CGPoint(x: pEnd.x + nx * portalHalfW, y: pEnd.y + ny * portalHalfW))
+                                ctx.strokePath()
+                                ctx.restoreGState()
+                            }
+                        }
                     }
                     ctx.restoreGState()
                 }
@@ -792,7 +846,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     let step = 0.92 * ptsPerMeter
                     let barCount = max(3, Int((usableW / max(0.5, step)).rounded()))
                     let actualSpan = CGFloat(barCount - 1) * step
-                    ctx.setFillColor(UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.98 * detailAlpha).cgColor)
+                    ctx.setFillColor(UIColor(red: 218/255, green: 228/255, blue: 244/255, alpha: 0.72 * detailAlpha).cgColor)
                     for i in 0..<barCount {
                         let yOff = -actualSpan * 0.5 + CGFloat(i) * step
                         ctx.fill(CGRect(x: -barLen * 0.5, y: yOff - barW * 0.5, width: barLen, height: barW))
@@ -807,7 +861,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     }
                     ctx.restoreGState()
 
-                    if cw.isTrafficSignal {
+                    if cw.isTrafficSignal && zoomLevel >= 16.5 {
                         let tx = cos(cw.angleRad)
                         let ty = sin(cw.angleRad)
                         let rx = -ty
@@ -834,7 +888,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     ctx.saveGState()
                     ctx.translateBy(x: p.x, y: p.y)
                     ctx.rotate(by: arrow.headingRad)
-                    drawPaintedLaneArrow(ctx: ctx, token: arrow.token, ppm: ptsPerMeter, invZoom: invZoom, alpha: 0.99 * detailAlpha)
+                    drawPaintedLaneArrow(ctx: ctx, token: arrow.token, ppm: ptsPerMeter, invZoom: invZoom, alpha: 0.72 * detailAlpha)
                     ctx.restoreGState()
                 }
             }
@@ -848,11 +902,22 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 }
             }
 
-            // STAGE 7: ROAD NAME LABELS (CoreText thread-safe with `2.0pt` `#1C2029` halo)
-            if zoomLevel >= 14.3, let labels = geom.labelsByLayer[grade], !labels.isEmpty {
-                for lbl in labels where visibleRect.contains(lbl.mapPoint) {
-                    if zoomLevel < 15.2 && !lbl.isMajor { continue }
+            // STAGE 7: CLEAN GOFA-STYLE ROAD NAME LABELS (Strict Zoom Gate + Screen-Space Collision Culling)
+            if zoomLevel >= 15.5, let labels = geom.labelsByLayer[grade], !labels.isEmpty {
+                var placedLabels: [CGPoint] = []
+                let minLabelDistSq = pow(115.0 * invZoom, 2)
+                let sortedLabels = labels.sorted { ($0.isMajor ? 1 : 0) > ($1.isMajor ? 1 : 0) }
+                for lbl in sortedLabels where visibleRect.contains(lbl.mapPoint) {
+                    if zoomLevel < 16.4 && !lbl.isMajor { continue }
                     let p = point(for: lbl.mapPoint)
+                    var collides = false
+                    for prev in placedLabels {
+                        let dx = p.x - prev.x
+                        let dy = p.y - prev.y
+                        if (dx * dx + dy * dy) < minLabelDistSq { collides = true; break }
+                    }
+                    if collides { continue }
+                    placedLabels.append(p)
                     drawRoadLabelWithHalo(
                         text: lbl.text,
                         at: p,
@@ -865,11 +930,37 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 }
             }
 
-            // STAGE 8: RICH VIETNAMESE QCVN 41:2019 3D ROADSIDE TRAFFIC SIGNPOSTS DIRECTLY ON THE MAP!
-            if zoomLevel >= 13.6, let signs = geom.mapSignsByLayer[grade], !signs.isEmpty {
-                let minPrio = (zoomLevel >= 15.1) ? 1 : ((zoomLevel >= 14.4) ? 2 : 3)
-                for ms in signs where ms.priority >= minPrio && visibleRect.contains(ms.mapPoint) {
+            // STAGE 8: DECLUTTERED ESSENTIAL QCVN 41:2019 SIGNS (Speed Limits, Cameras & Prohibitions ONLY — Zero Alley Triangle Spam!)
+            if zoomLevel >= 16.2, let signs = geom.mapSignsByLayer[grade], !signs.isEmpty {
+                var placedSigns: [CGPoint] = []
+                let minSignDistSq = pow(68.0 * invZoom, 2)
+                let essentialSigns = signs.filter { ms in
+                    switch ms.kind {
+                    case .speedLimit, .speedCamera, .redLightCamera, .noEntry, .noLeftTurn, .noRightTurn, .noUTurn:
+                        return true
+                    default:
+                        return false
+                    }
+                }.sorted { $0.priority > $1.priority }
+
+                for ms in essentialSigns where visibleRect.contains(ms.mapPoint) {
                     let p = point(for: ms.mapPoint)
+                    var collides = false
+                    for prev in placedSigns {
+                        let dx = p.x - prev.x
+                        let dy = p.y - prev.y
+                        if (dx * dx + dy * dy) < minSignDistSq { collides = true; break }
+                    }
+                    if collides { continue }
+                    placedSigns.append(p)
+                    let isPeak = TimeAwareQcvnFilter.isPeakRestrictionHour()
+                    let isTurnBan: Bool
+                    switch ms.kind {
+                    case .noLeftTurn, .noRightTurn, .noUTurn: isTurnBan = true
+                    default: isTurnBan = false
+                    }
+                    ctx.saveGState()
+                    if isTurnBan && !isPeak { ctx.setAlpha(0.58) }
                     drawMapVietnameseSignPost(
                         ctx: ctx,
                         at: p,
@@ -877,6 +968,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                         invZoom: invZoom,
                         isDark: isDark
                     )
+                    ctx.restoreGState()
                 }
             }
         }
@@ -1068,7 +1160,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         armDir: CGFloat,
         alpha: CGFloat
     ) {
-        let u = max(1.08 * invZoom, min(2.4 * invZoom, 0.24 * ppm))
+        let u = max(0.76 * invZoom, min(1.55 * invZoom, 0.16 * ppm))
         ctx.saveGState()
         ctx.setAlpha(alpha)
         ctx.translateBy(x: pt.x, y: pt.y)

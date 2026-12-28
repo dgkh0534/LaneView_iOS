@@ -1362,7 +1362,7 @@ final class LaneTileCacheManager {
             }
 
             let cosLat = max(0.2, cos(f.latitude * .pi / 180.0))
-            var bestDistM = 22.0
+            var bestDistM = 12.0
             var bestMatch: PrecomputedCrosswalk? = nil
 
             for surf in roadSurfaces where !surf.isTunnel && surf.layer >= 0 && surf.coordinates.count >= 2 && surf.lanes >= 2 {
@@ -1377,18 +1377,29 @@ final class LaneTileCacheManager {
                     let dy = by - ay
                     let len2 = dx * dx + dy * dy
                     if len2 < 1e-4 { continue }
+                    let segLenM = sqrt(len2)
                     let t = max(0.0, min(1.0, (-ax * dx - ay * dy) / len2))
                     let d = hypot(ax + t * dx, ay + t * dy)
                     if d < bestDistM {
                         bestDistM = d
-                        let snapC = OsmCoord(
+                        var snapC = OsmCoord(
                             latitude: a.latitude + t * (b.latitude - a.latitude),
                             longitude: a.longitude + t * (b.longitude - a.longitude)
                         )
+                        let bear = bearingDegrees(from: a, to: b)
+                        // Pull intersection-center traffic signals back onto the approach lane behind the intersection curb!
+                        if f.kind == .trafficSignal && segLenM >= 14.0 {
+                            let setbackM = min(segLenM * 0.35, max(7.5, surf.widthM * 0.65))
+                            if t > 0.78 {
+                                snapC = offsetSinglePointMeters(snapC, bearingDeg: (bear + 180.0).truncatingRemainder(dividingBy: 360.0), distM: setbackM)
+                            } else if t < 0.22 {
+                                snapC = offsetSinglePointMeters(snapC, bearingDeg: bear, distM: setbackM)
+                            }
+                        }
                         bestMatch = PrecomputedCrosswalk(
                             id: f.id,
                             coordinate: snapC,
-                            tangentDeg: bearingDegrees(from: a, to: b),
+                            tangentDeg: bear,
                             roadWidthM: surf.widthM,
                             isOneWay: surf.isOneWay,
                             isTrafficSignal: (f.kind == .trafficSignal),
@@ -1400,14 +1411,10 @@ final class LaneTileCacheManager {
             }
 
             if let hit = bestMatch {
-                if !hit.isTrafficSignal {
-                    let tooClose = placedCrossingCoords.contains { approxMeters(from: $0, to: hit.coordinate) < 13.0 }
-                    if tooClose { continue }
-                    placedCrossingCoords.append(hit.coordinate)
-                    // Place I.423 Blue Pedestrian Crossing Signpost right beside major zebra crosswalks!
-                    let signPt = offsetSinglePointMeters(hit.coordinate, bearingDeg: (hit.tangentDeg + 90.0).truncatingRemainder(dividingBy: 360.0), distM: hit.roadWidthM * 0.5 + 2.1)
-                    tryAddMapSign(id: "i423_\(hit.id)", at: signPt, kind: .pedestrianCrossing, priority: 1, layer: hit.layer, isBridge: hit.isBridge, minSpacingM: 68.0)
-                }
+                let minGapM = hit.isTrafficSignal ? 22.0 : 16.0
+                let tooClose = placedCrossingCoords.contains { approxMeters(from: $0, to: hit.coordinate) < minGapM }
+                if tooClose { continue }
+                placedCrossingCoords.append(hit.coordinate)
                 crosswalks.append(hit)
             }
         }

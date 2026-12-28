@@ -337,8 +337,29 @@ final class NavRoutePolylineRenderer: MKOverlayRenderer {
         let cgPts = mapPoints.map { point(for: $0) }
         let path = CGMutablePath()
         path.move(to: cgPts[0])
-        for i in 1..<cgPts.count {
-            path.addLine(to: cgPts[i])
+        if cgPts.count >= 3 {
+            let cornerMax = 4.5 * ptsPerMeter
+            for i in 1..<(cgPts.count - 1) {
+                let prev = cgPts[i - 1]
+                let curr = cgPts[i]
+                let next = cgPts[i + 1]
+                let d1 = hypot(curr.x - prev.x, curr.y - prev.y)
+                let d2 = hypot(next.x - curr.x, next.y - curr.y)
+                let r = min(cornerMax, d1 * 0.35, d2 * 0.35)
+                if r > 0.5 {
+                    let pIn = CGPoint(x: curr.x - (curr.x - prev.x) * (r / d1), y: curr.y - (curr.y - prev.y) * (r / d1))
+                    let pOut = CGPoint(x: curr.x + (next.x - curr.x) * (r / d2), y: curr.y + (next.y - curr.y) * (r / d2))
+                    path.addLine(to: pIn)
+                    path.addQuadCurve(to: pOut, control: curr)
+                } else {
+                    path.addLine(to: curr)
+                }
+            }
+            path.addLine(to: cgPts[cgPts.count - 1])
+        } else {
+            for i in 1..<cgPts.count {
+                path.addLine(to: cgPts[i])
+            }
         }
 
         let isMoto = (navPolyline.mode == .motorbike)

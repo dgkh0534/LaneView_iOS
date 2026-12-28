@@ -428,3 +428,101 @@ enum VietnamOfflineCameras {
         OsmCameraNode(id: -3004, latitude: 16.1102, longitude: 108.1325, isSpeedCamera: true, isRedLightCamera: false, maxspeed: 80)
     ]
 }
+
+
+// MARK: - Smart Intersection Traffic Light Cycle Memory (v4.1.0)
+final class TrafficLightCycleMemory {
+    static let shared = TrafficLightCycleMemory()
+
+    struct CycleRecord: Codable {
+        var avgRedSec: Double
+        var avgGreenSec: Double
+        var samples: Int
+        var updatedAt: Date
+    }
+
+    private let queue = DispatchQueue(label: "vn.laneview.trafficLightCycle", qos: .utility)
+    private let storageKey = "LaneView.TrafficLightCycleMemory.v1"
+    private var records: [String: CycleRecord] = [:]
+    private var activeCellKey: String?
+    private var activePhase: String?
+    private var activePhaseStart: Date?
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([String: CycleRecord].self, from: data) {
+            records = decoded
+        }
+    }
+
+    private func cellKey(lat: Double, lon: Double) -> String {
+        let rLat = Int((lat * 3000.0).rounded()) // ~35m grid cell
+        let rLon = Int((lon * 3000.0).rounded())
+        return "\(rLat)_\(rLon)"
+    }
+
+    func observe(lat: Double, lon: Double, state: String) {
+        let normalized = state.lowercased()
+        guard normalized == "red" || normalized == "green" else { return }
+        let key = cellKey(lat: lat, lon: lon)
+        let now = Date()
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            if self.activeCellKey == key, let prevPhase = self.activePhase, let prevStart = self.activePhaseStart {
+                if prevPhase != normalized {
+                    let dur = now.timeIntervalSince(prevStart)
+                    if dur >= 8.0 && dur <= 120.0 {
+                        var rec = self.records[key] ?? CycleRecord(avgRedSec: 35.0, avgGreenSec: 35.0, samples: 0, updatedAt: now)
+                        let w = min(0.4, 1.0 / Double(rec.samples + 2))
+                        if prevPhase == "red" {
+                            rec.avgRedSec = rec.avgRedSec * (1.0 - w) + dur * w
+                        } else {
+                            rec.avgGreenSec = rec.avgGreenSec * (1.0 - w) + dur * w
+                        }
+                        rec.samples += 1
+                        rec.updatedAt = now
+                        self.records[key] = rec
+                        if let data = try? JSONEncoder().encode(self.records) {
+                            UserDefaults.standard.set(data, forKey: self.storageKey)
+                        }
+                    }
+                    self.activePhase = normalized
+                    self.activePhaseStart = now
+                }
+            } else {
+                self.activeCellKey = key
+                self.activePhase = normalized
+                self.activePhaseStart = now
+            }
+        }
+    }
+
+    func estimatedRemainingSeconds(lat: Double, lon: Double, currentState: String) -> Int? {
+        let normalized = currentState.lowercased()
+        guard normalized == "red" || normalized == "green" else { return nil }
+        let key = cellKey(lat: lat, lon: lon)
+        return queue.sync {
+            guard let rec = records[key], rec.samples >= 1,
+                  activeCellKey == key, activePhase == normalized, let started = activePhaseStart else {
+                return nil
+            }
+            let expected = (normalized == "red") ? rec.avgRedSec : rec.avgGreenSec
+            let rem = expected - Date().timeIntervalSince(started)
+            return max(1, Int(rem.rounded()))
+        }
+    }
+}
+
+
+// MARK: - Time-Aware Vietnam QCVN Restriction Filter (v4.2.0)
+enum TimeAwareQcvnFilter {
+    /// Returns true during standard Vietnam / HCMC peak restriction windows (06:00-09:00 and 16:00-20:00).
+    static func isPeakRestrictionHour(at date: Date = Date()) -> Bool {
+        let hour = Calendar.current.component(.hour, from: date)
+        return (hour >= 6 && hour < 9) || (hour >= 16 && hour < 20)
+    }
+
+    static func activeRestrictionBadgeText(at date: Date = Date()) -> String {
+        return isPeakRestrictionHour(at: date) ? "Giờ cao điểm (Cấm rẽ/Ô tô hiệu lực)" : "Ngoài giờ cấm"
+    }
+}

@@ -978,6 +978,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         miniMapContainer.layer.shadowRadius = 8
         miniMapContainer.layer.shadowOffset = CGSize(width: 0, height: 3)
         miniMapContainer.backgroundColor = AppTheme.cardBg
+        miniMapContainer.clipsToBounds = true
         miniMapContainer.isUserInteractionEnabled = true
         miniMapContainer.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleAdasMode)))
 
@@ -1011,7 +1012,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             miniMapView.topAnchor.constraint(equalTo: miniMapContainer.topAnchor, constant: 1),
             miniMapView.leadingAnchor.constraint(equalTo: miniMapContainer.leadingAnchor, constant: 1),
             miniMapView.trailingAnchor.constraint(equalTo: miniMapContainer.trailingAnchor, constant: -1),
-            miniMapView.bottomAnchor.constraint(equalTo: miniMapContainer.bottomAnchor, constant: -1)
+            miniMapView.bottomAnchor.constraint(equalTo: miniMapContainer.bottomAnchor, constant: 18)
         ])
     }
 
@@ -1039,6 +1040,11 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     }
 
     private func syncMiniMapHdLaneOverlay() {
+        // Keep the compact ADAS MiniMap ultra-clean (native dark map + active purple route only, zero HD yellow-line clutter)
+        for ov in miniMapView.overlays where ov is SuperMapHdOverlay {
+            miniMapView.removeOverlay(ov)
+        }
+        return
         guard AppTheme.showLaneMarkings else {
             if let oldHd = miniSuperMapOverlay {
                 miniMapView.removeOverlay(oldHd)
@@ -3775,24 +3781,26 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             let spd = snap.speedKmh ?? 0
             let targetDist: CLLocationDistance
             let targetPitch: CGFloat
-            if currentManeuverDistM <= 130 {
-                targetDist = 142
-                targetPitch = is3DMode ? 64 : 0
-            } else if spd >= 72 {
-                targetDist = 285
-                targetPitch = is3DMode ? 60 : 0
+            let lookAheadM: Double
+            if currentManeuverDistM <= 120 {
+                // Approaching intersection: crisp 48° overhead tilt so crosswalks, stop bars & 3D signals are crystal clear
+                targetDist = 145
+                targetPitch = is3DMode ? 48 : 0
+                lookAheadM = 20.0
             } else {
-                targetDist = 200
-                targetPitch = is3DMode ? 61 : 0
+                // Smooth Dynamic Auto-Pitch: 46° in slow city (< 35 km/h) -> up to 68° on expressways (>= 70 km/h)
+                let speedT = max(0.0, min(1.0, (spd - 25.0) / 45.0))
+                targetDist = 155.0 + speedT * 150.0
+                targetPitch = is3DMode ? CGFloat(46.0 + speedT * 22.0) : 0
+                lookAheadM = 22.0 + speedT * 22.0
             }
             let heading = (proj?.segmentBearingDeg ?? snap.courseDeg)
             let validHeading = heading >= 0 ? heading : max(0, mapView.camera.heading)
-            // Look 24m ahead along the locked lane direction so upcoming intersection fills upper 70% of screen!
             let hRad = validHeading * .pi / 180.0
             let cosLat = max(0.2, cos(trackingCoord.latitude * .pi / 180.0))
             let lookAheadCoord = CLLocationCoordinate2D(
-                latitude: trackingCoord.latitude + (cos(hRad) * 24.0) / 111320.0,
-                longitude: trackingCoord.longitude + (sin(hRad) * 24.0) / (111320.0 * cosLat)
+                latitude: trackingCoord.latitude + (cos(hRad) * lookAheadM) / 111320.0,
+                longitude: trackingCoord.longitude + (sin(hRad) * lookAheadM) / (111320.0 * cosLat)
             )
             mapView.setUserTrackingMode(.none, animated: false)
             let navCam = MKMapCamera(lookingAtCenter: lookAheadCoord, fromDistance: targetDist, pitch: targetPitch, heading: validHeading)
