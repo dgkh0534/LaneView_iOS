@@ -1,40 +1,42 @@
 import UIKit
 import MapKit
-import SceneKit
+import RealityKit
 import CoreLocation
 import QuartzCore
+import simd
 
-// MARK: - Transparent 60/120Hz SceneKit 3D Overlay Synced 1:1 to MKMapView
+// MARK: - Transparent 60/120Hz RealityKit 3D Overlay Synced 1:1 to MKMapView
 
-/// Manages a transparent `SCNView` layered directly above `MKMapView` with zero touch interception.
-/// Synchronizes the SceneKit camera to `MKMapView.camera` via `CADisplayLink` so 3D guidance ribbons,
-/// right-side QCVN 41 signs, overpasses, and buildings stay rock-solid without reloading map tiles.
+/// Manages a transparent non-AR `ARView` layered directly above `MKMapView` with zero touch interception.
+/// Synchronizes a `PerspectiveCamera` to `MKMapView.camera` via `CADisplayLink` so 3D emerald-green
+/// lane-hugging guidance ribbons, right-side QCVN 41 signs, overpasses, and buildings stay rock-solid.
 final class LaneView3DOverlayController: NSObject {
 
-    let sceneView: SCNView
+    let arView: ARView
     private weak var mapView: MKMapView?
-    private let scene = SCNScene()
-    private let cameraNode = SCNNode()
-    private let ambientLightNode = SCNNode()
-    private let sunLightNode = SCNNode()
+    private let rootAnchor = AnchorEntity(world: .zero)
+    private let cameraEntity = PerspectiveCamera()
+    private let sunLight = DirectionalLight()
+    private let fillLight = DirectionalLight()
 
-    private let dynamicGuidanceRoot = SCNNode()
-    private let dynamicSignsRoot = SCNNode()
-    private let urbanStructuresRoot = SCNNode()
-    private var egoChevronNode: SCNNode
-    private var guidanceRibbonNode: SCNNode?
+    private let dynamicGuidanceRoot = Entity()
+    private let dynamicSignsRoot = Entity()
+    private let urbanStructuresRoot = Entity()
+    private let egoChevronEntity: Entity
+    private var guidanceRibbonEntity: ModelEntity?
 
     private var projection: LV3DENUProjection
     private var displayLink: CADisplayLink?
     private var isDarkTheme: Bool = false
     private var chevronScrollPhase: Float = 0.0
     private var lastFrameTimestamp: CFTimeInterval = 0.0
+    private var lastChevronMatUpdate: CFTimeInterval = 0.0
 
     // Diffing signatures to avoid rebuilding 3D meshes unnecessarily
     private var lastStructureSignature: Int = 0
     private var lastSignSignature: String = ""
     private var lastGuidanceRebuildTime: CFTimeInterval = 0.0
-    private var latestEgoLocalPos: SCNVector3 = SCNVector3Zero
+    private var latestEgoLocalPos: SIMD3<Float> = .zero
 
     /// Overlay only renders when camera is zoomed in enough for 3D LaneView (< 650m distance).
     private let maxVisibleCameraDistanceM: CLLocationDistance = 650.0
@@ -42,11 +44,11 @@ final class LaneView3DOverlayController: NSObject {
     init(mapView: MKMapView, initialOrigin: CLLocationCoordinate2D = CLLocationCoordinate2D(latitude: 10.8482, longitude: 106.7718)) {
         self.mapView = mapView
         self.projection = LV3DENUProjection(origin: initialOrigin)
-        self.sceneView = SCNView(frame: mapView.bounds)
-        self.egoChevronNode = LV3DAssetFactory.makeVehicleChevronNode()
+        self.arView = ARView(frame: mapView.bounds, cameraMode: .nonAR, automaticallyConfigureSession: false)
+        self.egoChevronEntity = LV3DAssetFactory.makeVehicleChevronEntity()
         super.init()
 
-        configureSceneView()
+        configureARView()
         configureSceneHierarchy()
     }
 
@@ -56,64 +58,53 @@ final class LaneView3DOverlayController: NSObject {
 
     // MARK: - Setup
 
-    private func configureSceneView() {
-        sceneView.translatesAutoresizingMaskIntoConstraints = false
-        sceneView.scene = scene
-        sceneView.backgroundColor = .clear
-        sceneView.isOpaque = false
-        sceneView.isUserInteractionEnabled = false
-        sceneView.autoenablesDefaultLighting = false
-        sceneView.antialiasingMode = .multisampling4X
-        sceneView.rendersContinuously = false
-        sceneView.preferredFramesPerSecond = 60
+    private func configureARView() {
+        arView.translatesAutoresizingMaskIntoConstraints = false
+        arView.environment.background = .color(.clear)
+        arView.backgroundColor = .clear
+        arView.isOpaque = false
+        arView.isUserInteractionEnabled = false
+        arView.renderOptions = [.disableMotionBlur, .disableDepthOfField, .disableCameraGrain]
     }
 
     private func configureSceneHierarchy() {
         // Perspective camera matching Apple Maps 3D projection
-        let camera = SCNCamera()
-        camera.fieldOfView = 30.0
-        camera.zNear = 1.0
-        camera.zFar = 1800.0
-        camera.usesOrthographicProjection = false
-        cameraNode.camera = camera
-        scene.rootNode.addChildNode(cameraNode)
-        sceneView.pointOfView = cameraNode
+        cameraEntity.camera.fieldOfViewInDegrees = 30.0
+        cameraEntity.camera.near = 1.0
+        cameraEntity.camera.far = 1800.0
+        rootAnchor.addChild(cameraEntity)
 
-        // Ambient + directional sun lighting (Day / Night PBR)
-        let ambient = SCNLight()
-        ambient.type = .ambient
-        ambient.intensity = 650
-        ambient.color = UIColor.white
-        ambientLightNode.light = ambient
-        scene.rootNode.addChildNode(ambientLightNode)
+        // Primary sun + soft opposite fill light (Day / Night PBR)
+        sunLight.light.intensity = 1800
+        sunLight.light.color = UIColor(red: 1.0, green: 0.98, blue: 0.94, alpha: 1.0)
+        sunLight.look(at: .zero, from: SIMD3<Float>(45, 85, 50), relativeTo: nil)
+        rootAnchor.addChild(sunLight)
 
-        let sun = SCNLight()
-        sun.type = .directional
-        sun.intensity = 900
-        sun.color = UIColor(red: 1.0, green: 0.98, blue: 0.94, alpha: 1.0)
-        sun.castsShadow = false
-        sunLightNode.light = sun
-        sunLightNode.eulerAngles = SCNVector3(-Float.pi / 3.0, Float.pi / 4.0, 0)
-        scene.rootNode.addChildNode(sunLightNode)
+        fillLight.light.intensity = 700
+        fillLight.light.color = UIColor(red: 219/255, green: 234/255, blue: 254/255, alpha: 1.0)
+        fillLight.look(at: .zero, from: SIMD3<Float>(-45, 50, -40), relativeTo: nil)
+        rootAnchor.addChild(fillLight)
 
-        scene.rootNode.addChildNode(urbanStructuresRoot)
-        scene.rootNode.addChildNode(dynamicGuidanceRoot)
-        scene.rootNode.addChildNode(dynamicSignsRoot)
+        rootAnchor.addChild(urbanStructuresRoot)
+        rootAnchor.addChild(dynamicGuidanceRoot)
+        rootAnchor.addChild(dynamicSignsRoot)
 
-        egoChevronNode.isHidden = true
-        scene.rootNode.addChildNode(egoChevronNode)
+        egoChevronEntity.isEnabled = false
+        rootAnchor.addChild(egoChevronEntity)
+
+        arView.scene.addAnchor(rootAnchor)
     }
 
-    /// Attaches `sceneView` directly above `mapView` inside `containerView` with full-bleed constraints.
+    /// Attaches transparent `arView` directly above `mapView` inside `containerView` with full-bleed constraints.
     func attach(to containerView: UIView, above targetMapView: MKMapView) {
         self.mapView = targetMapView
-        if sceneView.superview == nil {
-            containerView.insertSubview(sceneView, aboveSubview: targetMapView)
+        if arView.superview == nil {
+            containerView.insertSubview(arView, aboveSubview: targetMapView)
             NSLayoutConstraint.activate([
-                sceneView.topAnchor.constraint(equalTo: targetMapView.topAnchor),
-                sceneView.leadingAnchor.constraint(equalTo: targetMapView.leadingAnchor),
-                sceneView.trailingAnchor.constraint(equalTo: targetMapView.trailingAnchor),
-                sceneView.bottomAnchor.constraint(equalTo: targetMapView.bottomAnchor)
+                arView.topAnchor.constraint(equalTo: targetMapView.topAnchor),
+                arView.leadingAnchor.constraint(equalTo: targetMapView.leadingAnchor),
+                arView.trailingAnchor.constraint(equalTo: targetMapView.trailingAnchor),
+                arView.bottomAnchor.constraint(equalTo: targetMapView.bottomAnchor)
             ])
         }
         startSync()
@@ -122,9 +113,7 @@ final class LaneView3DOverlayController: NSObject {
     func startSync() {
         guard displayLink == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(handleDisplayLinkTick(_:)))
-        if #available(iOS 15.0, *) {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
-        }
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -135,7 +124,7 @@ final class LaneView3DOverlayController: NSObject {
     }
 
     func setVisible(_ visible: Bool) {
-        sceneView.isHidden = !visible
+        arView.isHidden = !visible
         if visible {
             startSync()
         } else {
@@ -145,15 +134,14 @@ final class LaneView3DOverlayController: NSObject {
 
     func applyTheme(isDark: Bool) {
         isDarkTheme = isDark
-        ambientLightNode.light?.intensity = isDark ? 420 : 680
-        ambientLightNode.light?.color = isDark
-            ? UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 1.0)
-            : UIColor.white
-        sunLightNode.light?.intensity = isDark ? 520 : 950
-        sunLightNode.light?.color = isDark
+        sunLight.light.intensity = isDark ? 950 : 1850
+        sunLight.light.color = isDark
             ? UIColor(red: 186/255, green: 230/255, blue: 253/255, alpha: 1.0)
             : UIColor(red: 1.0, green: 0.98, blue: 0.94, alpha: 1.0)
-        // Force structure & ribbon theme refresh on next update
+        fillLight.light.intensity = isDark ? 480 : 750
+        fillLight.light.color = isDark
+            ? UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 1.0)
+            : UIColor(red: 219/255, green: 234/255, blue: 254/255, alpha: 1.0)
         lastStructureSignature = 0
         lastGuidanceRebuildTime = 0
     }
@@ -165,7 +153,7 @@ final class LaneView3DOverlayController: NSObject {
         routePolyline: MKPolyline?,
         isNavigating: Bool
     ) {
-        guard !sceneView.isHidden else { return }
+        guard !arView.isHidden else { return }
 
         let egoCoord = snapshot.snappedCoordinate ?? snapshot.currentLocation?.coordinate
         if let ego = egoCoord {
@@ -176,15 +164,15 @@ final class LaneView3DOverlayController: NSObject {
             }
             let localEgo = projection.project(ego, altitude: 0.0)
             latestEgoLocalPos = localEgo
-            egoChevronNode.isHidden = !isNavigating
+            egoChevronEntity.isEnabled = isNavigating
             if isNavigating {
-                egoChevronNode.position = localEgo
-                // courseDeg: 0 = North (-Z), 90 = East (+X) -> SceneKit yaw is -courseRad
+                egoChevronEntity.position = localEgo
+                // courseDeg: 0 = North (-Z), 90 = East (+X) -> RealityKit yaw is -courseRad around +Y
                 let yawRad = -Float(snapshot.courseDeg * .pi / 180.0)
-                egoChevronNode.eulerAngles = SCNVector3(0, yawRad, 0)
+                egoChevronEntity.orientation = simd_quatf(angle: yawRad, axis: SIMD3<Float>(0, 1, 0))
             }
         } else {
-            egoChevronNode.isHidden = true
+            egoChevronEntity.isEnabled = false
         }
 
         // 1. Update rich emerald-green lane-hugging guidance ribbon
@@ -194,9 +182,9 @@ final class LaneView3DOverlayController: NSObject {
                 lastGuidanceRebuildTime = now
                 rebuildGuidanceRibbon(polyline: poly, egoCoord: ego, snapshot: snapshot)
             }
-        } else if guidanceRibbonNode != nil {
-            guidanceRibbonNode?.removeFromParentNode()
-            guidanceRibbonNode = nil
+        } else if let ribbon = guidanceRibbonEntity {
+            ribbon.removeFromParent()
+            guidanceRibbonEntity = nil
         }
 
         // 2. Update right-side QCVN 41 roadside signs & gantries facing driver
@@ -235,12 +223,12 @@ final class LaneView3DOverlayController: NSObject {
             maxAheadM: 145.0
         )
 
-        guidanceRibbonNode?.removeFromParentNode()
-        if let node = LV3DAssetFactory.makeGuidanceRibbonNode(points: points, width: 1.65, isDark: isDarkTheme) {
-            dynamicGuidanceRoot.addChildNode(node)
-            guidanceRibbonNode = node
+        guidanceRibbonEntity?.removeFromParent()
+        if let entity = LV3DAssetFactory.makeGuidanceRibbonEntity(points: points, width: 1.65, isDark: isDarkTheme) {
+            dynamicGuidanceRoot.addChild(entity)
+            guidanceRibbonEntity = entity
         } else {
-            guidanceRibbonNode = nil
+            guidanceRibbonEntity = nil
         }
     }
 
@@ -252,21 +240,19 @@ final class LaneView3DOverlayController: NSObject {
         guard sig != lastSignSignature else { return }
         lastSignSignature = sig
 
-        dynamicSignsRoot.childNodes.forEach { $0.removeFromParentNode() }
+        dynamicSignsRoot.children.removeAll()
 
         let egoLocal = projection.project(egoCoord, altitude: 0.0)
         let headingRad = Float(snapshot.courseDeg * .pi / 180.0)
-        // Forward unit vector in (+X East, -Z North): (sin(h), -cos(h))
         let fx = sin(headingRad)
         let fz = -cos(headingRad)
-        // Right sidewalk unit vector: (cos(h), sin(h))
         let rx = cos(headingRad)
         let rz = sin(headingRad)
 
         let halfRoadW = max(5.2, Float(max(2, snapshot.autoLaneCount)) * 1.75 + 1.4)
 
-        // Right-side P.127 speed limit sign 38m ahead on the right sidewalk facing driver
-        let speedSignPos = SCNVector3(
+        // Right-side P.127 speed limit sign 38m ahead on right sidewalk facing driver
+        let speedSignPos = SIMD3<Float>(
             egoLocal.x + fx * 38.0 + rx * halfRoadW,
             0.0,
             egoLocal.z + fz * 38.0 + rz * halfRoadW
@@ -277,10 +263,10 @@ final class LaneView3DOverlayController: NSObject {
             position: speedSignPos,
             trafficHeadingRad: headingRad
         )
-        dynamicSignsRoot.addChildNode(LV3DAssetFactory.makeRoadsideSignNode(placement: speedPlacement))
+        dynamicSignsRoot.addChild(LV3DAssetFactory.makeRoadsideSignEntity(placement: speedPlacement))
 
-        // Right-side R.412 lane allocation sign 68m ahead on the right sidewalk facing driver
-        let laneSignPos = SCNVector3(
+        // Right-side R.412 lane allocation sign 68m ahead on right sidewalk facing driver
+        let laneSignPos = SIMD3<Float>(
             egoLocal.x + fx * 68.0 + rx * halfRoadW,
             0.0,
             egoLocal.z + fz * 68.0 + rz * halfRoadW
@@ -291,18 +277,18 @@ final class LaneView3DOverlayController: NSObject {
             position: laneSignPos,
             trafficHeadingRad: headingRad
         )
-        dynamicSignsRoot.addChildNode(LV3DAssetFactory.makeRoadsideSignNode(placement: lanePlacement))
+        dynamicSignsRoot.addChild(LV3DAssetFactory.makeRoadsideSignEntity(placement: lanePlacement))
 
         // Optional overhead gantry if AI Vision detected a gantry board
         if let gantry = snapshot.detectedGantryBoards.first {
-            let gantryNode = LV3DAssetFactory.makeOverheadGantryNode(
+            let gantryEntity = LV3DAssetFactory.makeOverheadGantryEntity(
                 spanMeters: halfRoadW * 2.0,
                 title: gantry.title,
                 isExpressway: false
             )
-            gantryNode.position = SCNVector3(egoLocal.x + fx * 85.0, 0.0, egoLocal.z + fz * 85.0)
-            gantryNode.eulerAngles = SCNVector3(0, -headingRad, 0)
-            dynamicSignsRoot.addChildNode(gantryNode)
+            gantryEntity.position = SIMD3<Float>(egoLocal.x + fx * 85.0, 0.0, egoLocal.z + fz * 85.0)
+            gantryEntity.orientation = simd_quatf(angle: -headingRad, axis: SIMD3<Float>(0, 1, 0))
+            dynamicSignsRoot.addChild(gantryEntity)
         }
     }
 
@@ -311,7 +297,7 @@ final class LaneView3DOverlayController: NSObject {
         guard sig != lastStructureSignature else { return }
         lastStructureSignature = sig
 
-        urbanStructuresRoot.childNodes.forEach { $0.removeFromParentNode() }
+        urbanStructuresRoot.children.removeAll()
         guard let ego = egoCoord else { return }
         let egoLocal = projection.project(ego, altitude: 0.0)
 
@@ -325,8 +311,8 @@ final class LaneView3DOverlayController: NSObject {
                 let b = projection.project(road.coordinates[i + 1], altitude: 0.0)
                 let midDist = hypot((a.x + b.x) * 0.5 - egoLocal.x, (a.z + b.z) * 0.5 - egoLocal.z)
                 guard midDist <= 260.0 else { continue }
-                if let seg = LV3DAssetFactory.makeOverpassSegmentNode(from: a, to: b, width: roadW, isDark: isDarkTheme) {
-                    urbanStructuresRoot.addChildNode(seg)
+                if let seg = LV3DAssetFactory.makeOverpassSegmentEntity(from: a, to: b, width: roadW, isDark: isDarkTheme) {
+                    urbanStructuresRoot.addChild(seg)
                     bridgeCount += 1
                 }
             }
@@ -340,12 +326,12 @@ final class LaneView3DOverlayController: NSObject {
             let dist = hypot(first.x - egoLocal.x, first.z - egoLocal.z)
             guard dist <= 220.0 else { continue }
             let verts = area.coordinates.map { projection.project($0, altitude: 0.0) }
-            if let bNode = LV3DAssetFactory.makeExtrudedBuildingNode(
+            if let bEntity = LV3DAssetFactory.makeExtrudedBuildingEntity(
                 vertices: verts,
                 heightMeters: Float(area.heightMeters),
                 isDark: isDarkTheme
             ) {
-                urbanStructuresRoot.addChildNode(bNode)
+                urbanStructuresRoot.addChild(bEntity)
                 bldgCount += 1
             }
         }
@@ -354,47 +340,85 @@ final class LaneView3DOverlayController: NSObject {
     // MARK: - 60/120Hz MKMapCamera Sync + X-Ray Fade (< 30m) + Chevron Scroll
 
     @objc private func handleDisplayLinkTick(_ link: CADisplayLink) {
-        guard let map = mapView, !sceneView.isHidden else { return }
+        guard let map = mapView, !arView.isHidden else { return }
         let cam = map.camera
 
-        // Hide 3D overlay smoothly when zoomed out into macro overview mode
+        // Smooth continuous distance fade (520m -> 780m) so 3D overlay NEVER pops abruptly on zoom!
         let camDist = cam.centerCoordinateDistance
-        let shouldShow3D = camDist > 1.0 && camDist <= maxVisibleCameraDistanceM
-        if sceneView.alpha < 0.01 && !shouldShow3D { return }
-        sceneView.alpha = shouldShow3D ? 1.0 : 0.0
-        guard shouldShow3D else { return }
+        let fadeStartM: CLLocationDistance = 520.0
+        let fadeEndM: CLLocationDistance = 780.0
+        let targetAlpha: CGFloat
+        if camDist <= 1.0 || camDist >= fadeEndM {
+            targetAlpha = 0.0
+        } else if camDist <= fadeStartM {
+            targetAlpha = 1.0
+        } else {
+            targetAlpha = CGFloat((fadeEndM - camDist) / (fadeEndM - fadeStartM))
+        }
+        if arView.alpha < 0.01 && targetAlpha < 0.01 { return }
+        if abs(arView.alpha - targetAlpha) > 0.005 {
+            arView.alpha = targetAlpha
+        }
+        guard targetAlpha >= 0.01 else { return }
 
-        // Synchronize SceneKit camera 1:1 with MKMapView.camera
+        // Synchronize RealityKit PerspectiveCamera 1:1 with MKMapView.camera (zero Gimbal Lock at pitch = 0!)
         let centerLocal = projection.project(cam.centerCoordinate, altitude: 0.0)
         let pitchRad = Float(cam.pitch * .pi / 180.0)
         let headingRad = Float(cam.heading * .pi / 180.0)
         let dist = Float(camDist)
 
-        // Camera offset from target in SceneKit (+X East, +Y Up, -Z North)
-        let horiz = dist * sin(pitchRad)
-        let camY = max(2.0, dist * cos(pitchRad))
-        let camX = centerLocal.x - horiz * sin(headingRad)
-        let camZ = centerLocal.z + horiz * cos(headingRad)
+        let sinP = sin(pitchRad)
+        let cosP = cos(pitchRad)
+        let sinH = sin(headingRad)
+        let cosH = cos(headingRad)
 
-        cameraNode.position = SCNVector3(camX, camY, camZ)
-        cameraNode.look(at: centerLocal, up: SCNVector3(0, 1, 0), localFront: SCNVector3(0, 0, -1))
+        let horiz = dist * sinP
+        let camY = max(2.0, dist * cosP)
+        let camX = centerLocal.x - horiz * sinH
+        let camZ = centerLocal.z + horiz * cosH
+        // Exact analytical camera-up vector orthogonal to view ray across ALL pitches (0..90 deg)
+        let camUp = SIMD3<Float>(cosP * sinH, sinP, -cosP * cosH)
 
-        // Animate chevron scroll along the emerald-green guidance ribbon
+        cameraEntity.look(
+            at: centerLocal,
+            from: SIMD3<Float>(camX, camY, camZ),
+            upVector: camUp,
+            relativeTo: nil
+        )
+
+        // Show 3D emerald guidance ribbon only when zoomed close enough (avoids double-ribbon clutter at overview zoom)
+        dynamicGuidanceRoot.isEnabled = (camDist <= fadeStartM)
+
+        // Throttled 20Hz chevron scroll update (cuts RealityKit material allocations by ~83% at 120Hz!)
         let dt = lastFrameTimestamp > 0 ? min(0.05, link.timestamp - lastFrameTimestamp) : (1.0 / 60.0)
         lastFrameTimestamp = link.timestamp
-        if let ribbonMat = guidanceRibbonNode?.geometry?.firstMaterial {
-            chevronScrollPhase = (chevronScrollPhase - Float(dt) * 1.45).truncatingRemainder(dividingBy: 1.0)
-            ribbonMat.diffuse.contentsTransform = SCNMatrix4MakeTranslation(0, chevronScrollPhase, 0)
+        if dynamicGuidanceRoot.isEnabled,
+           (link.timestamp - lastChevronMatUpdate) >= 0.05,
+           let ribbon = guidanceRibbonEntity,
+           var unlit = ribbon.model?.materials.first as? UnlitMaterial {
+            let scrollDt = lastChevronMatUpdate > 0 ? min(0.12, link.timestamp - lastChevronMatUpdate) : dt
+            lastChevronMatUpdate = link.timestamp
+            chevronScrollPhase = (chevronScrollPhase - Float(scrollDt) * 1.45).truncatingRemainder(dividingBy: 1.0)
+            unlit.textureCoordinateTransform = .init(offset: SIMD2<Float>(0, chevronScrollPhase), scale: SIMD2<Float>(1, 1))
+            ribbon.model?.materials = [unlit]
         }
 
-        // X-Ray translucency (< 30m) on overhead overpasses & gantries so vehicle is never occluded
-        for child in urbanStructuresRoot.childNodes where child.name?.hasPrefix("LV3D_Overhead_") == true {
+        // Diff-checked iOS 18+ OpacityComponent X-Ray translucency (< 30m) — zero redundant ECS writes!
+        for child in urbanStructuresRoot.children where child.name.hasPrefix("LV3D_Overhead_") {
             let d = hypot(child.position.x - latestEgoLocalPos.x, child.position.z - latestEgoLocalPos.z)
-            child.opacity = (d < 30.0) ? 0.28 : 1.0
+            let want: Float = (d < 30.0) ? 0.28 : 1.0
+            let cur = child.components[OpacityComponent.self]?.opacity ?? 1.0
+            if abs(cur - want) > 0.01 {
+                child.components.set(OpacityComponent(opacity: want))
+            }
         }
-        for child in dynamicSignsRoot.childNodes where child.name?.hasPrefix("LV3D_Overhead_") == true {
+        for child in dynamicSignsRoot.children where child.name.hasPrefix("LV3D_Overhead_") {
             let d = hypot(child.position.x - latestEgoLocalPos.x, child.position.z - latestEgoLocalPos.z)
-            child.opacity = (d < 30.0) ? 0.30 : 1.0
+            let want: Float = (d < 30.0) ? 0.30 : 1.0
+            let cur = child.components[OpacityComponent.self]?.opacity ?? 1.0
+            if abs(cur - want) > 0.01 {
+                child.components.set(OpacityComponent(opacity: want))
+            }
         }
     }
 }

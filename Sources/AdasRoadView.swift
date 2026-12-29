@@ -565,31 +565,63 @@ final class AdasRoadView: UIView {
         let bottomInset = max(safeAreaInsets.bottom, viewportInsets.bottom)
         let visibleBottomY = max(topInset + 160, h - bottomInset)
         let visibleH = max(160, visibleBottomY - topInset)
-        let horizonY = topInset + visibleH * (isLandscape ? 0.22 : 0.25)
+        let horizonY = topInset + visibleH * (isLandscape ? 0.16 : 0.21)
         let roadSpanY = max(120, h - horizonY)
 
         // Ensure OSM 3D context is populated even on initial static draw
         refreshOsmRoadContextIfNeeded(snap: snap, now: CACurrentMediaTime())
         let osmCtx = cachedOsmContext
 
-        // 1 & 2. Authentic xADAS / qmpilot Continuous Minimalist Matte Studio Canvas
-        // (Zero stars, zero cartoon mountains, zero trees/buildings clutter — pure studio focus!)
+        // 1. Sky Backdrop (richer night horizon depth when dark or low-light vision active)
         ctx.saveGState()
-        let studioColors: [CGColor] = isHudMirrorMode
-            ? [UIColor.black.cgColor, UIColor.black.cgColor, UIColor.black.cgColor]
-            : (isDark
+        let skyColors: [CGColor] = isHudMirrorMode
+            ? [UIColor.black.cgColor, UIColor(red: 4/255, green: 8/255, blue: 15/255, alpha: 1).cgColor]
+            : (isNightGlow
                 ? [
-                    UIColor(red: 43/255, green: 46/255, blue: 52/255, alpha: 1).cgColor,
-                    UIColor(red: 36/255, green: 39/255, blue: 45/255, alpha: 1).cgColor,
-                    UIColor(red: 28/255, green: 31/255, blue: 36/255, alpha: 1).cgColor
+                    UIColor(red: 4/255, green: 7/255, blue: 16/255, alpha: 1).cgColor,
+                    UIColor(red: 11/255, green: 21/255, blue: 40/255, alpha: 1).cgColor,
+                    UIColor(red: 22/255, green: 38/255, blue: 64/255, alpha: 1).cgColor
                   ]
                 : [
-                    UIColor(red: 214/255, green: 220/255, blue: 228/255, alpha: 1).cgColor,
-                    UIColor(red: 202/255, green: 209/255, blue: 218/255, alpha: 1).cgColor,
-                    UIColor(red: 190/255, green: 198/255, blue: 208/255, alpha: 1).cgColor
+                    UIColor(red: 196/255, green: 219/255, blue: 244/255, alpha: 1).cgColor,
+                    UIColor(red: 227/255, green: 238/255, blue: 249/255, alpha: 1).cgColor,
+                    UIColor(red: 242/255, green: 247/255, blue: 252/255, alpha: 1).cgColor
                   ])
-        if let studioGrad = CGGradient(colorsSpace: rgbColorSpace, colors: studioColors as CFArray, locations: [0.0, 0.36, 1.0]) {
-            ctx.drawLinearGradient(studioGrad, start: CGPoint(x: w * 0.5, y: 0), end: CGPoint(x: w * 0.5, y: h), options: [])
+        let skyLocs: [CGFloat] = isHudMirrorMode ? [0, 1] : [0, 0.65, 1]
+        if let skyGrad = CGGradient(colorsSpace: rgbColorSpace, colors: skyColors as CFArray, locations: skyLocs) {
+            ctx.drawLinearGradient(skyGrad, start: CGPoint(x: w * 0.5, y: 0), end: CGPoint(x: w * 0.5, y: horizonY), options: [])
+        }
+        ctx.restoreGState()
+
+        if !isHudMirrorMode {
+            drawSkyAtmosphere(
+                ctx: ctx,
+                width: w,
+                horizonY: horizonY,
+                centerX: w * 0.5,
+                isNightGlow: isNightGlow,
+                highBeamAlpha: displayHighBeamAlpha
+            )
+        }
+
+        // 2. Clean Studio xADAS Matte 3D Ground Plane Backdrop
+        ctx.saveGState()
+        let groundColors: [CGColor] = isHudMirrorMode
+            ? [UIColor.black.cgColor, UIColor.black.cgColor]
+            : (isDark
+                ? [
+                    UIColor(red: 28/255, green: 33/255, blue: 41/255, alpha: 1).cgColor,
+                    UIColor(red: 24/255, green: 28/255, blue: 35/255, alpha: 1).cgColor,
+                    UIColor(red: 19/255, green: 22/255, blue: 28/255, alpha: 1).cgColor
+                  ]
+                : [
+                    UIColor(red: 222/255, green: 229/255, blue: 238/255, alpha: 1).cgColor,
+                    UIColor(red: 210/255, green: 218/255, blue: 228/255, alpha: 1).cgColor,
+                    UIColor(red: 198/255, green: 208/255, blue: 220/255, alpha: 1).cgColor
+                  ])
+        let gLocs: [CGFloat] = isHudMirrorMode ? [0, 1] : [0, 0.45, 1]
+        if let gGrad = CGGradient(colorsSpace: rgbColorSpace, colors: groundColors as CFArray, locations: gLocs) {
+            ctx.drawLinearGradient(gGrad, start: CGPoint(x: w * 0.5, y: horizonY), end: CGPoint(x: w * 0.5, y: h), options: [])
         }
         ctx.restoreGState()
 
@@ -629,12 +661,12 @@ final class AdasRoadView: UIView {
             egoCenterSlot: egoCenterSlot
         )
 
-        // Symmetrical xADAS Forward-Carriageway Framing (no fake oncoming-lane asymmetry!)
+        // Two-way opposing carriageway + shoulder widths in real meters
         let isExpressway = osmCtx.isBridge || osmCtx.highwayType == "motorway" || osmCtx.highwayType == "trunk" || snap.speedLimitKmh >= 80
-        let opposingLanes = 0
-        let medianGapM: CGFloat = 0.0
-        let leftShoulderM: CGFloat = 0.42
-        let rightShoulderM: CGFloat = 0.42
+        let opposingLanes = osmCtx.isOneWay ? 0 : max(1, min(2, osmCtx.opposingLaneCount))
+        let medianGapM: CGFloat = (!osmCtx.isOneWay && (isExpressway || laneCount >= 3)) ? 0.56 : (!osmCtx.isOneWay ? 0.30 : 0.0)
+        let leftShoulderM: CGFloat = osmCtx.isOneWay ? (isExpressway ? 1.15 : 0.75) : 0.75
+        let rightShoulderM: CGFloat = isExpressway ? 1.55 : 0.90
 
         let forwardLeftXM = cam.laneSlotXMeters(0)
         let forwardRightXM = cam.laneSlotXMeters(CGFloat(laneCount))
@@ -683,15 +715,57 @@ final class AdasRoadView: UIView {
             ))
         }
 
-        // Only render 3D overhead gantries when AI actually detects real Vietnamese gantry boards (zero periodic clutter!)
+        // Compute realistic 3D overhead gantries (Giá long môn 3D) at true world distances Z
         var activeGantryZs: [(zM: CGFloat, isCameraGantry: Bool)] = []
+        if let camM = snap.nearbyCameraMeters, camM >= 9 && camM <= 132 {
+            activeGantryZs.append((CGFloat(camM), true))
+        }
         if snap.aiCameraActive && !snap.detectedGantryBoards.isEmpty {
-            let aiGantryZ: CGFloat = activeBranches.first.map { max(16.0, $0.distM - 15.0) } ?? 36.0
-            activeGantryZs.append((aiGantryZ, false))
+            let aiGantryZ: CGFloat = activeBranches.first.map { max(14.0, $0.distM - 15.0) } ?? 32.0
+            if !activeGantryZs.contains(where: { abs($0.zM - aiGantryZ) < 16.0 }) {
+                activeGantryZs.append((aiGantryZ, false))
+            }
+        }
+        if (osmCtx.isMajor || isExpressway || laneCount >= 3) && !osmCtx.isTunnel {
+            if let firstBr = activeBranches.last(where: { $0.distM >= 25.0 && $0.distM <= 125.0 }) {
+                let preJuncZ = firstBr.distM - 15.5
+                if !activeGantryZs.contains(where: { abs($0.zM - preJuncZ) < 18.0 }) {
+                    activeGantryZs.append((preJuncZ, false))
+                }
+            } else if isExpressway {
+                let gantryPeriod: CGFloat = 140.0
+                let gOff = worldScrollMeters.truncatingRemainder(dividingBy: gantryPeriod)
+                var gz = (54.0 - gOff).truncatingRemainder(dividingBy: gantryPeriod)
+                if gz < 10.0 { gz += gantryPeriod }
+                if gz <= 122.0 && !activeGantryZs.contains(where: { abs($0.zM - gz) < 22.0 }) {
+                    activeGantryZs.append((gz, false))
+                }
+            }
         }
         activeGantryZs.sort { $0.zM > $1.zM }
 
-        // 3C. Clean Soft Light-Gray xADAS 3D Road Surface (`nền làn đường để màu xám sáng sáng nhẹ`)
+        // 3A. Distant Skyline Ridge (drawn BEFORE foreground 3D structures & horizon mist)
+        if !isHudMirrorMode && !osmCtx.isTunnel {
+            drawSkylineRidge(ctx: ctx, width: w, horizonY: horizonY, isLandscape: isLandscape, isNightGlow: isNightGlow)
+        }
+
+        // 3B. True 3D World Ground Grid, Sidewalks, Rounded 3D Intersections & Cross-Street Markings
+        draw3DTerrainAndSideRoads(
+            ctx: ctx,
+            cam: cam,
+            roadLeftXM: roadLeftEdgeXM,
+            roadRightXM: roadRightEdgeXM,
+            branches: activeBranches,
+            overpassDistM: osmCtx.upcomingOverpassDistM,
+            overpassWidthM: osmCtx.upcomingOverpassWidthM,
+            isBridgeDeck: osmCtx.isBridge,
+            isTunnel: osmCtx.isTunnel,
+            isDark: isDark,
+            isNightGlow: isNightGlow,
+            isExpressway: isExpressway
+        )
+
+        // 3C. True 3D Asphalt Deck, Subtle Tire-Track Wear, Bridge Expansion Joints & Shoulder Shading
         draw3DAsphaltDeck(
             ctx: ctx,
             cam: cam,
@@ -707,33 +781,33 @@ final class AdasRoadView: UIView {
             isExpressway: isExpressway
         )
 
-        // 4. xADAS Signature Solid Emerald-Green Lead-Distance Trapezoid Carpet + Electric-Blue Target Lane Carpet!
+        // 4. xADAS Signature Solid Emerald Green Lead-Distance Trapezoid Carpet + Electric-Blue Target Lane Carpet!
         let visibleBottomTPreview = max(0.45, min(0.96, (visibleBottomY - horizonY) / roadSpanY))
-        let egoTPreview: CGFloat = max(0.42, min(0.75, visibleBottomTPreview * (isLandscape ? 0.73 : 0.76)))
+        let egoTPreview: CGFloat = max(0.38, min(0.76, visibleBottomTPreview * (isLandscape ? 0.72 : 0.76)))
         let maxLeadTPreview: CGFloat = max(0.18, egoTPreview - (isLandscape ? 0.19 : 0.16))
         let minLeadTPreview: CGFloat = 0.08
         let leadCheck = snap.aiCameraActive ? snap.detectedVehicles.first(where: { $0.laneOffset == 0 }) : nil
         let safeCheckM = SafeDistanceCalc.minSafeDistanceM(for: speedKmh > 0 ? speedKmh : snap.speedLimitKmh) ?? 35
         let previewTooClose = (leadCheck != nil) && ((leadCheck?.estimatedMeters ?? 999) < safeCheckM) && (speedKmh >= 15)
 
-        // Start green carpet right at Ego Car's front axle so it projects cleanly forward from Ego Car -> Lead Car!
-        let egoFrontZ = cam.zMeters(forT: max(0.24, egoTPreview - 0.015))
+        let egoFrontT = min(0.96, visibleBottomTPreview)
+        let egoFrontZ = cam.zMeters(forT: egoFrontT)
         let leadStopZ: CGFloat
         if hasLeadLineT {
             let leadRearT = max(minLeadTPreview + 0.012, maxLeadTPreview - displayLeadLineT * (maxLeadTPreview - minLeadTPreview) + 0.015)
-            leadStopZ = max(egoFrontZ + 3.2, min(96.0, cam.zMeters(forT: leadRearT)))
+            leadStopZ = max(egoFrontZ + 3.5, min(96.0, cam.zMeters(forT: leadRearT)))
         } else {
-            leadStopZ = 56.0
+            leadStopZ = 76.0
         }
 
-        // Authentic xADAS Emerald Green (`#2ECC60`) when safe, Amber (`#F59E0B`) when close, Red (`#EF4444`) on FCW!
+        // Authentic xADAS Emerald Green (`#22C55E`) when safe, Amber (`#F59E0B`) when close, Red (`#EF4444`) on FCW!
         let glowBase: UIColor
         if isDanger || snap.fcwWarning {
             glowBase = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
         } else if previewTooClose || snap.leadVehicleBraking {
             glowBase = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
         } else {
-            glowBase = UIColor(red: 46/255, green: 204/255, blue: 96/255, alpha: 1)
+            glowBase = UIColor(red: 34/255, green: 197/255, blue: 94/255, alpha: 1)
         }
         draw3DEgoLaneCarpet(
             ctx: ctx,
@@ -815,42 +889,184 @@ final class AdasRoadView: UIView {
             isNightGlow: isNightGlow
         )
 
-        _ = (paintedSurfaceZones, beamMinT, avoidLightSide, rawRoadName)
+        // 5C. Subtle Forward Cruise / Radar Energy Chevrons (only when no solid lead-lock bar is active, skipping painted markings)
+        let chevronMaxT = hasLeadLineT ? max(minLeadTPreview + 0.04, maxLeadTPreview - displayLeadLineT * (maxLeadTPreview - minLeadTPreview) + 0.04) : egoTPreview - 0.05
+        let chevronColor: UIColor = UIColor.white
+        let chevronStartT = max(0.16, egoTPreview - 0.09)
+        let chevronEndT = max(0.08, min(chevronStartT - 0.08, hasLeadLineT ? (maxLeadTPreview - displayLeadLineT * (maxLeadTPreview - minLeadTPreview) + 0.04) : 0.14))
+        if !hasLeadLineT && chevronStartT > chevronEndT + 0.05 && chevronMaxT > 0.08 {
+            drawCruiseRadarChevrons(
+                ctx: ctx,
+                horizonY: horizonY,
+                roadSpanY: roadSpanY,
+                egoLaneIndex: egoLaneIndex,
+                startT: chevronStartT,
+                endT: chevronEndT,
+                tint: chevronColor,
+                laneX: laneX,
+                cam: cam,
+                excludedZonesZ: paintedSurfaceZones
+            )
+        }
 
-        // 7. Soft Studio Horizon Dissolve (blends far apex of road smoothly into matte xADAS studio backdrop!)
+        // 6B. True 3D Structures: Tunnel Interior / Tunnel Portal / Elevated Bridge Parapets / Crossing Overpass / Buildings
+        if !isHudMirrorMode {
+            if osmCtx.isTunnel {
+                draw3DTunnelInterior(
+                    ctx: ctx,
+                    cam: cam,
+                    roadLeftXM: roadLeftEdgeXM,
+                    roadRightXM: roadRightEdgeXM,
+                    isDark: isDark
+                )
+            } else {
+                draw3DRoadsideArchitecture(
+                    ctx: ctx,
+                    cam: cam,
+                    roadLeftXM: roadLeftEdgeXM,
+                    roadRightXM: roadRightEdgeXM,
+                    branches: activeBranches,
+                    tunnelPortalZ: osmCtx.upcomingTunnelPortalDistM,
+                    isBridgeDeck: osmCtx.isBridge,
+                    isDark: isDark,
+                    isNightGlow: isNightGlow,
+                    isExpressway: isExpressway,
+                    avoidSide: avoidLightSide
+                )
+                if let portalZ = osmCtx.upcomingTunnelPortalDistM, portalZ >= 6.5 && portalZ <= 125.0 {
+                    draw3DTunnelPortalStructure(
+                        ctx: ctx,
+                        cam: cam,
+                        portalZ: portalZ,
+                        roadLeftXM: roadLeftEdgeXM,
+                        roadRightXM: roadRightEdgeXM,
+                        roadName: rawRoadName,
+                        isDark: isDark
+                    )
+                }
+                if let overpassZ = osmCtx.upcomingOverpassDistM, overpassZ >= 7.5 && overpassZ <= 130.0 {
+                    draw3DCrossingOverpassStructure(
+                        ctx: ctx,
+                        cam: cam,
+                        overpassZ: overpassZ,
+                        deckWidthM: osmCtx.upcomingOverpassWidthM,
+                        roadLeftXM: roadLeftEdgeXM,
+                        roadRightXM: roadRightEdgeXM,
+                        isDark: isDark
+                    )
+                }
+            }
+        }
+
+        // 6C. Scrolling 3D Perspective Roadside Reflective Guide Posts / Bollards (outer shoulders when not in tunnel/bridge)
+        let bollardCount = 8
+        if !osmCtx.isTunnel && !osmCtx.isBridge {
+            ctx.saveGState()
+            for sideSlot in [leftOuterEdgeSlot - 0.10, rightOuterEdgeSlot + 0.10] {
+                let isRightSide = sideSlot > 0
+                for i in 0..<bollardCount {
+                    let raw = (CGFloat(i) + scrollPhase) / CGFloat(bollardCount)
+                    let t = raw * raw
+                    if t <= 0.05 || t >= 0.99 { continue }
+                    let bz = cam.zMeters(forT: t)
+                    let inBranchGap = activeBranches.contains { br in
+                        (br.side == 0 || ((br.side > 0) == isRightSide)) && abs(bz - br.distM) < (br.widthM * 0.72)
+                    }
+                    if inBranchGap { continue }
+                    if let pz = osmCtx.upcomingTunnelPortalDistM, bz >= pz - 2.0 { continue }
+                    let bx = laneX(index: sideSlot, at: t)
+                    let by = horizonY + (h - horizonY) * t
+                    guard bx > -8 && bx < w + 8 else { continue }
+                    let postH = 3.5 + t * 19.0
+                    let postW = max(1.5, 1.3 + t * 3.4)
+                    let alpha = min(0.85, 0.16 + t * 0.68) * cam.distanceFade(atZ: bz, fadeStartZ: 68.0)
+                    if alpha < 0.04 { continue }
+                    let isLitByBeams = (t >= beamMinT && t <= 0.78)
+                    ctx.setFillColor((isNightGlow ? UIColor(red: 71/255, green: 85/255, blue: 105/255, alpha: alpha) : UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: alpha)).cgColor)
+                    ctx.fill(CGRect(x: bx - postW * 0.5, y: by - postH, width: postW, height: postH))
+                    let refAlpha = min(1.0, alpha + 0.12 + (isLitByBeams ? 0.24 : 0.0))
+                    let refColor = !isRightSide
+                        ? UIColor(red: 251/255, green: 191/255, blue: 36/255, alpha: refAlpha)
+                        : UIColor(red: 248/255, green: 250/255, blue: 252/255, alpha: refAlpha)
+                    ctx.setFillColor(refColor.cgColor)
+                    let refY = by - postH + postH * 0.12
+                    let refH = max(1.5, postH * 0.24)
+                    ctx.fill(CGRect(x: bx - postW * 0.5, y: refY, width: postW, height: refH))
+                    if isLitByBeams && isNightGlow {
+                        let glintCols: [CGColor] = [refColor.withAlphaComponent(0.55).cgColor, refColor.withAlphaComponent(0.0).cgColor]
+                        if let gg = CGGradient(colorsSpace: rgbColorSpace, colors: glintCols as CFArray, locations: [0, 1]) {
+                            let gp = CGPoint(x: bx, y: refY + refH * 0.5)
+                            ctx.drawRadialGradient(gg, startCenter: gp, startRadius: 0.5, endCenter: gp, endRadius: 5.5 + t * 5.0, options: [])
+                        }
+                    }
+                }
+            }
+            ctx.restoreGState()
+        }
+
+        // 6D. Scrolling Highway Streetlights with warm amber asphalt light pools (Night/Dark mode, outside tunnels)
+        if isNightGlow && !isHudMirrorMode && !osmCtx.isTunnel {
+            drawHighwayStreetlights(
+                ctx: ctx,
+                canvasWidth: w,
+                horizonY: horizonY,
+                roadSpanY: roadSpanY,
+                laneCount: laneCount,
+                leftEdgeSlot: leftOuterEdgeSlot,
+                rightEdgeSlot: rightOuterEdgeSlot,
+                avoidSide: avoidLightSide,
+                laneX: laneX
+            )
+        }
+
+        // 7. Smooth Atmospheric Horizon Mist (dissolves distant road & buildings seamlessly into sky)
         if !osmCtx.isTunnel {
             ctx.saveGState()
             let mistColor = isHudMirrorMode
                 ? UIColor.black
                 : (isDark
-                    ? UIColor(red: 36/255, green: 39/255, blue: 45/255, alpha: 1)
-                    : UIColor(red: 202/255, green: 209/255, blue: 218/255, alpha: 1))
+                    ? UIColor(red: 16/255, green: 28/255, blue: 48/255, alpha: 1)
+                    : UIColor(red: 237/255, green: 244/255, blue: 251/255, alpha: 1))
             let mistColors: [CGColor] = [
                 mistColor.withAlphaComponent(0.98).cgColor,
                 mistColor.withAlphaComponent(0.55).cgColor,
                 mistColor.withAlphaComponent(0.0).cgColor
             ]
-            if let mGrad = CGGradient(colorsSpace: rgbColorSpace, colors: mistColors as CFArray, locations: [0, 0.38, 1]) {
-                ctx.drawLinearGradient(mGrad, start: CGPoint(x: centerX, y: horizonY - 2), end: CGPoint(x: centerX, y: horizonY + h * 0.085), options: [])
+            if let mGrad = CGGradient(colorsSpace: rgbColorSpace, colors: mistColors as CFArray, locations: [0, 0.35, 1]) {
+                ctx.drawLinearGradient(mGrad, start: CGPoint(x: centerX, y: horizonY - 3), end: CGPoint(x: centerX, y: horizonY + h * 0.11), options: [])
             }
             ctx.restoreGState()
         }
 
-        // 7B. Erected 3D Standing Cantilever Traffic Light Poles (ONLY when approaching a real signalized intersection)
+        // 7A. 3D Sidewalk Roadside Street Name (strictly outside outer curb — 100% guaranteed NEVER to overlap any lane!)
+        if !rawRoadName.isEmpty && !osmCtx.isTunnel {
+            draw3DRoadsideStreetName(
+                ctx: ctx,
+                cam: cam,
+                rawRoadName: rawRoadName,
+                roadLeftXM: roadLeftEdgeXM,
+                roadRightXM: roadRightEdgeXM,
+                preferRightSide: roadNameRightShoulder,
+                branches: activeBranches,
+                isDark: isDark
+            )
+        }
+
+        // 7B. Erected 3D Standing Cantilever Traffic Light Poles (`Cây đèn đỏ dựng 3D`) + 3D Space-Truss Overhead Gantries
         if !osmCtx.isTunnel && !isHudMirrorMode {
             var signalPoleZs: [CGFloat] = []
             for br in activeBranches where br.hasSignal {
                 let sz = br.distM - br.widthM * 0.5 - 1.4
-                if sz >= 9.0 && sz <= 96.0 { signalPoleZs.append(sz) }
+                if sz >= 7.5 && sz <= 108.0 { signalPoleZs.append(sz) }
             }
             if signalPoleZs.isEmpty {
-                if let sigZ = osmCtx.upcomingSignalDistM, sigZ >= 9.0 && sigZ <= 96.0 {
+                if let sigZ = osmCtx.upcomingSignalDistM, sigZ >= 7.5 && sigZ <= 108.0 {
                     signalPoleZs.append(sigZ)
                 } else if snap.aiCameraActive && snap.aiTrafficLightState != nil {
-                    signalPoleZs.append(effectiveCrosswalkZ ?? 34.0)
+                    signalPoleZs.append(effectiveCrosswalkZ ?? 32.0)
                 }
             }
-            for sz in signalPoleZs.prefix(1) {
+            for sz in signalPoleZs.sorted(by: >) {
                 draw3DStandingTrafficLightPoles(
                     ctx: ctx,
                     cam: cam,
@@ -858,7 +1074,7 @@ final class AdasRoadView: UIView {
                     roadLeftXM: roadLeftEdgeXM,
                     roadRightXM: roadRightEdgeXM,
                     laneCount: laneCount,
-                    isOneWay: true,
+                    isOneWay: osmCtx.isOneWay,
                     activeState: snap.aiTrafficLightState,
                     isNightGlow: isNightGlow,
                     isDark: isDark
@@ -887,7 +1103,7 @@ final class AdasRoadView: UIView {
 
         // Compute viewport-aware vertical bands so Ego Car & Lead Cars NEVER clip behind bottomSheet or HUD
         let visibleBottomT = max(0.45, min(0.96, (visibleBottomY - horizonY) / roadSpanY))
-        let egoT: CGFloat = max(0.42, min(0.75, visibleBottomT * (isLandscape ? 0.73 : 0.76)))
+        let egoT: CGFloat = max(0.38, min(0.76, visibleBottomT * (isLandscape ? 0.72 : 0.76)))
         let maxLeadT: CGFloat = max(0.18, egoT - (isLandscape ? 0.19 : 0.16))
         let minLeadT: CGFloat = 0.08
 
@@ -895,27 +1111,26 @@ final class AdasRoadView: UIView {
         let centerLeadCar = snap.aiCameraActive ? snap.detectedVehicles.first(where: { $0.laneOffset == 0 }) : nil
         let isTooClose = (centerLeadCar != nil) && ((centerLeadCar?.estimatedMeters ?? 999) < safeDistM) && (speedKmh >= 15)
 
-        // 8. True-Aspect-Ratio Studio 3D Ego Vehicle dimensions (no daytime fog beams washing out green carpet!)
+        // 8. True-Aspect-Ratio Compact Ego Car (with real GPS pitch squat/dive & Matrix LED headlights)
         let egoY = horizonY + roadSpanY * egoT + displayPitchOffset
         let egoCenterX = laneCenterX(lane: egoLaneIndex, at: egoT)
         let egoLaneW = singleLaneWidth(at: egoT)
         let egoAspect: CGFloat = egoCarImage.map { $0.size.height / max(1, $0.size.width) } ?? 1.19
-        let egoW = min(egoLaneW * 0.52, isLandscape ? 74 : 92)
+        let egoW = min(egoLaneW * 0.50, isLandscape ? 70 : 88)
         let egoH = egoW * egoAspect
-        if isHudMirrorMode {
-            drawEgoHeadlights(
-                ctx: ctx,
-                egoCenterX: egoCenterX,
-                egoY: egoY,
-                egoW: egoW,
-                egoH: egoH,
-                egoLaneW: egoLaneW,
-                horizonY: horizonY,
-                lowBeamAlpha: displayLowBeamAlpha,
-                highBeamAlpha: displayHighBeamAlpha,
-                curvature: displayCurvature
-            )
-        }
+
+        drawEgoHeadlights(
+            ctx: ctx,
+            egoCenterX: egoCenterX,
+            egoY: egoY,
+            egoW: egoW,
+            egoH: egoH,
+            egoLaneW: egoLaneW,
+            horizonY: horizonY,
+            lowBeamAlpha: displayLowBeamAlpha,
+            highBeamAlpha: displayHighBeamAlpha,
+            curvature: displayCurvature
+        )
 
         // 9. Real AI-Detected Vehicles (Closest 1 per lane, silky 60fps fade/glide)
         var renderedLeadMarker: (t: CGFloat, y: CGFloat, meters: Int, alpha: CGFloat)? = nil
@@ -1000,7 +1215,7 @@ final class AdasRoadView: UIView {
             }
         }
 
-        // 9B. Lead-Vehicle Distance Telemetry (clean xADAS radar card — no horizontal cyan bar across lane!)
+        // 9B. Solid Glowing Color Bar ONLY for the Closest Vehicle Ahead (no dashed line!)
         var leadSkyInfo: (meters: Int, color: UIColor, ttc: Double?, alpha: CGFloat)? = nil
         if let marker = renderedLeadMarker, marker.alpha > 0.12 {
             let pulse = 0.72 + 0.28 * sin(pulsePhase)
@@ -1008,40 +1223,45 @@ final class AdasRoadView: UIView {
             if snap.fcwWarning || (isTooClose && marker.meters <= max(10, safeDistM / 2)) {
                 lineColor = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: pulse)
             } else if isTooClose || snap.leadVehicleBraking {
-                lineColor = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.96)
+                lineColor = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 0.94)
             } else {
-                lineColor = UIColor(red: 46/255, green: 204/255, blue: 96/255, alpha: 0.96)
+                lineColor = UIColor(red: 16/255, green: 214/255, blue: 185/255, alpha: 0.94)
             }
+            let barLeftX = laneX(index: CGFloat(egoLaneIndex) + 0.06, at: marker.t)
+            let barRightX = laneX(index: CGFloat(egoLaneIndex + 1) - 0.06, at: marker.t)
+
+            ctx.saveGState()
+            ctx.setAlpha(marker.alpha)
+            // Soft outer glow across ego lane width
+            ctx.setStrokeColor(lineColor.withAlphaComponent(0.32).cgColor)
+            ctx.setLineWidth(8.0)
+            ctx.setLineCap(.round)
+            ctx.move(to: CGPoint(x: barLeftX, y: marker.y))
+            ctx.addLine(to: CGPoint(x: barRightX, y: marker.y))
+            ctx.strokePath()
+            // Crisp solid lane-width color line
+            ctx.setStrokeColor(lineColor.cgColor)
+            ctx.setLineWidth(3.0)
+            ctx.move(to: CGPoint(x: barLeftX, y: marker.y))
+            ctx.addLine(to: CGPoint(x: barRightX, y: marker.y))
+            ctx.strokePath()
+            ctx.restoreGState()
+
             leadSkyInfo = (marker.meters, lineColor, snap.leadTtcSeconds, marker.alpha)
         }
 
-        // 10. Authentic xADAS White Sculpted 3D Ego Vehicle anchored cleanly at the base of the Emerald Carpet!
+        // 10. Studio 3D Ego Vehicle (matches selected Sedan / SUV / Pickup / Motorbike + auto turn signals)
         let egoStyle: EgoVehicleBodyStyle = isMotorbike ? .motorbike : VehicleProfileStore.shared.selectedPreset.bodyStyle
-        let egoLocalRect = CGRect(x: -egoW * 0.5, y: -egoH * 0.5, width: egoW, height: egoH)
-        ctx.saveGState()
-        ctx.translateBy(x: egoCenterX, y: egoY)
-        drawVehicleShadow(ctx: ctx, rect: egoLocalRect, alpha: isDark ? 0.42 : 0.26)
-        switch egoStyle {
-        case .suv:
-            draw3DEgoSUV(ctx: ctx, rect: egoLocalRect)
-        case .pickup:
-            draw3DEgoPickup(ctx: ctx, rect: egoLocalRect)
-        case .motorbike:
-            draw3DEgoMotorbike(ctx: ctx, rect: egoLocalRect)
-        case .sedan:
-            draw3DUnifiedSedan(ctx: ctx, rect: egoLocalRect, perspectiveSkew: 0.0, isEgo: true)
+        let egoRect = CGRect(x: egoCenterX - egoW * 0.5, y: egoY - egoH * 0.5, width: egoW, height: egoH)
+        if AppTheme.nightAntiGlareDimming && isNightGlow && !isHudMirrorMode {
+            ctx.saveGState()
+            let veilAlpha: CGFloat = snap.isNightVisionActive ? 0.22 : 0.12
+            ctx.setFillColor(UIColor(red: 4/255, green: 8/255, blue: 18/255, alpha: veilAlpha).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: horizonY + roadSpanY * 0.16))
+            ctx.restoreGState()
         }
-        drawEgoRearLights(
-            ctx: ctx,
-            localRect: egoLocalRect,
-            nightAlpha: isNightGlow ? 0.55 : 0.15,
-            brakeGlow: displayEgoBrakeGlow,
-            isHardBraking: snap.egoHardBraking
-        )
-        if snap.navTurnDirection != 0, let td = snap.navTurnDistanceMeters, td <= 220 {
-            drawEgoTurnSignals(ctx: ctx, localRect: egoLocalRect, direction: snap.navTurnDirection)
-        }
-        ctx.restoreGState()
+        // Pure First-Person xADAS Cockpit Mode (no ego car icon obstructing the foreground emerald carpet!)
+        _ = (egoStyle, egoRect)
 
         // 10B. 3D Overhead Traffic Light Housing (when AI detects red/yellow/green signal; 3D Gantries render in true 3D space at 7B!)
         let hasGantryBoards = snap.aiCameraActive && !snap.detectedGantryBoards.isEmpty
@@ -1090,100 +1310,119 @@ final class AdasRoadView: UIView {
             }
         }
 
-        // 10D. Signature xADAS Bottom-Center Lead-Vehicle Radar/Camera Distance Card (`Xe phía trước · m` + bold `33`)
-        _ = hasGantry
-        if let info = leadSkyInfo, !isHudMirrorMode {
-            let cardW: CGFloat = isLandscape ? 128 : 138
-            let cardH: CGFloat = isLandscape ? 54 : 60
-            let maxCardY = h - max(safeAreaInsets.bottom, 12) - cardH - 12
-            let preferredCardY = max(egoY + egoH * 0.5 + 10, maxCardY)
-            let cardY = min(maxCardY, preferredCardY)
-            let cardRect = CGRect(x: centerX - cardW * 0.5, y: cardY, width: cardW, height: cardH)
+        // 10D. Frameless Closest-Vehicle Distance Number (directly under Mini Map, NO pill frame!)
+        if let info = leadSkyInfo {
+            let distText: String
+            if let ttc = info.ttc, ttc <= 4.5 {
+                distText = String(format: "%d m • TTC %.1fs", info.meters, ttc)
+            } else {
+                distText = "\(info.meters) m"
+            }
+            let bigFont = UIFont.monospacedDigitSystemFont(ofSize: isLandscape ? 19 : 24, weight: .heavy)
+            let sh = NSShadow()
+            sh.shadowColor = UIColor.black.withAlphaComponent(isDark ? 0.65 : 0.25)
+            sh.shadowBlurRadius = 6
+            sh.shadowOffset = CGSize(width: 0, height: 1.5)
+            let textColor = (snap.fcwWarning || isTooClose)
+                ? info.color
+                : (isDark ? UIColor.white : UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 1))
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: bigFont,
+                .foregroundColor: textColor,
+                .shadow: sh
+            ]
+            let sz = (distText as NSString).size(withAttributes: attrs)
+            let skyTop = topInset + 4
+            let skyBottom = hasGantry ? (horizonY - 38) : (horizonY - 10)
+            let distY = max(skyTop, min(skyBottom - sz.height, skyTop + 2))
+            let distRect = CGRect(x: centerX - sz.width * 0.5, y: distY, width: sz.width, height: sz.height)
 
             ctx.saveGState()
             ctx.setAlpha(info.alpha)
-            ctx.setFillColor(UIColor(red: 24/255, green: 27/255, blue: 33/255, alpha: 0.90).cgColor)
-            ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.12).cgColor)
-            ctx.setLineWidth(1.0)
-            ctx.addPath(UIBezierPath(roundedRect: cardRect, cornerRadius: 14.0).cgPath)
-            ctx.drawPath(using: .fillStroke)
-
-            let titleStr = (snap.neuralDepthActive ? "Xe phía trước • m • AI" : "Xe phía trước • m") as NSString
-            let titleFont = UIFont.systemFont(ofSize: 9.5, weight: .semibold)
-            let titleAttrs: [NSAttributedString.Key: Any] = [
-                .font: titleFont,
-                .foregroundColor: UIColor(red: 162/255, green: 171/255, blue: 184/255, alpha: 1)
-            ]
-            titleStr.draw(at: CGPoint(x: cardRect.minX + 12, y: cardRect.minY + 8), withAttributes: titleAttrs)
-
-            let valStr = "\(info.meters)" as NSString
-            let valFont = UIFont.monospacedDigitSystemFont(ofSize: isLandscape ? 23 : 26, weight: .heavy)
-            let valColor = (snap.fcwWarning || isTooClose) ? info.color : UIColor.white
-            let valAttrs: [NSAttributedString.Key: Any] = [.font: valFont, .foregroundColor: valColor]
-            let vSz = valStr.size(withAttributes: valAttrs)
-            valStr.draw(at: CGPoint(x: cardRect.minX + 12, y: cardRect.maxY - vSz.height - 6), withAttributes: valAttrs)
-
-            if let ttc = info.ttc, ttc <= 4.5 {
-                let ttcStr = String(format: "%.1fs", ttc) as NSString
-                let ttcFont = UIFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .bold)
-                let ttcAttrs: [NSAttributedString.Key: Any] = [.font: ttcFont, .foregroundColor: info.color]
-                let tSz = ttcStr.size(withAttributes: ttcAttrs)
-                ttcStr.draw(at: CGPoint(x: cardRect.maxX - tSz.width - 12, y: cardRect.maxY - tSz.height - 10), withAttributes: ttcAttrs)
-            }
+            (distText as NSString).draw(in: distRect, withAttributes: attrs)
             ctx.restoreGState()
         }
 
-        // 11. Always-Aligned xADAS Top Center Capsule (`🟢 Đang hỗ trợ lái | GPU`) or Critical Hazard Pill
-        var hazardText: String? = nil
-        var alertTint = UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 1)
+        // 11. Compact AI Traffic Light / Vietnam Sign Alert Pill (bounded cleanly between top controls & horizon)
         if snap.aiCameraActive {
+            var alertLabel: String? = nil
+            var alertTint = UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1)
             if snap.fcwWarning {
                 if let ttc = snap.leadTtcSeconds {
-                    hazardText = String(format: "Cảnh báo va chạm • %.1fs", ttc)
+                    alertLabel = String(format: "Cảnh báo va chạm • %.1fs", ttc)
                 } else {
-                    hazardText = "Cảnh báo va chạm!"
+                    alertLabel = "Cảnh báo va chạm!"
                 }
+                alertTint = UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 1)
             } else if snap.pedestrianWarning {
-                hazardText = "Người đi bộ phía trước!"
+                alertLabel = "Người đi bộ phía trước!"
                 alertTint = UIColor(red: 234/255, green: 88/255, blue: 12/255, alpha: 1)
+            } else if let fatigueTxt = snap.fatigueWarningText {
+                alertLabel = fatigueTxt
+                alertTint = UIColor(red: 217/255, green: 119/255, blue: 6/255, alpha: 1)
             } else if let tl = snap.aiTrafficLightState, tl == "Đỏ" {
-                hazardText = "Đèn đỏ phía trước"
+                alertLabel = "Đèn đỏ phía trước"
+                alertTint = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+            } else if snap.leadVehicleBraking {
+                alertLabel = "Xe trước đang phanh"
                 alertTint = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
             } else if snap.fvsaLeadDeparted {
-                hazardText = "Xe trước đã đi"
+                alertLabel = "Xe trước đã đi"
                 alertTint = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)
+            } else if let tl = snap.aiTrafficLightState {
+                alertLabel = "Đèn \(tl)"
+                if tl == "Vàng" { alertTint = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1) }
+                else { alertTint = UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1) }
+            } else if let signTxt = snap.aiSignAlertText {
+                alertLabel = signTxt
+                if snap.aiSignAlertCategory == 2 || signTxt.contains("STOP") || signTxt.hasPrefix("Cấm") {
+                    alertTint = UIColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)
+                } else if snap.aiSignAlertCategory == 1 {
+                    alertTint = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)
+                } else {
+                    alertTint = UIColor(red: 37/255, green: 99/255, blue: 235/255, alpha: 1)
+                }
             }
-        }
-        if let text = hazardText {
-            let attrs: [NSAttributedString.Key: Any] = [.font: alertPillFont, .foregroundColor: UIColor.white]
-            let sz = (text as NSString).size(withAttributes: attrs)
-            let maxPillW = max(120, w - 132)
-            let pillW = min(maxPillW, sz.width + 26)
-            let pillH: CGFloat = 28
-            let pillY = max(topInset + 6, min(horizonY - pillH - 8, topInset + 18))
-            let pillRect = CGRect(x: centerX - pillW * 0.5, y: pillY, width: pillW, height: pillH)
-            ctx.saveGState()
-            ctx.setFillColor(alertTint.withAlphaComponent(0.95).cgColor)
-            ctx.addPath(UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5).cgPath)
-            ctx.fillPath()
-            let drawW = min(sz.width, pillW - 18)
-            (text as NSString).draw(
-                with: CGRect(x: pillRect.midX - drawW * 0.5, y: pillRect.midY - sz.height * 0.5, width: drawW, height: sz.height),
-                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                attributes: attrs,
-                context: nil
-            )
-            ctx.restoreGState()
-        } else if !isHudMirrorMode {
+            if let text = alertLabel {
+                let attrs: [NSAttributedString.Key: Any] = [.font: alertPillFont, .foregroundColor: UIColor.white]
+                let sz = (text as NSString).size(withAttributes: attrs)
+                let maxPillW = max(120, w - 132)
+                let pillW = min(maxPillW, sz.width + 26)
+                let pillH: CGFloat = 28
+                let pillY = max(topInset + 8, min(horizonY - pillH - 6, topInset + 56))
+                let pillRect = CGRect(x: centerX - pillW * 0.5, y: pillY, width: pillW, height: pillH)
+                ctx.saveGState()
+                ctx.setFillColor(alertTint.withAlphaComponent(0.94).cgColor)
+                ctx.addPath(UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5).cgPath)
+                ctx.fillPath()
+                let drawW = min(sz.width, pillW - 18)
+                (text as NSString).draw(
+                    with: CGRect(x: pillRect.midX - drawW * 0.5, y: pillRect.midY - sz.height * 0.5, width: drawW, height: sz.height),
+                    options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                    attributes: attrs,
+                    context: nil
+                )
+                ctx.restoreGState()
+            } else if !isHudMirrorMode && leadSkyInfo == nil {
+                drawXAdasAssistHeader(
+                    ctx: ctx,
+                    centerX: centerX,
+                    topY: max(topInset + 6, min(horizonY - 34, topInset + 10)),
+                    snap: snap
+                )
+            }
+        } else if !isHudMirrorMode && leadSkyInfo == nil {
             drawXAdasAssistHeader(
                 ctx: ctx,
                 centerX: centerX,
-                topY: max(topInset + 6, min(horizonY - 36, topInset + 14)),
+                topY: max(topInset + 6, min(horizonY - 34, topInset + 10)),
                 snap: snap
             )
         }
 
-        if !isHudMirrorMode { drawV42SmartOverlays(ctx: ctx, width: w, height: h, topInset: topInset, snap: snap) }
+        if !isHudMirrorMode {
+            drawV42SmartOverlays(ctx: ctx, width: w, height: h, topInset: topInset, snap: snap)
+        }
 
         // 11B. xADAS Upcoming QCVN Speed Limit / Camera Preview Badge on Right Margin (`60` + `50m` orange distance tag!)
         if !isHudMirrorMode {
@@ -2760,12 +2999,10 @@ final class AdasRoadView: UIView {
             let ry = (f.latitude - userCoord.latitude) * 111320.0
             let alongM = rx * fwdX + ry * fwdY
             let lateralM = rx * rightX + ry * rightY
-            guard alongM >= 9.0 && alongM <= 92.0 && abs(lateralM) <= 16.0 else { continue }
+            guard alongM >= 8.0 && alongM <= 118.0 && abs(lateralM) <= 22.0 else { continue }
             let dCG = CGFloat(alongM)
-            if f.kind == .crossing {
-                if nearestCw == nil || dCG < nearestCw! {
-                    nearestCw = dCG
-                }
+            if nearestCw == nil || dCG < nearestCw! {
+                nearestCw = dCG
             }
             if f.kind == .trafficSignal {
                 hasSignal = true
@@ -2936,23 +3173,23 @@ final class AdasRoadView: UIView {
         cachedOsmContext = ctxOut
     }
 
-    // MARK: - Soft Muted xADAS Paint Palette & True 3D World Helpers
+    // MARK: - Unified Paint Palette & True 3D World Helpers
     private func unifiedTrafficWhite(isDark: Bool) -> UIColor {
-        // Subtle, tidy muted lane paint (`vạch kẻ đường làm mờ mờ thôi nhìn cho gọn`)
-        return isDark
-            ? UIColor(red: 248/255, green: 250/255, blue: 252/255, alpha: 0.36)
-            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.50)
+        isDark
+            ? UIColor(red: 246/255, green: 249/255, blue: 254/255, alpha: 0.96)
+            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.98)
     }
 
     private func unifiedTrafficYellow() -> UIColor {
-        UIColor(red: 242/255, green: 202/255, blue: 96/255, alpha: 0.48)
+        UIColor(red: 250/255, green: 196/255, blue: 28/255, alpha: 0.97)
     }
 
-    /// Smooth xADAS horizon fade starting at 52m so distant markings taper quietly without clutter.
+    /// Uniform paint visibility: 100% consistent color & brightness up to 94m ahead (zero faint/bright patchwork!),
+    /// smoothly dissolving only in the distant horizon mist (94m..148m).
     @inline(__always)
     private func uniformPaintFade(cam: Adas3DCamera, atZ zM: CGFloat) -> CGFloat {
-        if zM <= 52.0 { return 1.0 }
-        return max(0.0, min(1.0, 1.0 - (zM - 52.0) / max(10.0, min(112.0, cam.farZ) - 52.0)))
+        if zM <= 94.0 { return 1.0 }
+        return max(0.0, min(1.0, 1.0 - (zM - 94.0) / max(10.0, cam.farZ - 94.0)))
     }
 
     private func drawGroundQuad(
@@ -3216,45 +3453,103 @@ final class AdasRoadView: UIView {
         isDark: Bool,
         isExpressway: Bool
     ) {
-        _ = (laneCount, opposingLanes, medianGapM, isBridgeDeck, isExpressway)
-        let maxRoadZ: CGFloat = min(cam.farZ, 128.0)
-        let roadPath = build3DRibbonPath(cam: cam, leftXM: roadLeftXM, rightXM: roadRightXM, zStart: cam.nearZ, zEnd: maxRoadZ, steps: 26)
+        let roadPath = build3DRibbonPath(cam: cam, leftXM: roadLeftXM, rightXM: roadRightXM, zStart: cam.nearZ, zEnd: cam.farZ, steps: 24)
         ctx.saveGState()
         ctx.addPath(roadPath.cgPath)
         ctx.clip()
 
-        // Authentic xADAS Soft Light-Gray Lane Surface (`nền làn đường để màu xám sáng sáng nhẹ`)
         let asphaltColors: [CGColor] = isHudMirrorMode
             ? [
-                UIColor(red: 14/255, green: 18/255, blue: 24/255, alpha: 1).cgColor,
-                UIColor(red: 18/255, green: 22/255, blue: 30/255, alpha: 1).cgColor,
-                UIColor(red: 12/255, green: 16/255, blue: 22/255, alpha: 1).cgColor
+                UIColor(red: 12/255, green: 16/255, blue: 24/255, alpha: 1).cgColor,
+                UIColor(red: 18/255, green: 24/255, blue: 34/255, alpha: 1).cgColor,
+                UIColor(red: 10/255, green: 14/255, blue: 22/255, alpha: 1).cgColor
               ]
             : (isDark
                 ? [
-                    UIColor(red: 112/255, green: 117/255, blue: 126/255, alpha: 1).cgColor,
-                    UIColor(red: 124/255, green: 130/255, blue: 139/255, alpha: 1).cgColor,
-                    UIColor(red: 116/255, green: 122/255, blue: 131/255, alpha: 1).cgColor
+                    UIColor(red: 46/255, green: 51/255, blue: 60/255, alpha: 1).cgColor,
+                    UIColor(red: 54/255, green: 60/255, blue: 70/255, alpha: 1).cgColor,
+                    UIColor(red: 44/255, green: 49/255, blue: 58/255, alpha: 1).cgColor
                   ]
                 : [
-                    UIColor(red: 176/255, green: 183/255, blue: 194/255, alpha: 1).cgColor,
-                    UIColor(red: 186/255, green: 193/255, blue: 203/255, alpha: 1).cgColor,
-                    UIColor(red: 174/255, green: 181/255, blue: 192/255, alpha: 1).cgColor
+                    UIColor(red: 96/255, green: 106/255, blue: 120/255, alpha: 1).cgColor,
+                    UIColor(red: 78/255, green: 88/255, blue: 102/255, alpha: 1).cgColor,
+                    UIColor(red: 64/255, green: 73/255, blue: 86/255, alpha: 1).cgColor
                   ])
-        if let roadGrad = CGGradient(colorsSpace: rgbColorSpace, colors: asphaltColors as CFArray, locations: [0.0, 0.45, 1.0]) {
+        if let roadGrad = CGGradient(colorsSpace: rgbColorSpace, colors: asphaltColors as CFArray, locations: [0, 0.52, 1]) {
             ctx.drawLinearGradient(roadGrad, start: CGPoint(x: cam.centerX, y: cam.horizonY), end: CGPoint(x: cam.centerX, y: cam.height), options: [])
         }
 
-        // Subtle outer shoulder margin outside the solid edge lines (zero dark tire-wear stripes!)
+        // Subtle outer shoulder asphalt tone
         let shoulderTint = isDark
-            ? UIColor.black.withAlphaComponent(0.11)
-            : UIColor(red: 71/255, green: 85/255, blue: 105/255, alpha: 0.10)
+            ? UIColor(red: 15/255, green: 21/255, blue: 33/255, alpha: 0.40)
+            : UIColor(red: 52/255, green: 60/255, blue: 72/255, alpha: 0.22)
         ctx.setFillColor(shoulderTint.cgColor)
-        let rightShoulderPath = build3DRibbonPath(cam: cam, leftXM: forwardRightXM, rightXM: roadRightXM, zStart: cam.nearZ, zEnd: maxRoadZ, steps: 20)
-        let leftShoulderPath = build3DRibbonPath(cam: cam, leftXM: roadLeftXM, rightXM: forwardLeftXM, zStart: cam.nearZ, zEnd: maxRoadZ, steps: 20)
+        let rightShoulderPath = build3DRibbonPath(cam: cam, leftXM: forwardRightXM, rightXM: roadRightXM, zStart: cam.nearZ, zEnd: cam.farZ, steps: 18)
+        let leftEdgeEndXM = forwardLeftXM - medianGapM - CGFloat(opposingLanes) * cam.laneWidthM
+        let leftShoulderPath = build3DRibbonPath(cam: cam, leftXM: roadLeftXM, rightXM: leftEdgeEndXM, zStart: cam.nearZ, zEnd: cam.farZ, steps: 18)
         ctx.addPath(rightShoulderPath.cgPath)
         ctx.addPath(leftShoulderPath.cgPath)
         ctx.fillPath()
+
+        if opposingLanes > 0 {
+            let oppTint = isDark
+                ? UIColor.black.withAlphaComponent(0.18)
+                : UIColor(red: 30/255, green: 41/255, blue: 59/255, alpha: 0.12)
+            ctx.setFillColor(oppTint.cgColor)
+            let oppPath = build3DRibbonPath(cam: cam, leftXM: leftEdgeEndXM, rightXM: forwardLeftXM - medianGapM, zStart: cam.nearZ, zEnd: cam.farZ, steps: 18)
+            ctx.addPath(oppPath.cgPath)
+            ctx.fillPath()
+        }
+
+        // Subtle longitudinal tire-track wear strips inside each lane
+        if !isHudMirrorMode {
+            let trackColor = isDark
+                ? UIColor.black.withAlphaComponent(0.13)
+                : UIColor(red: 38/255, green: 46/255, blue: 58/255, alpha: 0.14)
+            ctx.setFillColor(trackColor.cgColor)
+            for laneIdx in 0..<laneCount {
+                let lc = cam.laneSlotXMeters(CGFloat(laneIdx) + 0.5)
+                for wheelOff in [CGFloat(-0.82), CGFloat(0.82)] {
+                    let strip = build3DRibbonPath(
+                        cam: cam,
+                        leftXM: lc + wheelOff - 0.26,
+                        rightXM: lc + wheelOff + 0.26,
+                        zStart: cam.nearZ,
+                        zEnd: 92.0,
+                        steps: 14
+                    )
+                    ctx.addPath(strip.cgPath)
+                }
+            }
+            ctx.fillPath()
+        }
+
+        // Bridge Deck Steel Comb Expansion Joints (`khe co giãn mặt cầu thép`) every 28m when driving on an overpass!
+        if isBridgeDeck && !isHudMirrorMode {
+            let jointPeriod: CGFloat = 28.0
+            let jOff = worldScrollMeters.truncatingRemainder(dividingBy: jointPeriod)
+            var jz = jointPeriod - jOff
+            while jz < 95.0 {
+                if jz >= cam.nearZ {
+                    let fade = cam.distanceFade(atZ: jz, fadeStartZ: 55.0)
+                    ctx.setFillColor(UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.42 * fade).cgColor)
+                    drawGroundQuad(ctx: ctx, cam: cam, x0Near: roadLeftXM, x1Near: roadRightXM, zNear: jz - 0.14, x0Far: roadLeftXM, x1Far: roadRightXM, zFar: jz + 0.14)
+                    ctx.setFillColor(UIColor.black.withAlphaComponent(0.45 * fade).cgColor)
+                    drawGroundQuad(ctx: ctx, cam: cam, x0Near: roadLeftXM, x1Near: roadRightXM, zNear: jz - 0.03, x0Far: roadLeftXM, x1Far: roadRightXM, zFar: jz + 0.03)
+                }
+                jz += jointPeriod
+            }
+        }
+
+        // Cast Overpass Shadow across our asphalt road when approaching a crossing flyover
+        if let ovZ = cachedOsmContext.upcomingOverpassDistM, ovZ >= 6.0 && ovZ <= 130.0, !isHudMirrorMode {
+            let shNear = max(cam.nearZ, ovZ - cachedOsmContext.upcomingOverpassWidthM * 0.55)
+            let shFar = min(cam.farZ - 2.0, ovZ + cachedOsmContext.upcomingOverpassWidthM * 0.55)
+            if shFar > shNear + 0.5 {
+                ctx.setFillColor(UIColor.black.withAlphaComponent(isDark ? 0.36 : 0.24).cgColor)
+                drawGroundQuad(ctx: ctx, cam: cam, x0Near: roadLeftXM, x1Near: roadRightXM, zNear: shNear, x0Far: roadLeftXM, x1Far: roadRightXM, zFar: shFar)
+            }
+        }
 
         ctx.restoreGState()
     }
@@ -3264,18 +3559,17 @@ final class AdasRoadView: UIView {
         cam: Adas3DCamera,
         egoLaneIndex: Int,
         startZ: CGFloat = 7.2,
-        endZ: CGFloat = 56.0,
+        endZ: CGFloat = 76.0,
         hasLeadLock: Bool = false,
         glowBase: UIColor,
         isDark: Bool
     ) {
-        _ = isDark
-        // Signature xADAS Solid Vibrant Emerald-Green Lead-Distance Trapezoid Carpet (`5189c49e.jpg`):
-        // Inset `0.62m` from both lane dividers so clean light-gray road asphalt frames both sides of the green carpet!
-        let leftXM = cam.laneSlotXMeters(CGFloat(egoLaneIndex)) + 0.62
-        let rightXM = cam.laneSlotXMeters(CGFloat(egoLaneIndex + 1)) - 0.62
+        // Signature xADAS Solid Vibrant Green Lead-Distance Trapezoid Carpet (`#22C55E`):
+        // Locked cleanly from Ego Car's front bumper (`startZ`) directly to Lead Car's rear bumper (`endZ`)!
+        let leftXM = cam.laneSlotXMeters(CGFloat(egoLaneIndex)) + 0.42
+        let rightXM = cam.laneSlotXMeters(CGFloat(egoLaneIndex + 1)) - 0.42
         let clampedStartZ = max(cam.nearZ, startZ)
-        let clampedEndZ = max(clampedStartZ + 3.0, min(98.0, endZ))
+        let clampedEndZ = max(clampedStartZ + 3.0, min(105.0, endZ))
         let ribbonPath = build3DRibbonPath(cam: cam, leftXM: leftXM, rightXM: rightXM, zStart: clampedStartZ, zEnd: clampedEndZ, steps: 22)
 
         let yFar = cam.groundY(atZ: clampedEndZ)
@@ -3284,17 +3578,25 @@ final class AdasRoadView: UIView {
         ctx.saveGState()
         ctx.addPath(ribbonPath.cgPath)
         ctx.clip()
-        let farAlpha: CGFloat = hasLeadLock ? 0.82 : 0.04
-        let midAlpha: CGFloat = hasLeadLock ? 0.88 : 0.56
-        let nearAlpha: CGFloat = 0.90
+        let farAlpha: CGFloat = hasLeadLock ? 0.78 : 0.08
+        let midAlpha: CGFloat = hasLeadLock ? 0.84 : 0.62
+        let nearAlpha: CGFloat = 0.88
         let ribbonColors: [CGColor] = [
             glowBase.withAlphaComponent(farAlpha).cgColor,
             glowBase.withAlphaComponent(midAlpha).cgColor,
             glowBase.withAlphaComponent(nearAlpha).cgColor
         ]
-        if let rGrad = CGGradient(colorsSpace: rgbColorSpace, colors: ribbonColors as CFArray, locations: [0.0, 0.45, 1.0]) {
+        if let rGrad = CGGradient(colorsSpace: rgbColorSpace, colors: ribbonColors as CFArray, locations: [0.0, 0.42, 1.0]) {
             ctx.drawLinearGradient(rGrad, start: CGPoint(x: cam.centerX, y: yFar), end: CGPoint(x: cam.centerX, y: yNear), options: [])
         }
+        ctx.restoreGState()
+
+        // Crisp luminous inner edges along the green carpet trapezoid for unmistakable 3D xADAS sharpness
+        ctx.saveGState()
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(hasLeadLock ? 0.35 : 0.18).cgColor)
+        ctx.setLineWidth(1.1)
+        ctx.addPath(ribbonPath.cgPath)
+        ctx.strokePath()
         ctx.restoreGState()
     }
 
@@ -3486,24 +3788,97 @@ final class AdasRoadView: UIView {
 
         ctx.saveGState()
 
-        // 1. Clean Muted Outer Left & Right Road Edge Lines (exact xADAS symmetrical edge framing!)
-        let outerEdgeWhite = isDark
-            ? UIColor(red: 248/255, green: 250/255, blue: 252/255, alpha: 0.46)
-            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.58)
-        let outerLeftPaint = isOneWay ? yellowPaint : outerEdgeWhite
-        drawSolid3DLine(atXM: forwardRightXM, halfWidthM: 0.078, color: outerEdgeWhite, cuts: rightEdgeCuts)
-        drawSolid3DLine(atXM: forwardLeftXM, halfWidthM: 0.078, color: outerLeftPaint, cuts: leftEdgeCuts)
+        // 1. Right Outer Solid White Edge Line (Vạch 3.1a QCVN)
+        drawSolid3DLine(atXM: forwardRightXM, halfWidthM: 0.105, color: whitePaint, cuts: rightEdgeCuts)
 
-        // 3. Same-Direction Forward Lane Dividers (Slim, soft muted translucent white dashes — tidy & calm like xADAS!)
+        // 2. Centerline / Left Carriageway Boundary (QCVN 1.1 / 1.3 / 3D Median)
+        if isOneWay {
+            // Vietnamese Expressway / One-Way Boulevard: crisp Solid Yellow Left Edge Line
+            drawSolid3DLine(atXM: forwardLeftXM, halfWidthM: 0.105, color: yellowPaint, cuts: leftEdgeCuts)
+        } else {
+            let leftOuterCarriageXM = forwardLeftXM - medianGapM - CGFloat(opposingLanes) * cam.laneWidthM
+            drawSolid3DLine(atXM: leftOuterCarriageXM, halfWidthM: 0.10, color: whitePaint, cuts: leftEdgeCuts)
+
+            let centerXM = forwardLeftXM - medianGapM * 0.5
+            if isExpressway || laneCount >= 3 {
+                // Double Solid Yellow Centerline (Vạch 1.3 QCVN — 100% uniform yellow, breaks cleanly across intersections)
+                let sep: CGFloat = 0.16
+                drawSolid3DLine(atXM: centerXM - sep, halfWidthM: 0.082, color: yellowPaint, cuts: interiorCuts)
+                drawSolid3DLine(atXM: centerXM + sep, halfWidthM: 0.082, color: yellowPaint, cuts: interiorCuts)
+
+                // Raised 3D Concrete Jersey Median Barrier on Expressways / Major Bridges
+                if isExpressway && !isHudMirrorMode {
+                    let medianTopCol = isDark
+                        ? UIColor(red: 94/255, green: 109/255, blue: 130/255, alpha: 0.95)
+                        : UIColor(red: 218/255, green: 224/255, blue: 232/255, alpha: 0.98)
+                    let medianSideCol = isDark
+                        ? UIColor(red: 48/255, green: 59/255, blue: 76/255, alpha: 0.98)
+                        : UIColor(red: 148/255, green: 158/255, blue: 172/255, alpha: 0.98)
+                    let medianSpans = subtractIntervals(from: (cam.nearZ, 110.0), cuts: interiorCuts)
+                    for (ms0, ms1) in medianSpans where ms1 > ms0 + 1.0 {
+                        let wallPath = UIBezierPath()
+                        let steps = max(4, Int(((ms1 - ms0) / 5.0).rounded()) + 3)
+                        for s in 0...steps {
+                            let z = ms0 + (ms1 - ms0) * (CGFloat(s) / CGFloat(steps))
+                            let pt = cam.project(xM: centerXM + 0.12, heightM: 0, zM: z)
+                            if s == 0 { wallPath.move(to: pt) } else { wallPath.addLine(to: pt) }
+                        }
+                        for s in stride(from: steps, through: 0, by: -1) {
+                            let z = ms0 + (ms1 - ms0) * (CGFloat(s) / CGFloat(steps))
+                            wallPath.addLine(to: cam.project(xM: centerXM + 0.09, heightM: 0.44, zM: z))
+                        }
+                        wallPath.close()
+                        ctx.setFillColor(medianSideCol.cgColor)
+                        ctx.addPath(wallPath.cgPath)
+                        ctx.fillPath()
+
+                        let topPath = build3DRibbonPath(cam: cam, leftXM: centerXM - 0.09, rightXM: centerXM + 0.09, zStart: ms0, zEnd: ms1, heightM: 0.44, steps: steps)
+                        ctx.setFillColor(medianTopCol.cgColor)
+                        ctx.addPath(topPath.cgPath)
+                        ctx.fillPath()
+                    }
+                }
+            } else {
+                // Standard 2-lane two-way road: Crisp xADAS Dashed Yellow Centerline (Vạch 1.1) -> Solid Yellow approaching junction
+                drawDashed3DLine(
+                    atXM: centerXM,
+                    halfWidthM: 0.105,
+                    color: yellowPaint,
+                    dashLenM: 3.0,
+                    gapLenM: 4.5,
+                    solidBeforeJunction: true,
+                    placeGapStuds: false,
+                    studIsAmber: true
+                )
+            }
+
+            // Opposing carriageway internal dashed white dividers (same unified white paint!)
+            if opposingLanes >= 2 {
+                for k in 1..<opposingLanes {
+                    let oppDivXM = forwardLeftXM - medianGapM - CGFloat(k) * cam.laneWidthM
+                    drawDashed3DLine(
+                        atXM: oppDivXM,
+                        halfWidthM: 0.095,
+                        color: whitePaint,
+                        dashLenM: 3.0,
+                        gapLenM: 5.0,
+                        solidBeforeJunction: false,
+                        placeGapStuds: false
+                    )
+                }
+            }
+        }
+
+        // 3. Same-Direction Forward Lane Dividers (Razor-sharp xADAS pure white dashes -> solid white pre-junction channelization!)
         for laneIdx in 1..<laneCount {
             let divXM = cam.laneSlotXMeters(CGFloat(laneIdx))
             drawDashed3DLine(
                 atXM: divXM,
-                halfWidthM: 0.068,
+                halfWidthM: 0.105,
                 color: whitePaint,
-                dashLenM: 2.6,
-                gapLenM: 5.4,
-                solidBeforeJunction: false,
+                dashLenM: 3.0,
+                gapLenM: 5.0,
+                solidBeforeJunction: true,
                 placeGapStuds: false,
                 studIsAmber: false
             )
@@ -3612,42 +3987,41 @@ final class AdasRoadView: UIView {
             )
         }
 
-        // 2. Subtle Muted 3D Painted Lane Turn Arrows — compact single-contour geometry strictly centered inside each lane!
-        _ = (egoLaneIndex, speedLimitKmh, isNightGlow)
-        let arrowSpacingM: CGFloat = 46.0
+        // 2. 3D Painted Lane Turn Arrows (QCVN 9.3) in EVERY lane — 100% uniform white paint, strictly disjoint from crosswalks & intersections!
+        let arrowSpacingM: CGFloat = 36.0
         let arrowScrollOff = worldScrollMeters.truncatingRemainder(dividingBy: arrowSpacingM)
         var arrowZs: [CGFloat] = []
 
+        // If approaching an intersection/crosswalk, place one dedicated approach arrow row 11.5m before the stop bar / junction box
         if let cwZ = crosswalkZ {
-            let preCwArrowZ = cwZ - 11.0
-            if preCwArrowZ >= 12.0 && preCwArrowZ <= 74.0 {
+            let preCwArrowZ = cwZ - 10.5
+            if preCwArrowZ >= 7.5 && preCwArrowZ <= 86.0 {
                 arrowZs.append(preCwArrowZ)
-                occupiedZones.append((preCwArrowZ - 3.6, preCwArrowZ + 3.6))
+                occupiedZones.append((preCwArrowZ - 3.8, preCwArrowZ + 3.8))
             }
-        } else if let nearBr = branches.last, nearBr.distM - nearBr.widthM * 0.5 - 9.0 >= 12.0 {
-            let preBrArrowZ = nearBr.distM - nearBr.widthM * 0.5 - 9.0
-            if preBrArrowZ <= 74.0 {
+        } else if let nearBr = branches.last, nearBr.distM - nearBr.widthM * 0.5 - 8.5 >= 7.5 {
+            let preBrArrowZ = nearBr.distM - nearBr.widthM * 0.5 - 8.5
+            if preBrArrowZ <= 86.0 {
                 arrowZs.append(preBrArrowZ)
-                occupiedZones.append((preBrArrowZ - 3.6, preBrArrowZ + 3.6))
+                occupiedZones.append((preBrArrowZ - 3.8, preBrArrowZ + 3.8))
             }
         }
 
-        var az = (22.0 - arrowScrollOff).truncatingRemainder(dividingBy: arrowSpacingM)
-        if az < 12.0 { az += arrowSpacingM }
-        while az < 76.0 {
-            if isZoneFree(centerZ: az, halfSpan: 4.4) {
+        var az = (17.0 - arrowScrollOff).truncatingRemainder(dividingBy: arrowSpacingM)
+        if az < 7.5 { az += arrowSpacingM }
+        while az < 88.0 {
+            if isZoneFree(centerZ: az, halfSpan: 4.2) {
                 arrowZs.append(az)
-                occupiedZones.append((az - 3.6, az + 3.6))
+                occupiedZones.append((az - 3.8, az + 3.8))
             }
             az += arrowSpacingM
         }
 
-        let mutedArrowBaseAlpha: CGFloat = isDark ? 0.28 : 0.38
         ctx.saveGState()
         for zM in arrowZs {
             let fade = uniformPaintFade(cam: cam, atZ: zM)
             guard fade > 0.08 else { continue }
-            let rowWhite = UIColor(white: 1.0, alpha: mutedArrowBaseAlpha * fade)
+            let rowWhite = paintWhite.withAlphaComponent(paintWhite.cgColor.alpha * fade)
 
             for laneIdx in 0..<laneCount {
                 let token = turnLanes[min(laneIdx, turnLanes.count - 1)]
@@ -3657,7 +4031,7 @@ final class AdasRoadView: UIView {
                     (navTurnDirection > 0 && laneIdx == laneCount - 1)
                 )
                 let arrowColor = isRecommendedTurnLane
-                    ? activeNavColor.withAlphaComponent(0.46 * fade)
+                    ? activeNavColor.withAlphaComponent(activeNavColor.cgColor.alpha * fade)
                     : rowWhite
                 draw3DPaintedLaneArrow(
                     ctx: ctx,
@@ -3669,14 +4043,54 @@ final class AdasRoadView: UIView {
                     isHighlighted: isRecommendedTurnLane
                 )
             }
+
+            // Opposing lane arrows use the EXACT SAME unified white road paint (no faded ghost mismatch!)
+            if opposingLanes > 0 {
+                for oppIdx in 0..<opposingLanes {
+                    let oppCenterXM = forwardLeftXM - medianGapM - (CGFloat(oppIdx) + 0.5) * cam.laneWidthM
+                    draw3DPaintedLaneArrow(
+                        ctx: ctx,
+                        cam: cam,
+                        centerXM: oppCenterXM,
+                        centerZM: zM,
+                        token: "opposing_through",
+                        color: rowWhite,
+                        isHighlighted: false
+                    )
+                }
+            }
         }
         ctx.restoreGState()
+
+        // 3. 3D Painted Speed Limit Stencil (`50`, `60`, `80`, `100`, `120`) — SAME unified white paint, strictly disjoint from all arrows & crosswalks!
+        if !isHudMirrorMode && speedLimitKmh >= 30 {
+            let stencilPeriod: CGFloat = 72.0
+            let sOff = worldScrollMeters.truncatingRemainder(dividingBy: stencilPeriod)
+            var sz = (35.0 - sOff).truncatingRemainder(dividingBy: stencilPeriod)
+            if sz < 8.5 { sz += stencilPeriod }
+            while sz < 78.0 {
+                if isZoneFree(centerZ: sz, halfSpan: 5.0) {
+                    let fade = uniformPaintFade(cam: cam, atZ: sz)
+                    if fade > 0.10 {
+                        let egoCenterXM = cam.laneSlotXMeters(CGFloat(egoLaneIndex) + 0.5)
+                        draw3DSpeedLimitStencil(
+                            ctx: ctx,
+                            cam: cam,
+                            centerXM: egoCenterXM,
+                            centerZM: sz,
+                            speedLimitKmh: speedLimitKmh,
+                            paintColor: paintWhite.withAlphaComponent(paintWhite.cgColor.alpha * fade)
+                        )
+                        occupiedZones.append((sz - 4.2, sz + 4.2))
+                    }
+                }
+                sz += stencilPeriod
+            }
+        }
 
         return occupiedZones
     }
 
-    /// Renders a clean, single-contour 3D road arrow strictly inside its `3.60m` lane (`max span <= ±0.48m` = 27% of lane width).
-    /// Zero `.fillStroke` black seam lines, zero multi-polygon overlaps, and 100% impossible to ever cross lane dividers!
     private func draw3DPaintedLaneArrow(
         ctx: CGContext,
         cam: Adas3DCamera,
@@ -3686,146 +4100,72 @@ final class AdasRoadView: UIView {
         color: UIColor,
         isHighlighted: Bool
     ) {
-        _ = isHighlighted
         let parts = Set(token.split(separator: ";").map { String($0).trimmingCharacters(in: .whitespaces).lowercased() })
+        let isOpposing = parts.contains("opposing_through")
         let hasThrough = parts.isEmpty || parts.contains("through") || parts.contains("none")
         let hasLeft = parts.contains("left") || parts.contains("slight_left") || parts.contains("sharp_left")
         let hasRight = parts.contains("right") || parts.contains("slight_right") || parts.contains("sharp_right")
         let hasReverse = parts.contains("reverse")
 
-        // Note: in 3D world space, `+Z` is forward toward horizon, `+X` is right of lane center (`laneWidthM = 3.60m`).
-        let path = CGMutablePath()
-        func poly3D(_ pts: [(CGFloat, CGFloat)]) {
-            guard let first = pts.first else { return }
-            path.move(to: cam.project(xM: centerXM + first.0, zM: centerZM + first.1))
-            for pt in pts.dropFirst() {
-                path.addLine(to: cam.project(xM: centerXM + pt.0, zM: centerZM + pt.1))
+        // Build ONE single `CGMutablePath` per arrow so compound branches (e.g. straight + left) NEVER double-alpha overlap!
+        let compound = CGMutablePath()
+        func addPoly(_ localPts: [(CGFloat, CGFloat)]) {
+            guard localPts.count >= 3 else { return }
+            let p0 = cam.project(xM: centerXM + localPts[0].0, zM: centerZM + localPts[0].1)
+            compound.move(to: p0)
+            for i in 1..<localPts.count {
+                compound.addLine(to: cam.project(xM: centerXM + localPts[i].0, zM: centerZM + localPts[i].1))
             }
-            path.closeSubpath()
+            compound.closeSubpath()
         }
 
-        let goStraight = hasThrough || (!hasLeft && !hasRight && !hasReverse)
-        if goStraight && !hasLeft && !hasRight {
-            // Pure Straight 3D Arrow (width = 0.58m inside 3.60m lane -> 1.51m margin on BOTH sides!)
-            poly3D([
-                (0.0, 2.05),
-                (0.29, 0.95),
-                (0.10, 0.95),
-                (0.10, -1.85),
-                (-0.10, -1.85),
-                (-0.10, 0.95),
-                (-0.29, 0.95)
-            ])
-        } else if !goStraight && hasLeft && !hasRight {
-            // Pure Left Turn 3D Arrow (single unified contour, span = [-0.48m .. +0.20m])
-            poly3D([
-                (0.02, -1.85),
-                (0.22, -1.85),
-                (0.22, 0.42),
-                (-0.20, 0.92),
-                (-0.20, 1.24),
-                (-0.48, 0.78),
-                (-0.20, 0.32),
-                (-0.20, 0.62),
-                (0.02, 0.34)
-            ])
-        } else if !goStraight && hasRight && !hasLeft {
-            // Pure Right Turn 3D Arrow (single unified contour, span = [-0.22m .. +0.48m])
-            poly3D([
-                (-0.02, -1.85),
-                (-0.22, -1.85),
-                (-0.22, 0.42),
-                (0.20, 0.92),
-                (0.20, 1.24),
-                (0.48, 0.78),
-                (0.20, 0.32),
-                (0.20, 0.62),
-                (-0.02, 0.34)
-            ])
-        } else if goStraight && hasLeft && !hasRight {
-            // Compound Through + Left 3D Arrow (ONE unified closed polygon -> zero internal seam lines, max span = [-0.48m .. +0.28m]!)
-            poly3D([
-                (0.04, 2.05),
-                (0.30, 1.00),
-                (0.13, 1.00),
-                (0.13, -1.85),
-                (-0.07, -1.85),
-                (-0.07, -0.15),
-                (-0.24, 0.08),
-                (-0.24, -0.20),
-                (-0.48, 0.22),
-                (-0.24, 0.64),
-                (-0.24, 0.36),
-                (-0.07, 0.14),
-                (-0.07, 1.00),
-                (-0.22, 1.00)
-            ])
-        } else if goStraight && hasRight && !hasLeft {
-            // Compound Through + Right 3D Arrow (ONE unified closed polygon -> zero internal seam lines, max span = [-0.30m .. +0.48m]!)
-            poly3D([
-                (-0.04, 2.05),
-                (-0.30, 1.00),
-                (-0.13, 1.00),
-                (-0.13, -1.85),
-                (0.07, -1.85),
-                (0.07, -0.15),
-                (0.24, 0.08),
-                (0.24, -0.20),
-                (0.48, 0.22),
-                (0.24, 0.64),
-                (0.24, 0.36),
-                (0.07, 0.14),
-                (0.07, 1.00),
-                (0.22, 1.00)
-            ])
-        } else if hasReverse && !hasLeft {
-            // Compact U-Turn 3D Arrow (single unified contour, span = [-0.48m .. +0.32m])
-            poly3D([
-                (0.12, -1.75),
-                (0.32, -1.75),
-                (0.32, 0.76),
-                (0.12, 1.04),
-                (-0.16, 1.04),
-                (-0.34, 0.76),
-                (-0.34, -0.10),
-                (-0.48, -0.10),
-                (-0.24, -0.72),
-                (0.00, -0.10),
-                (-0.14, -0.10),
-                (-0.14, 0.70),
-                (0.12, 0.70)
-            ])
+        if isOpposing {
+            addPoly([(-0.17, 2.3), (0.17, 2.3), (0.17, -0.65), (-0.17, -0.65)])
+            addPoly([(0.0, -2.5), (-0.58, -0.65), (0.58, -0.65)])
         } else {
-            // Compound Through + Left + Right 3D Arrow (single contour, max span = [-0.48m .. +0.48m] = 0.96m << 3.60m lane!)
-            poly3D([
-                (0.0, 2.05),
-                (0.26, 1.02),
-                (0.10, 1.02),
-                (0.10, 0.16),
-                (0.25, 0.36),
-                (0.25, 0.62),
-                (0.48, 0.22),
-                (0.25, -0.18),
-                (0.25, 0.08),
-                (0.10, -0.12),
-                (0.10, -1.85),
-                (-0.10, -1.85),
-                (-0.10, -0.12),
-                (-0.25, 0.08),
-                (-0.25, -0.18),
-                (-0.48, 0.22),
-                (-0.25, 0.62),
-                (-0.25, 0.36),
-                (-0.10, 0.16),
-                (-0.10, 1.02),
-                (-0.26, 1.02)
-            ])
+            if hasThrough || (!hasLeft && !hasRight && !hasReverse) {
+                addPoly([(-0.17, -2.45), (0.17, -2.45), (0.17, 0.85), (-0.17, 0.85)])
+                addPoly([(0.0, 2.75), (-0.60, 0.85), (0.60, 0.85)])
+            }
+            if hasLeft {
+                if !hasThrough {
+                    addPoly([(-0.17, -2.40), (0.17, -2.40), (0.17, 0.45), (-0.17, 0.45)])
+                    addPoly([(-0.17, 0.12), (0.17, 0.45), (-0.54, 1.24), (-0.70, 0.82)])
+                    addPoly([(-1.14, 1.38), (-0.36, 1.72), (-0.62, 0.44)])
+                } else {
+                    addPoly([(-0.17, -0.45), (-0.17, 0.08), (-0.64, 0.78), (-0.78, 0.34)])
+                    addPoly([(-1.16, 0.92), (-0.42, 1.18), (-0.74, -0.02)])
+                }
+            }
+            if hasRight {
+                if !hasThrough {
+                    addPoly([(-0.17, -2.40), (0.17, -2.40), (0.17, 0.45), (-0.17, 0.45)])
+                    addPoly([(0.17, 0.12), (-0.17, 0.45), (0.54, 1.24), (0.70, 0.82)])
+                    addPoly([(1.14, 1.38), (0.36, 1.72), (0.62, 0.44)])
+                } else {
+                    addPoly([(0.17, -0.45), (0.17, 0.08), (0.64, 0.78), (0.78, 0.34)])
+                    addPoly([(1.16, 0.92), (0.42, 1.18), (0.74, -0.02)])
+                }
+            }
+            if hasReverse && !hasLeft {
+                addPoly([(0.16, -2.1), (0.48, -2.1), (0.48, 1.15), (0.16, 1.15)])
+                addPoly([(-0.62, 1.15), (0.48, 1.15), (0.48, 1.65), (-0.62, 1.65)])
+                addPoly([(-0.62, -0.35), (-0.30, -0.35), (-0.30, 1.15), (-0.62, 1.15)])
+                addPoly([(-0.46, -1.65), (-0.96, -0.35), (0.04, -0.35)])
+            }
         }
 
         ctx.saveGState()
+        if isHighlighted {
+            ctx.setShadow(offset: .zero, blur: 6.0, color: color.withAlphaComponent(0.75).cgColor)
+        }
+        // Crisp dark asphalt contrast outline so 3D painted lane arrows NEVER look blurry or washed out!
+        ctx.setStrokeColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.78).cgColor)
+        ctx.setLineWidth(1.3)
+        ctx.setLineJoin(.round)
         ctx.setFillColor(color.cgColor)
-        ctx.addPath(path)
-        ctx.fillPath()
+        ctx.addPath(compound)
+        ctx.drawPath(using: .fillStroke)
         ctx.restoreGState()
     }
 
@@ -4194,44 +4534,80 @@ final class AdasRoadView: UIView {
         isRedLightOrStop: Bool,
         isDark: Bool
     ) {
-        _ = (laneCount, opposingLanes, medianGapM, isRedLightOrStop)
         let fade = uniformPaintFade(cam: cam, atZ: cwZ)
-        guard fade > 0.08 else { return }
+        guard fade > 0.06 else { return }
 
         let baseWhite = unifiedTrafficWhite(isDark: isDark)
-        let paintWhite = baseWhite.withAlphaComponent(baseWhite.cgColor.alpha * 0.85 * fade)
+        let paintWhite = baseWhite.withAlphaComponent(baseWhite.cgColor.alpha * fade)
+        let baseYellow = unifiedTrafficYellow()
+        let speedBarYellow = baseYellow.withAlphaComponent(baseYellow.cgColor.alpha * fade)
 
         ctx.saveGState()
 
-        // 1. Clean Muted Zebra Crosswalk Stripes (only for verified marked pedestrian crossings)
-        let cwNearZ = max(cam.nearZ, cwZ - 1.5)
-        let cwFarZ = min(cam.farZ - 2.0, cwZ + 1.5)
+        // 1. Zebra Crosswalk Stripes (QCVN 7.6 — unified traffic white)
+        let cwNearZ = max(cam.nearZ, cwZ - 1.9)
+        let cwFarZ = min(cam.farZ - 2.0, cwZ + 1.9)
         if cwFarZ > cwNearZ + 0.3 {
-            let leftSpanXM = forwardLeftXM + 0.36
-            let rightSpanXM = forwardRightXM - 0.36
+            let leftSpanXM = forwardLeftXM - medianGapM - CGFloat(opposingLanes) * cam.laneWidthM + 0.28
+            let rightSpanXM = forwardRightXM - 0.28
             ctx.setFillColor(paintWhite.cgColor)
             var x = leftSpanXM
-            while x + 0.42 <= rightSpanXM {
-                drawGroundQuad(ctx: ctx, cam: cam, x0Near: x, x1Near: x + 0.42, zNear: cwNearZ, x0Far: x, x1Far: x + 0.42, zFar: cwFarZ)
-                x += 0.94
+            while x + 0.44 <= rightSpanXM {
+                drawGroundQuad(ctx: ctx, cam: cam, x0Near: x, x1Near: x + 0.46, zNear: cwNearZ, x0Far: x, x1Far: x + 0.46, zFar: cwFarZ)
+                x += 0.92
             }
         }
 
-        // 2. Slim Muted Stop Bar (zero yellow bar or hollow diamond clutter!)
-        let stopNearZ = cwZ - 4.20
-        let stopFarZ = cwZ - 3.82
+        // 2. Solid White Stop Bar (Vạch dừng xe 7.1 — unified traffic white, zero overlapping double-fill!)
+        let stopNearZ = cwZ - 4.75
+        let stopFarZ = cwZ - 4.20
         if stopNearZ >= cam.nearZ {
             ctx.setFillColor(paintWhite.cgColor)
             drawGroundQuad(
                 ctx: ctx,
                 cam: cam,
-                x0Near: forwardLeftXM + 0.16,
-                x1Near: forwardRightXM - 0.16,
+                x0Near: forwardLeftXM + 0.12,
+                x1Near: forwardRightXM - 0.12,
                 zNear: stopNearZ,
-                x0Far: forwardLeftXM + 0.16,
-                x1Far: forwardRightXM - 0.16,
+                x0Far: forwardLeftXM + 0.12,
+                x1Far: forwardRightXM - 0.12,
                 zFar: stopFarZ
             )
+        }
+
+        // 3. Yellow Transverse Speed-Reduction Bars (unified QCVN yellow, strictly between stop bar & diamond)
+        if isRedLightOrStop {
+            ctx.setFillColor(speedBarYellow.cgColor)
+            for backM in [CGFloat(7.6), CGFloat(9.8), CGFloat(12.0)] {
+                let bz0 = cwZ - backM - 0.15
+                let bz1 = cwZ - backM + 0.15
+                guard bz0 >= cam.nearZ && bz1 < cam.farZ else { continue }
+                drawGroundQuad(ctx: ctx, cam: cam, x0Near: forwardLeftXM + 0.26, x1Near: forwardRightXM - 0.26, zNear: bz0, x0Far: forwardLeftXM + 0.26, x1Far: forwardRightXM - 0.26, zFar: bz1)
+            }
+        }
+
+        // 4. QCVN 7.8 Pedestrian Warning Hollow Diamonds (`◊` — even-odd filled 3D ground polygon in identical unified white!)
+        let diaZ = cwZ - 16.8
+        if diaZ >= cam.nearZ + 2.0 && diaZ <= 80.0 && !isRedLightOrStop {
+            ctx.setFillColor(paintWhite.cgColor)
+            for laneIdx in 0..<laneCount {
+                let lx = cam.laneSlotXMeters(CGFloat(laneIdx) + 0.5)
+                let ring = CGMutablePath()
+                ring.move(to: cam.project(xM: lx, zM: diaZ + 1.65))
+                ring.addLine(to: cam.project(xM: lx + 0.56, zM: diaZ))
+                ring.addLine(to: cam.project(xM: lx, zM: diaZ - 1.65))
+                ring.addLine(to: cam.project(xM: lx - 0.56, zM: diaZ))
+                ring.closeSubpath()
+
+                ring.move(to: cam.project(xM: lx, zM: diaZ + 1.05))
+                ring.addLine(to: cam.project(xM: lx + 0.34, zM: diaZ))
+                ring.addLine(to: cam.project(xM: lx, zM: diaZ - 1.05))
+                ring.addLine(to: cam.project(xM: lx - 0.34, zM: diaZ))
+                ring.closeSubpath()
+
+                ctx.addPath(ring)
+                ctx.fillPath(using: .evenOdd)
+            }
         }
 
         ctx.restoreGState()

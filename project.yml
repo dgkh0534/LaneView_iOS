@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "4.3.0"
-    CURRENT_PROJECT_VERSION: "76"
+    MARKETING_VERSION: "4.3.1"
+    CURRENT_PROJECT_VERSION: "77"
     IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
@@ -87,7 +87,8 @@ targets:
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
       - sdk: CoreText.framework
-      - sdk: SceneKit.framework
+      - sdk: RealityKit.framework
+      - sdk: ARKit.framework
       - sdk: QuartzCore.framework
 
   LaneViewLiveWidget:

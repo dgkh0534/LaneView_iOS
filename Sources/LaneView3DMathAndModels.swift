@@ -1,11 +1,11 @@
 import Foundation
 import CoreLocation
 import MapKit
-import SceneKit
+import simd
 
-// MARK: - Floating-Origin Local ENU Projection (Zero Float32 Jitter)
+// MARK: - Floating-Origin Local ENU Projection (Zero Float32 Jitter, Pure SIMD3<Float>)
 
-/// Projects WGS-84 coordinates into a SceneKit right-handed local metric frame:
+/// Projects WGS-84 coordinates into a RealityKit right-handed local metric frame:
 /// +X = East (meters), +Y = Up (meters), -Z = North (meters, +Z = South).
 final class LV3DENUProjection {
     private(set) var origin: CLLocationCoordinate2D
@@ -35,17 +35,17 @@ final class LV3DENUProjection {
         return true
     }
 
-    /// Converts WGS-84 coordinate to SceneKit local meters (`+X` East, `+Y` Up, `-Z` North).
-    func project(_ coord: CLLocationCoordinate2D, altitude: Double = 0.0) -> SCNVector3 {
+    /// Converts WGS-84 coordinate to RealityKit local meters (`+X` East, `+Y` Up, `-Z` North).
+    func project(_ coord: CLLocationCoordinate2D, altitude: Double = 0.0) -> SIMD3<Float> {
         let dLat = coord.latitude - origin.latitude
         let dLon = coord.longitude - origin.longitude
         let eastX = dLon * metersPerLonDeg
         let north = dLat * metersPerLatDeg
-        return SCNVector3(Float(eastX), Float(altitude), Float(-north))
+        return SIMD3<Float>(Float(eastX), Float(altitude), Float(-north))
     }
 
-    /// Converts an `OsmCoord` directly into SceneKit local meters.
-    func project(_ coord: OsmCoord, altitude: Double = 0.0) -> SCNVector3 {
+    /// Converts an `OsmCoord` directly into RealityKit local meters.
+    func project(_ coord: OsmCoord, altitude: Double = 0.0) -> SIMD3<Float> {
         project(CLLocationCoordinate2D(latitude: coord.latitude, longitude: coord.longitude), altitude: altitude)
     }
 }
@@ -86,7 +86,7 @@ struct LV3DSignBadgeModel: Equatable {
 struct LV3DRoadSideSignPlacement {
     let id: String
     let kind: LV3DSignKind
-    let position: SCNVector3
+    let position: SIMD3<Float>
     /// Heading of approaching traffic in radians (0 = North / -Z, +pi/2 = East / +X).
     let trafficHeadingRad: Float
 }
@@ -99,11 +99,6 @@ enum LV3DLaneRibbonSolver {
     static let standardLaneWidth: Float = 3.5
 
     /// Computes lateral offset (in meters to the right of road centerline) for right-hand traffic.
-    /// - Parameters:
-    ///   - laneCount: Total road lanes (2, 3, 4, 6).
-    ///   - isOneWay: Whether road is one-way.
-    ///   - maneuver: Upcoming turn intent.
-    ///   - distanceToManeuverM: Distance in meters to the upcoming turn point (`nil` if cruising straight).
     static func targetLateralOffsetMeters(
         laneCount: Int,
         isOneWay: Bool,
@@ -114,7 +109,6 @@ enum LV3DLaneRibbonSolver {
         let lanesPerDirection = isOneWay ? clampedLanes : max(1, clampedLanes / 2)
         let w = standardLaneWidth
 
-        // Center of innermost (leftmost) and outermost (rightmost) lanes in our direction of travel.
         let innerLaneOffset: Float
         let outerLaneOffset: Float
         if isOneWay {
@@ -127,18 +121,11 @@ enum LV3DLaneRibbonSolver {
             outerLaneOffset = (Float(lanesPerDirection) - 0.5) * w
         }
 
-        let cruiseOffset: Float
-        if lanesPerDirection >= 3 {
-            // Prefer middle lane when cruising on 3+ lanes per direction
-            cruiseOffset = innerLaneOffset + w
-        } else {
-            cruiseOffset = outerLaneOffset
-        }
+        let cruiseOffset: Float = (lanesPerDirection >= 3) ? (innerLaneOffset + w) : outerLaneOffset
 
         let desiredLaneOffset: Float
         switch maneuver {
         case .left, .uTurn:
-            // Shift to leftmost legal lane of our travel direction (still > 0 on two-way roads!)
             desiredLaneOffset = innerLaneOffset
         case .right:
             desiredLaneOffset = outerLaneOffset
@@ -159,7 +146,6 @@ enum LV3DLaneRibbonSolver {
             return desiredLaneOffset
         } else {
             let tRaw = (startShiftM - dist) / (startShiftM - endShiftM)
-            // Cubic smoothstep for natural vehicle trajectory
             let t = Float(tRaw * tRaw * (3.0 - 2.0 * tRaw))
             return cruiseOffset + (desiredLaneOffset - cruiseOffset) * t
         }
@@ -176,19 +162,17 @@ enum LV3DLaneRibbonSolver {
         maneuver: LV3DManeuverDirection,
         distanceToManeuverM: Double?,
         maxAheadM: Double = 140.0
-    ) -> [SCNVector3] {
+    ) -> [SIMD3<Float>] {
         let count = polyline.pointCount
         guard count >= 2 else { return [] }
         let rawPts = polyline.points()
 
-        // Project polyline points to local ENU meters
-        var projected: [SCNVector3] = []
+        var projected: [SIMD3<Float>] = []
         projected.reserveCapacity(count)
         for i in 0..<count {
             projected.append(projection.project(rawPts[i].coordinate, altitude: 0.22))
         }
 
-        // Find closest segment to ego
         let egoLocal = projection.project(egoCoord, altitude: 0.22)
         var bestSeg = 0
         var bestT: Float = 0
@@ -216,11 +200,10 @@ enum LV3DLaneRibbonSolver {
             }
         }
 
-        // Resample forward spine every ~4m up to maxAheadM
-        var spine: [SCNVector3] = []
+        var spine: [SIMD3<Float>] = []
         let startA = projected[bestSeg]
         let startB = projected[bestSeg + 1]
-        var cursor = SCNVector3(
+        var cursor = SIMD3<Float>(
             startA.x + (startB.x - startA.x) * bestT,
             0.22,
             startA.z + (startB.z - startA.z) * bestT
@@ -243,7 +226,7 @@ enum LV3DLaneRibbonSolver {
             let subdivisions = max(1, Int(ceil(stepDist / 4.5)))
             for s in 1...subdivisions {
                 let frac = Float((Double(s) / Double(subdivisions)) * (stepDist / segLen))
-                let pt = SCNVector3(cursor.x + dx * frac, 0.22, cursor.z + dz * frac)
+                let pt = SIMD3<Float>(cursor.x + dx * frac, 0.22, cursor.z + dz * frac)
                 spine.append(pt)
             }
             traveled += stepDist
@@ -253,8 +236,7 @@ enum LV3DLaneRibbonSolver {
 
         guard spine.count >= 2 else { return [] }
 
-        // Offset each spine sample strictly to the right-hand lane
-        var result: [SCNVector3] = []
+        var result: [SIMD3<Float>] = []
         result.reserveCapacity(spine.count)
         var accumDist: Double = 0.0
         for i in 0..<spine.count {
@@ -268,7 +250,7 @@ enum LV3DLaneRibbonSolver {
             let tx = nextPt.x - prevPt.x
             let tz = nextPt.z - prevPt.z
             let tLen = max(0.001, hypot(tx, tz))
-            // In SceneKit (+X East, -Z North): forward tangent (tx, tz) -> right-hand perpendicular is (-tz, tx)
+            // In RealityKit (+X East, -Z North): forward tangent (tx, tz) -> right-hand perpendicular is (-tz, tx)
             let rx = -tz / tLen
             let rz = tx / tLen
 
@@ -279,9 +261,8 @@ enum LV3DLaneRibbonSolver {
                 maneuver: maneuver,
                 distanceToManeuverM: remToManeuver
             )
-            // Keep right-hand traffic safety floor on two-way roads
             let safeOffset = isOneWay ? lateralOffset : max(1.65, lateralOffset)
-            result.append(SCNVector3(curr.x + rx * safeOffset, 0.24, curr.z + rz * safeOffset))
+            result.append(SIMD3<Float>(curr.x + rx * safeOffset, 0.24, curr.z + rz * safeOffset))
         }
         return result
     }
