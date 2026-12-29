@@ -24,6 +24,7 @@ final class OsmRoadDataEngine {
     private var lastViewportCenter: CLLocation?
     private var lastViewportTime: Date = .distantPast
     private var isFetchingViewport = false
+    private var pendingViewportRequest: (south: Double, west: Double, north: Double, east: Double, cameraDistanceM: Double)? = nil
 
     private struct CachedCameraStore: Codable {
         var updatedAt: Date
@@ -83,23 +84,28 @@ final class OsmRoadDataEngine {
 
     @discardableResult
     private func applyCachedSuperMapTileIfAvailable(around coord: CLLocationCoordinate2D) -> Bool {
-        // 1. Fast-path: serve precomputed Slippy Map Z15 tiles directly from RAM NSCache / Z15 Disk Cache
+        // 1. Fast-path: MERGE precomputed Slippy Map Z15 tiles from RAM/Disk into `snap.hdTiles`
+        // CRITICAL: NEVER overwrite/shrink `snap.hdTiles` down to just GPS-local tiles (eliminates 1Hz viewport tile blink!)
         let z15Tiles = LaneTileCacheManager.shared.cachedTiles(around: coord)
         if !z15Tiles.isEmpty {
             let cur = TelemetryStore.shared.snapshot
             let curKeys = Set(cur.hdTiles.map { $0.tileKey })
             let newKeys = Set(z15Tiles.map { $0.tileKey })
-            if cur.hdTiles.isEmpty || curKeys != newKeys {
+            if cur.hdTiles.isEmpty || !newKeys.isSubset(of: curKeys) {
+                var mergedByKey: [String: PrecomputedHdTile] = [:]
+                for t in cur.hdTiles { mergedByKey[t.tileKey] = t }
+                for t in z15Tiles { mergedByKey[t.tileKey] = t }
+                let mergedList = Self.selectClosestTiles(Array(mergedByKey.values), around: coord, maxCount: 64)
                 TelemetryStore.shared.update { snap in
                     snap.osmDataReady = true
-                    snap.hdTiles = z15Tiles
+                    snap.hdTiles = mergedList
                     snap.hdTileRevision += 1
                 }
             }
             return true
         }
 
-        // 2. Fallback: upgrade legacy cached raw roads asynchronously via LaneTileCacheManager
+        // 2. Fallback: upgrade legacy cached raw roads asynchronously via LaneTileCacheManager (merging without wiping existing tiles)
         let key = tileKey(for: coord)
         cacheLock.lock()
         let tile = superMapTiles[key]
@@ -114,7 +120,10 @@ final class OsmRoadDataEngine {
             }
             LaneTileCacheManager.shared.buildAndCacheTilesAsync(roads: hit.roads, features: hit.features, center: coord, completeTileKeys: []) { built in
                 TelemetryStore.shared.update { snap in
-                    snap.hdTiles = built
+                    var mergedByKey: [String: PrecomputedHdTile] = [:]
+                    for t in snap.hdTiles { mergedByKey[t.tileKey] = t }
+                    for t in built where mergedByKey[t.tileKey] == nil { mergedByKey[t.tileKey] = t }
+                    snap.hdTiles = Self.selectClosestTiles(Array(mergedByKey.values), around: coord, maxCount: 64)
                     snap.hdTileRevision += 1
                 }
             }
@@ -215,7 +224,7 @@ final class OsmRoadDataEngine {
         )
     }
 
-    private static func selectClosestTiles(_ tiles: [PrecomputedHdTile], around center: CLLocationCoordinate2D, maxCount: Int = 48) -> [PrecomputedHdTile] {
+    private static func selectClosestTiles(_ tiles: [PrecomputedHdTile], around center: CLLocationCoordinate2D, maxCount: Int = 64) -> [PrecomputedHdTile] {
         guard tiles.count > maxCount else {
             return tiles.sorted { $0.tileKey < $1.tileKey }
         }
@@ -278,7 +287,7 @@ final class OsmRoadDataEngine {
                 for t in snap.hdTiles { merged[t.tileKey] = t }
                 for t in cachedHits { merged[t.tileKey] = t }
                 snap.osmDataReady = true
-                snap.hdTiles = Self.selectClosestTiles(Array(merged.values), around: anchor, maxCount: 48)
+                snap.hdTiles = Self.selectClosestTiles(Array(merged.values), around: anchor, maxCount: 64)
                 snap.hdTileRevision += 1
             }
         }
@@ -335,7 +344,7 @@ final class OsmRoadDataEngine {
                 var mergedByKey: [String: PrecomputedHdTile] = [:]
                 for t in cur.hdTiles { mergedByKey[t.tileKey] = t }
                 for t in cachedRegionTiles { mergedByKey[t.tileKey] = t }
-                let mergedList = Self.selectClosestTiles(Array(mergedByKey.values), around: center, maxCount: 48)
+                let mergedList = Self.selectClosestTiles(Array(mergedByKey.values), around: center, maxCount: 64)
                 TelemetryStore.shared.update { snap in
                     snap.osmDataReady = true
                     snap.hdTiles = mergedList
@@ -352,16 +361,18 @@ final class OsmRoadDataEngine {
             applyCachedSuperMapTileIfAvailable(around: center)
         }
 
-        // Query missing Z15 tiles (up to 4 tiles around viewport center) for guaranteed 100% edge-to-edge coverage
+        // Query missing Z15 tiles (up to 4 tiles per batch) and automatically chain until 100% of viewport is covered!
         let cachedCompleteKeys = Set(cachedRegionTiles.filter { $0.isCompleteTile }.map { $0.tileKey })
         let missingKeys = neededKeys.filter { !cachedCompleteKeys.contains($0.tileKey) }
         let fetchKeys = Array((missingKeys.isEmpty ? neededKeys : missingKeys).prefix(4))
-        guard let unionBox = SlippyTileKey.unionBoundingBox(for: fetchKeys, padDeg: 0.0010) else { return }
+        guard let unionBox = SlippyTileKey.unionBoundingBox(for: fetchKeys, padDeg: 0.0012) else { return }
 
         let now = Date()
         let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
         stateLock.lock()
         if isFetchingViewport || isFetching {
+            // Queue latest viewport bounds so it fires immediately when in-flight Overpass query finishes!
+            pendingViewportRequest = (south, west, north, east, cameraDistanceM)
             stateLock.unlock()
             return
         }
@@ -373,9 +384,14 @@ final class OsmRoadDataEngine {
                 return
             }
         }
-        if now.timeIntervalSince(lastViewportTime) < 1.1 {
+        if now.timeIntervalSince(lastViewportTime) < 0.65 && missingKeys.isEmpty {
             stateLock.unlock()
             return
+        }
+        if missingKeys.count > fetchKeys.count {
+            pendingViewportRequest = (south, west, north, east, cameraDistanceM)
+        } else {
+            pendingViewportRequest = nil
         }
         lastViewportCenter = centerLoc
         lastViewportTime = now
@@ -551,6 +567,7 @@ final class OsmRoadDataEngine {
 
         session.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
+            var queuedViewport: (south: Double, west: Double, north: Double, east: Double, cameraDistanceM: Double)? = nil
             defer {
                 self.stateLock.lock()
                 if updateGpsMetadata {
@@ -558,7 +575,21 @@ final class OsmRoadDataEngine {
                 } else {
                     self.isFetchingViewport = false
                 }
+                queuedViewport = self.pendingViewportRequest
+                self.pendingViewportRequest = nil
                 self.stateLock.unlock()
+
+                if let nextVp = queuedViewport {
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        self?.fetchViewportRoadsIfNeeded(
+                            south: nextVp.south,
+                            west: nextVp.west,
+                            north: nextVp.north,
+                            east: nextVp.east,
+                            cameraDistanceM: nextVp.cameraDistanceM
+                        )
+                    }
+                }
             }
 
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
@@ -602,9 +633,13 @@ final class OsmRoadDataEngine {
                 let footwayTag = (tags["footway"] as? String ?? "").lowercased()
                 let crossingTag = tags["crossing"] as? String
 
-                // Capture footway zebra crossing ways as midpoint SuperMap crossing markers
+                // Capture ONLY explicit marked zebra crossing ways (reject unmarked/informal crossing ways to prevent crosswalk spam!)
                 if footwayTag == "crossing" || (crossingTag != nil && hw == "footway") {
-                    if let geomArr = el["geometry"] as? [[String: Any]], !geomArr.isEmpty {
+                    let cLow = (crossingTag ?? "").lowercased()
+                    let markedVal = (tags["crossing:markings"] as? String ?? "").lowercased()
+                    let isMarkedZebra = (cLow == "zebra" || cLow == "traffic_signals" || cLow == "marked" || (markedVal != "" && markedVal != "no"))
+                        && cLow != "unmarked" && cLow != "no" && cLow != "informal"
+                    if isMarkedZebra, let geomArr = el["geometry"] as? [[String: Any]], !geomArr.isEmpty {
                         let mid = geomArr[geomArr.count / 2]
                         if let mLat = mid["lat"] as? Double, let mLon = mid["lon"] as? Double {
                             let d = centerLoc.distance(from: CLLocation(latitude: mLat, longitude: mLon))
@@ -669,36 +704,42 @@ final class OsmRoadDataEngine {
 
                 let minDist = minDistanceToPolylineMeters(lat: centerCoord.latitude, lon: centerCoord.longitude, coords: coords)
 
-                // Include ALL drivable ways (including unnamed connectors, roundabouts, busways & residential alleys)
+                // Strict real-street filter: exclude private driveways, parking aisles, yards, bus guideways & non-road stubs
+                // so SuperMap NEVER invents extra/deviating roads inside buildings, malls, or parking lots!
                 let isArea = ((tags["area"] as? String ?? "").lowercased() == "yes")
-                let nonDrivable = Set(["footway", "path", "steps", "cycleway", "pedestrian", "track", "construction", "bridleway", "corridor", "proposed", "platform", "elevator"])
-                let isDrivable = !hw.isEmpty && !isArea && !nonDrivable.contains(hw)
+                let accessTag = (tags["access"] as? String ?? "").lowercased()
+                let serviceTag = (tags["service"] as? String ?? "").lowercased()
+                let isPrivateOrRestricted = (accessTag == "private" || accessTag == "no" || accessTag == "customers" || accessTag == "delivery")
+                let nonStreetService = Set(["parking_aisle", "driveway", "yard", "spur", "siding", "emergency_access", "irrigation", "slipway"])
+                let nonDrivable = Set([
+                    "footway", "path", "steps", "cycleway", "pedestrian", "track", "construction",
+                    "bridleway", "corridor", "proposed", "platform", "elevator", "bus_guideway",
+                    "raceway", "escape", "rest_area", "services", "abandoned", "razed", "planned"
+                ])
+                let isJunkService = (hw == "service") && (nonStreetService.contains(serviceTag) || isPrivateOrRestricted || (wayName.isEmpty && serviceTag != "alley" && coords.count <= 3))
+                let isDrivable = !hw.isEmpty && !isArea && !nonDrivable.contains(hw) && !isJunkService && !(isPrivateOrRestricted && wayName.isEmpty)
                 if isDrivable {
-                    let simplified = simplifyCoords(coords, maxPoints: 160)
-                    let parsedWidthM: Double? = (tags["width"] as? String).flatMap { raw in
-                        let cleaned = raw.replacingOccurrences(of: "m", with: "").trimmingCharacters(in: .whitespaces)
-                        return Double(cleaned)
-                    }
+                    let simplified = simplifyCoords(coords, maxPoints: 480)
                     let totalLanesForOverlay: Int
-                    if let pw = parsedWidthM, pw > 1.5 && pw < 5.0 {
-                        totalLanesForOverlay = 1
-                    } else if let lStr = tags["lanes"] as? String, let n = Int(lStr), n > 0 {
-                        totalLanesForOverlay = max(1, min(6, n))
+                    if let lStr = tags["lanes"] as? String, let n = Int(lStr), n > 0 {
+                        totalLanesForOverlay = max(1, min(5, n))
                     } else if isOneWay, let lf = tags["lanes:forward"] as? String, let n = Int(lf), n > 0 {
-                        totalLanesForOverlay = max(1, min(6, n))
+                        totalLanesForOverlay = max(1, min(5, n))
                     } else if isLink {
                         totalLanesForOverlay = 1
+                    } else if isRoundabout {
+                        totalLanesForOverlay = (hw == "trunk" || hw == "primary") ? 2 : 2
                     } else if isOneWay {
                         switch hw {
                         case "motorway": totalLanesForOverlay = 3
                         case "trunk", "primary": totalLanesForOverlay = 2
                         case "secondary": totalLanesForOverlay = 2
                         case "service", "living_street": totalLanesForOverlay = 1
-                        default: totalLanesForOverlay = max(1, min(2, wayLanes))
+                        default: totalLanesForOverlay = 2
                         }
                     } else {
                         switch hw {
-                        case "motorway", "trunk": totalLanesForOverlay = 3
+                        case "motorway", "trunk": totalLanesForOverlay = 4
                         case "primary": totalLanesForOverlay = 2
                         case "secondary", "tertiary", "residential", "unclassified": totalLanesForOverlay = 2
                         case "service", "living_street": totalLanesForOverlay = 1
@@ -761,7 +802,13 @@ final class OsmRoadDataEngine {
                 let isSpeed = (hw == "speed_camera" || enf == "maxspeed")
 
                 if hw == "crossing" {
-                    superMapFeaturesById[id] = (OsmSuperMapFeature(id: id, latitude: lat, longitude: lon, kind: .crossing), d)
+                    let cType = (tags["crossing"] as? String ?? "").lowercased()
+                    let cMark = (tags["crossing:markings"] as? String ?? "").lowercased()
+                    let isMarked = (cType == "zebra" || cType == "traffic_signals" || cType == "marked" || (cMark != "" && cMark != "no"))
+                        && cType != "unmarked" && cType != "no" && cType != "informal"
+                    if isMarked {
+                        superMapFeaturesById[id] = (OsmSuperMapFeature(id: id, latitude: lat, longitude: lon, kind: .crossing), d)
+                    }
                 } else if hw == "traffic_signals" {
                     superMapFeaturesById[id] = (OsmSuperMapFeature(id: id, latitude: lat, longitude: lon, kind: .trafficSignal), d)
                     if updateGpsMetadata {
@@ -844,13 +891,17 @@ final class OsmRoadDataEngine {
         ) { builtTiles in
             TelemetryStore.shared.update { snap in
                 var mergedByKey: [String: PrecomputedHdTile] = [:]
-                for t in snap.hdTiles where t.isCompleteTile { mergedByKey[t.tileKey] = t }
-                for t in builtTiles { mergedByKey[t.tileKey] = t }
+                for t in snap.hdTiles { mergedByKey[t.tileKey] = t }
+                for t in builtTiles {
+                    if t.isCompleteTile || mergedByKey[t.tileKey] == nil {
+                        mergedByKey[t.tileKey] = t
+                    }
+                }
                 let anchor = snap.currentLocation?.coordinate ?? centerCoord
                 snap.osmDataReady = true
                 snap.osmRoadGeometries = orderedGeoms
                 snap.osmSuperMapFeatures = orderedFeatures
-                snap.hdTiles = Self.selectClosestTiles(Array(mergedByKey.values), around: anchor, maxCount: 48)
+                snap.hdTiles = Self.selectClosestTiles(Array(mergedByKey.values), around: anchor, maxCount: 64)
                 snap.hdTileRevision += 1
             }
         }
@@ -900,16 +951,59 @@ final class OsmRoadDataEngine {
         return best
     }
 
+    /// Geometry-preserving Ramer-Douglas-Peucker simplification (~0.32m tolerance) so curves NEVER cut straight chords off real roads!
     private func simplifyCoords(_ coords: [OsmCoord], maxPoints: Int) -> [OsmCoord] {
-        guard coords.count > maxPoints, maxPoints >= 2 else { return coords }
-        let step = Double(coords.count - 1) / Double(maxPoints - 1)
-        var result: [OsmCoord] = []
-        result.reserveCapacity(maxPoints)
-        for i in 0..<maxPoints {
-            let idx = min(coords.count - 1, Int((Double(i) * step).rounded()))
-            result.append(coords[idx])
+        guard coords.count > 3 else { return coords }
+        let cosLat = max(0.2, cos(coords[0].latitude * .pi / 180.0))
+        let baseLat = coords[0].latitude
+        let baseLon = coords[0].longitude
+        let pts: [(x: Double, y: Double)] = coords.map {
+            (($0.longitude - baseLon) * 111320.0 * cosLat, ($0.latitude - baseLat) * 111320.0)
         }
-        return result
+
+        var keep = Array(repeating: false, count: coords.count)
+        keep[0] = true
+        keep[coords.count - 1] = true
+        let epsSq = 0.32 * 0.32
+        var stack: [(Int, Int)] = [(0, coords.count - 1)]
+        while let (i0, i1) = stack.popLast() {
+            guard i1 > i0 + 1 else { continue }
+            let ax = pts[i0].x, ay = pts[i0].y
+            let dx = pts[i1].x - ax, dy = pts[i1].y - ay
+            let len2 = dx * dx + dy * dy
+            var maxDistSq = 0.0
+            var maxIdx = i0
+            for k in (i0 + 1)..<i1 {
+                let px = pts[k].x - ax, py = pts[k].y - ay
+                let t = len2 < 1e-8 ? 0.0 : max(0.0, min(1.0, (px * dx + py * dy) / len2))
+                let ex = px - t * dx, ey = py - t * dy
+                let d2 = ex * ex + ey * ey
+                if d2 > maxDistSq {
+                    maxDistSq = d2
+                    maxIdx = k
+                }
+            }
+            if maxDistSq > epsSq {
+                keep[maxIdx] = true
+                stack.append((i0, maxIdx))
+                stack.append((maxIdx, i1))
+            }
+        }
+
+        var filtered: [OsmCoord] = []
+        filtered.reserveCapacity(min(coords.count, maxPoints))
+        for i in 0..<coords.count where keep[i] {
+            filtered.append(coords[i])
+        }
+        guard filtered.count > maxPoints, maxPoints >= 2 else { return filtered }
+        let step = Double(filtered.count - 1) / Double(maxPoints - 1)
+        var capped: [OsmCoord] = []
+        capped.reserveCapacity(maxPoints)
+        for i in 0..<maxPoints {
+            let idx = min(filtered.count - 1, Int((Double(i) * step).rounded()))
+            capped.append(filtered[idx])
+        }
+        return capped
     }
 
     private func highwayPriority(_ hw: String) -> Int {

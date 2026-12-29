@@ -215,6 +215,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
     private struct CompiledGeometry {
         let version: Int
         let isDarkMode: Bool
+        let tileCanvasRects: [MKMapRect]
         let sortedLayerBuckets: [Int]
         let surfacesByLayer: [Int: [RenderSurface]]
         let dividersByLayer: [Int: [RenderDivider]]
@@ -281,8 +282,24 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             && (state.userCoordinate != nil)
 
         var candidateCenterlines: [PrecomputedLaneCenterline] = []
+        var tileCanvasRects: [MKMapRect] = []
+        var seenCanvasTileKeys = Set<String>()
 
         for tile in state.tiles {
+            if tile.isCompleteTile, seenCanvasTileKeys.insert(tile.tileKey).inserted {
+                let parts = tile.tileKey.split(separator: "/")
+                if parts.count == 3, let z = Int(parts[0]), let tx = Int(parts[1]), let ty = Int(parts[2]) {
+                    let b = SlippyTileKey(z: z, x: tx, y: ty).boundingBox()
+                    let nw = MKMapPoint(CLLocationCoordinate2D(latitude: b.north, longitude: b.west))
+                    let se = MKMapPoint(CLLocationCoordinate2D(latitude: b.south, longitude: b.east))
+                    let minX = min(nw.x, se.x)
+                    let minY = min(nw.y, se.y)
+                    let wRect = abs(se.x - nw.x)
+                    let hRect = abs(se.y - nw.y)
+                    // Slight 0.6 mapPoint overlap eliminates sub-pixel hairline seams between adjacent Z15 tiles
+                    tileCanvasRects.append(MKMapRect(x: minX - 0.6, y: minY - 0.6, width: wRect + 1.2, height: hRect + 1.2))
+                }
+            }
             var tileAcceptedRoadIds = Set<Int64>()
 
             for s in tile.roadSurfaces where s.coordinates.count >= 2 {
@@ -441,6 +458,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         return CompiledGeometry(
             version: state.version,
             isDarkMode: state.isDarkMode,
+            tileCanvasRects: tileCanvasRects,
             sortedLayerBuckets: allLayers.sorted(),
             surfacesByLayer: surfMap,
             dividersByLayer: divMap,
@@ -521,31 +539,42 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
 
         let isDark = geom.isDarkMode
         let invZoom: CGFloat = 1.0 / max(1e-6, CGFloat(zoomScale))
-        // Road asphalt & major lanes stay LOCKED continuously across zoom; fine street furniture scales smoothly without clutter!
-        let showLocalStreets = (zoomLevel >= 13.8)
-        let showDetailedLanes = (zoomLevel >= 13.4)
-        let showCrosswalks = (zoomLevel >= 15.2)
-        let showArrows = (zoomLevel >= 15.4)
-        let detailAlpha: CGFloat = CGFloat(min(1.0, max(0.0, (zoomLevel - 13.2) / 0.9)))
+        // Continuous LOD down to Z12.4 so 3D 60°-pitched horizon tiles NEVER pop or disappear!
+        let showLocalStreets = (zoomLevel >= 12.6)
+        let showDetailedLanes = (zoomLevel >= 12.4)
+        let showCrosswalks = (zoomLevel >= 16.0)
+        let showArrows = (zoomLevel >= 15.6)
+        let detailAlpha: CGFloat = CGFloat(min(1.0, max(0.0, (zoomLevel - 12.3) / 0.9)))
         let surfaceAlpha: CGFloat = 1.0
 
-        // Refined GOFA+ Midnight-Slate & Steel-Blue Cartographic Palette (high road/land separation, zero harsh neon-white borders)
+        // Standalone Unified Independent Map Palette:
+        // - Cohesive matte background canvas hides 100% of Apple Maps' misaligned base roads
+        // - Soft Light-Gray lane surface (`nền làn đường màu xám sáng sáng nhẹ`)
+        // - Subtle, tidy muted lane lines (`vạch kẻ đường làm mờ mờ thôi nhìn cho gọn`)
+        let standaloneCanvasColor = isDark
+            ? UIColor(red: 30/255, green: 34/255, blue: 42/255, alpha: 0.95).cgColor
+            : UIColor(red: 237/255, green: 240/255, blue: 245/255, alpha: 0.96).cgColor
         let landMaskColor = isDark
-            ? UIColor(red: 28/255, green: 34/255, blue: 49/255, alpha: surfaceAlpha).cgColor
-            : UIColor(red: 245/255, green: 246/255, blue: 241/255, alpha: surfaceAlpha).cgColor
+            ? UIColor(red: 30/255, green: 34/255, blue: 42/255, alpha: surfaceAlpha).cgColor
+            : UIColor(red: 237/255, green: 240/255, blue: 245/255, alpha: surfaceAlpha).cgColor
 
         let asphaltColor = isDark
-            ? UIColor(red: 82/255, green: 93/255, blue: 112/255, alpha: surfaceAlpha).cgColor
-            : UIColor(red: 116/255, green: 126/255, blue: 142/255, alpha: surfaceAlpha).cgColor
+            ? UIColor(red: 118/255, green: 124/255, blue: 135/255, alpha: surfaceAlpha).cgColor
+            : UIColor(red: 176/255, green: 183/255, blue: 194/255, alpha: surfaceAlpha).cgColor
         let outerCurbWhite = isDark
-            ? UIColor(red: 148/255, green: 163/255, blue: 186/255, alpha: 0.62 * surfaceAlpha).cgColor
-            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.90 * surfaceAlpha).cgColor
-        let bridgeShadowColor = UIColor(red: 8/255, green: 12/255, blue: 22/255, alpha: (isDark ? 0.52 : 0.28) * surfaceAlpha).cgColor
-        let dashedWhite = UIColor(red: 226/255, green: 234/255, blue: 246/255, alpha: 0.58 * detailAlpha).cgColor
-        let centerYellow = UIColor(red: 234/255, green: 198/255, blue: 102/255, alpha: 0.78 * detailAlpha).cgColor
-        let guideArcWhite = UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 0.45 * detailAlpha).cgColor
-        let tunnelAsphalt = UIColor(red: 99/255, green: 102/255, blue: 241/255, alpha: 0.24 * surfaceAlpha).cgColor
-        let tunnelDash = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.65 * surfaceAlpha).cgColor
+            ? UIColor(red: 168/255, green: 176/255, blue: 190/255, alpha: 0.34 * surfaceAlpha).cgColor
+            : UIColor(red: 136/255, green: 145/255, blue: 160/255, alpha: 0.42 * surfaceAlpha).cgColor
+        let bridgeShadowColor = UIColor(red: 8/255, green: 12/255, blue: 22/255, alpha: (isDark ? 0.42 : 0.22) * surfaceAlpha).cgColor
+        _ = bridgeShadowColor
+        let dashedWhite = isDark
+            ? UIColor(red: 248/255, green: 250/255, blue: 252/255, alpha: 0.34 * detailAlpha).cgColor
+            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.50 * detailAlpha).cgColor
+        let centerYellow = isDark
+            ? UIColor(red: 242/255, green: 204/255, blue: 108/255, alpha: 0.48 * detailAlpha).cgColor
+            : UIColor(red: 234/255, green: 186/255, blue: 72/255, alpha: 0.58 * detailAlpha).cgColor
+        let guideArcWhite = UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.26 * detailAlpha).cgColor
+        let tunnelAsphalt = UIColor(red: 112/255, green: 118/255, blue: 158/255, alpha: 0.38 * surfaceAlpha).cgColor
+        let tunnelDash = UIColor(red: 165/255, green: 140/255, blue: 248/255, alpha: 0.46 * surfaceAlpha).cgColor
 
         let visibleRect = mapRect.insetBy(dx: -mapRect.width * 0.25, dy: -mapRect.height * 0.25)
 
@@ -567,9 +596,18 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             mps.map { point(for: $0) }
         }
 
-        // STAGE 0A: Tight Corridor Land-Matched Base Road Mask across ALL ground & bridge corridors (drawn FIRST below everything!)
-        // Erases Apple Maps' duplicate labels, shields & ghost edges while fitting snugly inside street corridors!
-        if zoomLevel >= 12.8 {
+        // STAGE 00: Standalone Independent Map Land Canvas across all loaded Z15 tiles!
+        // Guarantees 100% uniform standalone map look — Apple Maps' differently-sized/shifted base roads NEVER peek out!
+        if zoomLevel >= 12.2 {
+            if !geom.tileCanvasRects.isEmpty {
+                ctx.saveGState()
+                ctx.setFillColor(standaloneCanvasColor)
+                for tRect in geom.tileCanvasRects where tRect.intersects(visibleRect) {
+                    let cgRect = rect(for: tRect)
+                    ctx.fill(cgRect)
+                }
+                ctx.restoreGState()
+            }
             ctx.saveGState()
             ctx.setStrokeColor(landMaskColor)
             ctx.setLineCap(.round)
@@ -579,8 +617,8 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 for surf in surfaces where (showLocalStreets || surf.isMajor) && intersectsTile(surf.mapPoints) {
                     let pts = toCG(surf.mapPoints)
                     guard pts.count >= 2 else { continue }
-                    let maskExtraM: CGFloat = (surf.isMajor || grade > 0) ? 5.6 : 3.4
-                    ctx.setLineWidth(max(1.8, (surf.widthM + maskExtraM) * ptsPerMeter))
+                    let maskExtraM: CGFloat = (surf.isMajor || grade > 0) ? 16.0 : 10.0
+                    ctx.setLineWidth(max(2.2 * invZoom, (surf.widthM + maskExtraM) * ptsPerMeter))
                     strokePolyline(pts, in: ctx)
                 }
             }
@@ -751,28 +789,28 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     switch div.kind {
                     case .edgeSolidWhite:
                         ctx.setStrokeColor(outerCurbWhite)
-                        ctx.setLineWidth(max(1.05 * invZoom, 0.26 * ptsPerMeter))
+                        ctx.setLineWidth(max(0.75 * invZoom, 0.18 * ptsPerMeter))
                         ctx.setLineDash(phase: 0, lengths: [])
                     case .centerDoubleYellow:
                         ctx.setStrokeColor(centerYellow)
-                        ctx.setLineWidth(max(1.0 * invZoom, 0.22 * ptsPerMeter))
+                        ctx.setLineWidth(max(0.75 * invZoom, 0.16 * ptsPerMeter))
                         ctx.setLineDash(phase: 0, lengths: [])
                     case .dashedYellow:
                         ctx.setStrokeColor(centerYellow)
-                        ctx.setLineWidth(max(1.05 * invZoom, 0.25 * ptsPerMeter))
-                        ctx.setLineDash(phase: 0, lengths: [max(2.4 * invZoom, 3.2 * ptsPerMeter), max(2.2 * invZoom, 3.2 * ptsPerMeter)])
+                        ctx.setLineWidth(max(0.78 * invZoom, 0.18 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(1.9 * invZoom, 2.8 * ptsPerMeter), max(2.2 * invZoom, 3.6 * ptsPerMeter)])
                     case .dashedWhite:
                         ctx.setStrokeColor(dashedWhite)
-                        ctx.setLineWidth(max(1.05 * invZoom, 0.25 * ptsPerMeter))
-                        ctx.setLineDash(phase: 0, lengths: [max(2.2 * invZoom, 3.0 * ptsPerMeter), max(2.2 * invZoom, 3.0 * ptsPerMeter)])
+                        ctx.setLineWidth(max(0.75 * invZoom, 0.18 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(1.8 * invZoom, 2.6 * ptsPerMeter), max(2.2 * invZoom, 3.8 * ptsPerMeter)])
                     case .solidWhite:
                         ctx.setStrokeColor(dashedWhite)
-                        ctx.setLineWidth(max(1.25 * invZoom, 0.28 * ptsPerMeter))
+                        ctx.setLineWidth(max(0.85 * invZoom, 0.20 * ptsPerMeter))
                         ctx.setLineDash(phase: 0, lengths: [])
                     case .intersectionGuideArc:
                         ctx.setStrokeColor(guideArcWhite)
-                        ctx.setLineWidth(max(0.95 * invZoom, 0.20 * ptsPerMeter))
-                        ctx.setLineDash(phase: 0, lengths: [max(1.8 * invZoom, 1.8 * ptsPerMeter), max(1.8 * invZoom, 1.8 * ptsPerMeter)])
+                        ctx.setLineWidth(max(0.70 * invZoom, 0.16 * ptsPerMeter))
+                        ctx.setLineDash(phase: 0, lengths: [max(1.6 * invZoom, 1.8 * ptsPerMeter), max(1.8 * invZoom, 2.2 * ptsPerMeter)])
                     case .tunnelCenterDashed:
                         break
                     }
@@ -815,7 +853,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 ctx.saveGState()
                 ctx.setStrokeColor(dashedWhite)
                 ctx.setLineCap(.butt)
-                ctx.setLineWidth(max(1.6 * invZoom, 0.54 * ptsPerMeter))
+                ctx.setLineWidth(max(1.1 * invZoom, 0.36 * ptsPerMeter))
                 for sb in sbs where visibleRect.contains(sb.startPoint) || visibleRect.contains(sb.endPoint) {
                     let a = point(for: sb.startPoint)
                     let b = point(for: sb.endPoint)
@@ -827,47 +865,50 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 ctx.restoreGState()
             }
 
-            // STAGE 4: ZEBRA CROSSWALKS, SOLID WHITE STOP LINES & ERECTED 3D STANDING TRAFFIC LIGHT POLES
+            // STAGE 4: DECLUTTERED SUBTLE ZEBRA CROSSWALKS (marked crossings ONLY!) & 3D STANDING TRAFFIC LIGHT POLES
             if showCrosswalks, let crosswalks = geom.crosswalksByLayer[grade], !crosswalks.isEmpty {
+                let zebraColor = isDark
+                    ? UIColor(red: 248/255, green: 250/255, blue: 252/255, alpha: 0.34 * detailAlpha).cgColor
+                    : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.48 * detailAlpha).cgColor
                 for cw in crosswalks where visibleRect.contains(cw.mapPoint) {
                     let p = point(for: cw.mapPoint)
                     ctx.saveGState()
                     ctx.translateBy(x: p.x, y: p.y)
                     ctx.rotate(by: cw.angleRad)
 
-                    ctx.setFillColor(asphaltColor)
-                    let patchLen = 4.8 * ptsPerMeter
-                    let patchW = max(2.0, (cw.roadWidthM - 0.5) * ptsPerMeter)
-                    ctx.fill(CGRect(x: -patchLen * 0.5, y: -patchW * 0.5, width: patchLen, height: patchW))
-
-                    let usableW = max(1.6, (cw.roadWidthM - 1.0) * ptsPerMeter)
-                    let barLen = 3.6 * ptsPerMeter
-                    let barW = max(1.0 * invZoom, 0.48 * ptsPerMeter)
-                    let step = 0.92 * ptsPerMeter
-                    let barCount = max(3, Int((usableW / max(0.5, step)).rounded()))
-                    let actualSpan = CGFloat(barCount - 1) * step
-                    ctx.setFillColor(UIColor(red: 218/255, green: 228/255, blue: 244/255, alpha: 0.72 * detailAlpha).cgColor)
-                    for i in 0..<barCount {
-                        let yOff = -actualSpan * 0.5 + CGFloat(i) * step
-                        ctx.fill(CGRect(x: -barLen * 0.5, y: yOff - barW * 0.5, width: barLen, height: barW))
-                    }
-
-                    let stopThick = max(1.5 * invZoom, 0.54 * ptsPerMeter)
-                    let stopX = -3.0 * ptsPerMeter
-                    if cw.isOneWay {
-                        ctx.fill(CGRect(x: stopX - stopThick * 0.5, y: -patchW * 0.48, width: stopThick, height: patchW * 0.96))
+                    let patchW = max(2.0, (cw.roadWidthM - 0.8) * ptsPerMeter)
+                    // ONLY paint zebra stripes for genuine marked pedestrian crossings (`!cw.isTrafficSignal`)!
+                    if !cw.isTrafficSignal {
+                        let usableW = max(1.6, (cw.roadWidthM - 1.2) * ptsPerMeter)
+                        let barLen = 2.5 * ptsPerMeter
+                        let barW = max(0.75 * invZoom, 0.38 * ptsPerMeter)
+                        let step = 0.90 * ptsPerMeter
+                        let barCount = max(3, Int((usableW / max(0.5, step)).rounded()))
+                        let actualSpan = CGFloat(barCount - 1) * step
+                        ctx.setFillColor(zebraColor)
+                        for i in 0..<barCount {
+                            let yOff = -actualSpan * 0.5 + CGFloat(i) * step
+                            ctx.fill(CGRect(x: -barLen * 0.5, y: yOff - barW * 0.5, width: barLen, height: barW))
+                        }
                     } else {
-                        ctx.fill(CGRect(x: stopX - stopThick * 0.5, y: 0.05 * ptsPerMeter, width: stopThick, height: patchW * 0.46))
+                        // Signalized node: subtle stop line only (no fake zebra crosswalk spam!)
+                        ctx.setFillColor(zebraColor)
+                        let stopThick = max(1.0 * invZoom, 0.36 * ptsPerMeter)
+                        if cw.isOneWay {
+                            ctx.fill(CGRect(x: -stopThick * 0.5, y: -patchW * 0.46, width: stopThick, height: patchW * 0.92))
+                        } else {
+                            ctx.fill(CGRect(x: -stopThick * 0.5, y: 0.08 * ptsPerMeter, width: stopThick, height: patchW * 0.44))
+                        }
                     }
                     ctx.restoreGState()
 
-                    if cw.isTrafficSignal && zoomLevel >= 16.5 {
+                    if cw.isTrafficSignal && zoomLevel >= 16.3 {
                         let tx = cos(cw.angleRad)
                         let ty = sin(cw.angleRad)
                         let rx = -ty
                         let ry = tx
-                        let poleX = p.x - tx * (2.6 * ptsPerMeter) + rx * ((cw.roadWidthM * 0.5 + 1.8) * ptsPerMeter)
-                        let poleY = p.y - ty * (2.6 * ptsPerMeter) + ry * ((cw.roadWidthM * 0.5 + 1.8) * ptsPerMeter)
+                        let poleX = p.x - tx * (2.4 * ptsPerMeter) + rx * ((cw.roadWidthM * 0.5 + 1.6) * ptsPerMeter)
+                        let poleY = p.y - ty * (2.4 * ptsPerMeter) + ry * ((cw.roadWidthM * 0.5 + 1.6) * ptsPerMeter)
                         let armDir: CGFloat = (rx < 0) ? 1.0 : -1.0
                         draw3DStandingMapTrafficLight(
                             ctx: ctx,
@@ -881,14 +922,15 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 }
             }
 
-            // STAGE 5: ULTRA-CRISP PAINTED LANE DIRECTION ARROWS (with dark contrast micro-outline!)
-            if showArrows, let arrows = geom.arrowsByLayer[grade], !arrows.isEmpty {
+            // STAGE 5: MUTED, COMPACT IN-LANE DIRECTION ARROWS (Strictly scaled inside 3.20m lane — NEVER overlaps lane dividers!)
+            if showArrows && ptsPerMeter >= 1.05 * invZoom, let arrows = geom.arrowsByLayer[grade], !arrows.isEmpty {
+                let arrowAlpha: CGFloat = (isDark ? 0.34 : 0.48) * detailAlpha
                 for arrow in arrows where visibleRect.contains(arrow.mapPoint) {
                     let p = point(for: arrow.mapPoint)
                     ctx.saveGState()
                     ctx.translateBy(x: p.x, y: p.y)
                     ctx.rotate(by: arrow.headingRad)
-                    drawPaintedLaneArrow(ctx: ctx, token: arrow.token, ppm: ptsPerMeter, invZoom: invZoom, alpha: 0.72 * detailAlpha)
+                    drawPaintedLaneArrow(ctx: ctx, token: arrow.token, ppm: ptsPerMeter, invZoom: invZoom, alpha: arrowAlpha)
                     ctx.restoreGState()
                 }
             }
@@ -1072,80 +1114,154 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         ctx.restoreGState()
     }
 
-    /// Draws razor-sharp high-contrast white lane-direction arrows with dark micro-outline (origin at center, facing UP = -Y)
+    /// Draws compact, soft muted in-lane direction arrows strictly scaled in real-world meters (`ppm`).
+    /// Maximum lateral span is `1.04m` (`±0.52m`) inside a `3.20m` lane -> 100% guaranteed NEVER to overlap either lane boundary!
     private func drawPaintedLaneArrow(ctx: CGContext, token: String, ppm: CGFloat, invZoom: CGFloat = 1.0, alpha: CGFloat) {
+        _ = invZoom
+        guard ppm > 0.05 && alpha > 0.02 else { return }
         let parts = Set(token.split(separator: ";").map { String($0).trimmingCharacters(in: .whitespaces).lowercased() })
         let hasThrough = parts.isEmpty || parts.contains("through") || parts.contains("none")
         let hasLeft = parts.contains("left") || parts.contains("slight_left") || parts.contains("sharp_left")
         let hasRight = parts.contains("right") || parts.contains("slight_right") || parts.contains("sharp_right")
         let hasReverse = parts.contains("reverse")
 
-        let effPpm = max(ppm, 2.2 * invZoom)
-        let white = UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: alpha).cgColor
-        let darkHalo = UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.72 * alpha).cgColor
+        let paint = UIColor(white: 1.0, alpha: alpha).cgColor
+        let s = ppm // Strict metric scaling: 1.0 unit = 1.0 real meter inside the 3.20m lane!
 
         ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 1.4 * invZoom, color: darkHalo)
-        ctx.setFillColor(white)
-        ctx.setStrokeColor(white)
-        ctx.setLineCap(.butt)
-        ctx.setLineJoin(.round)
+        ctx.setFillColor(paint)
 
-        let stemW = max(1.25 * invZoom, 0.44 * effPpm)
-        let shaftTop = -2.35 * effPpm
-        let shaftBot = 2.50 * effPpm
-        let headW = 1.24 * effPpm
-        let headH = 1.48 * effPpm
-
-        if hasThrough || (!hasLeft && !hasRight && !hasReverse) {
-            ctx.fill(CGRect(x: -stemW * 0.5, y: shaftTop + headH * 0.65, width: stemW, height: shaftBot - (shaftTop + headH * 0.65)))
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: 0, y: shaftTop))
-            ctx.addLine(to: CGPoint(x: -headW * 0.68, y: shaftTop + headH))
-            ctx.addLine(to: CGPoint(x: headW * 0.68, y: shaftTop + headH))
-            ctx.closePath()
-            ctx.fillPath()
+        // Build ONE unified single-contour path so compound arrows NEVER double-blend at joints!
+        let path = CGMutablePath()
+        func poly(_ pts: [(CGFloat, CGFloat)]) {
+            guard let f = pts.first else { return }
+            path.move(to: CGPoint(x: f.0 * s, y: f.1 * s))
+            for p in pts.dropFirst() {
+                path.addLine(to: CGPoint(x: p.0 * s, y: p.1 * s))
+            }
+            path.closeSubpath()
         }
 
-        if hasLeft {
-            ctx.setLineWidth(stemW)
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: 0, y: hasThrough ? 0.55 * effPpm : shaftBot))
-            ctx.addQuadCurve(to: CGPoint(x: -1.02 * effPpm, y: -0.78 * effPpm), control: CGPoint(x: -0.16 * effPpm, y: -0.25 * effPpm))
-            ctx.strokePath()
-
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: -1.55 * effPpm, y: -1.18 * effPpm))
-            ctx.addLine(to: CGPoint(x: -0.52 * effPpm, y: -1.25 * effPpm))
-            ctx.addLine(to: CGPoint(x: -1.12 * effPpm, y: -0.20 * effPpm))
-            ctx.closePath()
-            ctx.fillPath()
+        let goStraight = hasThrough || (!hasLeft && !hasRight && !hasReverse)
+        if goStraight && !hasLeft && !hasRight {
+            // Pure Straight Arrow (total width = 0.64m inside 3.20m lane)
+            poly([
+                (0.0, -1.85),
+                (0.32, -0.95),
+                (0.11, -0.95),
+                (0.11, 1.65),
+                (-0.11, 1.65),
+                (-0.11, -0.95),
+                (-0.32, -0.95)
+            ])
+        } else if !goStraight && hasLeft && !hasRight {
+            // Pure Left Turn Arrow (max span = [-0.52m .. +0.16m], strictly centered inside lane)
+            poly([
+                (0.04, 1.65),
+                (0.24, 1.65),
+                (0.24, -0.36),
+                (-0.22, -0.82),
+                (-0.22, -1.12),
+                (-0.52, -0.70),
+                (-0.22, -0.28),
+                (-0.22, -0.56),
+                (0.04, -0.30)
+            ])
+        } else if !goStraight && hasRight && !hasLeft {
+            // Pure Right Turn Arrow (max span = [-0.24m .. +0.52m], strictly centered inside lane)
+            poly([
+                (-0.04, 1.65),
+                (-0.24, 1.65),
+                (-0.24, -0.36),
+                (0.22, -0.82),
+                (0.22, -1.12),
+                (0.52, -0.70),
+                (0.22, -0.28),
+                (0.22, -0.56),
+                (-0.04, -0.30)
+            ])
+        } else if goStraight && hasLeft && !hasRight {
+            // Compound Through + Left Arrow (single contour, max width = [-0.52m .. +0.30m] = 0.82m << 3.20m lane!)
+            poly([
+                (0.04, -1.85),
+                (0.32, -1.00),
+                (0.14, -1.00),
+                (0.14, 1.65),
+                (-0.08, 1.65),
+                (-0.08, 0.14),
+                (-0.26, -0.06),
+                (-0.26, 0.20),
+                (-0.52, -0.18),
+                (-0.26, -0.56),
+                (-0.26, -0.32),
+                (-0.08, -0.12),
+                (-0.08, -1.00),
+                (-0.24, -1.00)
+            ])
+        } else if goStraight && hasRight && !hasLeft {
+            // Compound Through + Right Arrow (single contour, max width = [-0.30m .. +0.52m] = 0.82m << 3.20m lane!)
+            poly([
+                (-0.04, -1.85),
+                (-0.32, -1.00),
+                (-0.14, -1.00),
+                (-0.14, 1.65),
+                (0.08, 1.65),
+                (0.08, 0.14),
+                (0.26, -0.06),
+                (0.26, 0.20),
+                (0.52, -0.18),
+                (0.26, -0.56),
+                (0.26, -0.32),
+                (0.08, -0.12),
+                (0.08, -1.00),
+                (0.24, -1.00)
+            ])
+        } else if hasReverse && !hasLeft {
+            // Compact U-Turn Arrow (max width = [-0.46m .. +0.34m] = 0.80m << 3.20m lane!)
+            poly([
+                (0.14, 1.55),
+                (0.34, 1.55),
+                (0.34, -0.68),
+                (0.14, -0.92),
+                (-0.18, -0.92),
+                (-0.36, -0.68),
+                (-0.36, 0.12),
+                (-0.52, 0.12),
+                (-0.26, 0.64),
+                (0.00, 0.12),
+                (-0.16, 0.12),
+                (-0.16, -0.62),
+                (0.14, -0.62)
+            ])
+        } else {
+            // Compound Through + Left + Right (single contour, max span = [-0.52m .. +0.52m] = 1.04m << 3.20m lane!)
+            poly([
+                (0.0, -1.85),
+                (0.28, -1.02),
+                (0.11, -1.02),
+                (0.11, -0.14),
+                (0.28, -0.32),
+                (0.28, -0.54),
+                (0.52, -0.18),
+                (0.28, 0.18),
+                (0.28, -0.06),
+                (0.11, 0.12),
+                (0.11, 1.65),
+                (-0.11, 1.65),
+                (-0.11, 0.12),
+                (-0.28, -0.06),
+                (-0.28, 0.18),
+                (-0.52, -0.18),
+                (-0.28, -0.54),
+                (-0.28, -0.32),
+                (-0.11, -0.14),
+                (-0.11, -1.02),
+                (-0.28, -1.02)
+            ])
         }
 
-        if hasRight {
-            ctx.setLineWidth(stemW)
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: 0, y: hasThrough ? 0.55 * effPpm : shaftBot))
-            ctx.addQuadCurve(to: CGPoint(x: 1.02 * effPpm, y: -0.78 * effPpm), control: CGPoint(x: 0.16 * effPpm, y: -0.25 * effPpm))
-            ctx.strokePath()
-
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: 1.55 * effPpm, y: -1.18 * effPpm))
-            ctx.addLine(to: CGPoint(x: 0.52 * effPpm, y: -1.25 * effPpm))
-            ctx.addLine(to: CGPoint(x: 1.12 * effPpm, y: -0.20 * effPpm))
-            ctx.closePath()
-            ctx.fillPath()
-        }
-
-        if hasReverse && !hasLeft {
-            ctx.setLineWidth(stemW * 0.90)
-            ctx.beginPath()
-            ctx.move(to: CGPoint(x: 0.28 * effPpm, y: 1.5 * effPpm))
-            ctx.addLine(to: CGPoint(x: 0.28 * effPpm, y: -0.55 * effPpm))
-            ctx.addArc(center: CGPoint(x: -0.42 * effPpm, y: -0.55 * effPpm), radius: 0.70 * effPpm, startAngle: 0, endAngle: .pi, clockwise: true)
-            ctx.addLine(to: CGPoint(x: -1.12 * effPpm, y: 0.70 * effPpm))
-            ctx.strokePath()
-        }
+        ctx.addPath(path)
+        ctx.fillPath()
         ctx.restoreGState()
     }
 

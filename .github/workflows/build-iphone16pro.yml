@@ -1,4 +1,4 @@
-name: Build LaneView iPhone 16 Pro (iOS 18+ v4.2.0 GOFA+ Clean SuperMap HD + LaneSeg.mlmodelc + xADAS 3D)
+name: Build LaneView iPhone 16 Pro (iOS 18+ v4.3.0 Unified Independent Map + Authentic xADAS 3D + LaneSeg ANE)
 
 concurrency:
   group: laneview-ios-build-${{ github.ref }}
@@ -310,30 +310,30 @@ jobs:
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
-          zip -qry LaneView-iPhone16Pro-v4.2.0-Sideload.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v4.3.0-Sideload.ipa Payload
 
           rm -rf Payload && mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LaneViewPro.app Payload/
           codesign --force --sign - --entitlements CarPlay.entitlements Payload/LaneViewPro.app
-          zip -qry LaneView-iPhone16Pro-v4.2.0-CarPlayCert.ipa Payload
+          zip -qry LaneView-iPhone16Pro-v4.3.0-CarPlayCert.ipa Payload
 
-          ls -lh LaneView-iPhone16Pro-v4.2.0-*.ipa
+          ls -lh LaneView-iPhone16Pro-v4.3.0-*.ipa
 
       - name: Upload IPA Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: LaneView-iPhone16Pro-v4.2.0-IPAs
-          path: LaneView-iPhone16Pro-v4.2.0-*.ipa
+          name: LaneView-iPhone16Pro-v4.3.0-IPAs
+          path: LaneView-iPhone16Pro-v4.3.0-*.ipa
           retention-days: 30
 
       - name: Publish IPAs to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.2.0-iphone16pro
-          name: "LaneView iPhone 16 Pro v4.2.0 - GOFA+ Clean SuperMap HD, LaneSeg.mlmodelc ANE & Smooth Curved Purple Nav"
+          tag_name: v4.3.0-iphone16pro
+          name: "LaneView iPhone 16 Pro v4.3.0 - Unified Independent Soft-Gray Map, Zero-Flicker Z15 Tiles & Authentic xADAS 3D Studio"
           files: |
-            LaneView-iPhone16Pro-v4.2.0-Sideload.ipa
-            LaneView-iPhone16Pro-v4.2.0-CarPlayCert.ipa
+            LaneView-iPhone16Pro-v4.3.0-Sideload.ipa
+            LaneView-iPhone16Pro-v4.3.0-CarPlayCert.ipa
           draft: false
           prerelease: false
 

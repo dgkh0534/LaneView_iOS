@@ -298,11 +298,31 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
     private func triggerViewportHdTileFetch() {
         guard AppTheme.showLaneMarkings && !isAdasMode else { return }
         let reg = mapView.region
-        guard reg.span.latitudeDelta > 0 && reg.span.latitudeDelta < 1.0 else { return }
-        let south = reg.center.latitude - reg.span.latitudeDelta * 0.5
-        let north = reg.center.latitude + reg.span.latitudeDelta * 0.5
-        let west = reg.center.longitude - reg.span.longitudeDelta * 0.5
-        let east = reg.center.longitude + reg.span.longitudeDelta * 0.5
+        guard reg.span.latitudeDelta > 0 && reg.span.latitudeDelta < 0.6 else { return }
+        // Expand bounding box when camera is pitched in 3D so distant horizon Z15 tiles are always loaded seamlessly!
+        let pitchBoost = (mapView.camera.pitch > 15) ? 1.45 : 1.12
+        let halfLat = reg.span.latitudeDelta * 0.5 * pitchBoost
+        let halfLon = reg.span.longitudeDelta * 0.5 * pitchBoost
+        var south = reg.center.latitude - halfLat
+        var north = reg.center.latitude + halfLat
+        var west = reg.center.longitude - halfLon
+        var east = reg.center.longitude + halfLon
+
+        let vRect = mapView.visibleMapRect
+        if !vRect.isNull && !vRect.isEmpty && vRect.width < MKMapSize.world.width * 0.02 {
+            let corners = [
+                MKMapPoint(x: vRect.minX, y: vRect.minY).coordinate,
+                MKMapPoint(x: vRect.maxX, y: vRect.minY).coordinate,
+                MKMapPoint(x: vRect.minX, y: vRect.maxY).coordinate,
+                MKMapPoint(x: vRect.maxX, y: vRect.maxY).coordinate
+            ]
+            for c in corners {
+                if c.latitude < south { south = c.latitude }
+                if c.latitude > north { north = c.latitude }
+                if c.longitude < west { west = c.longitude }
+                if c.longitude > east { east = c.longitude }
+            }
+        }
         OsmRoadDataEngine.shared.fetchViewportRoadsIfNeeded(
             south: south,
             west: west,
