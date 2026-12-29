@@ -3789,7 +3789,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                 lookAheadM = 20.0
             } else {
                 // Smooth Dynamic Auto-Pitch: 46° in slow city (< 35 km/h) -> up to 68° on expressways (>= 70 km/h)
-                let speedT = max(0.0, min(1.0, (spd - 25.0) / 45.0))
+                let speedT = max(0.0, min(1.0, (Double(spd) - 25.0) / 45.0))
                 targetDist = 155.0 + speedT * 150.0
                 targetPitch = is3DMode ? CGFloat(46.0 + speedT * 22.0) : 0
                 lookAheadM = 22.0 + speedT * 22.0

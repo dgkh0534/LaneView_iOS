@@ -1420,6 +1420,8 @@ final class AdasRoadView: UIView {
             )
         }
 
+        if !isHudMirrorMode { drawV42SmartOverlays(ctx: ctx, width: w, height: h, topInset: topInset, snap: snap) }
+
         // 11B. xADAS Upcoming QCVN Speed Limit / Camera Preview Badge on Right Margin (`60` + `50m` orange distance tag!)
         if !isHudMirrorMode {
             let previewSpd = osmCtx.upcomingSpeedLimitKmh ?? snap.upcomingSpeedLimitKmh
@@ -4410,8 +4412,7 @@ final class AdasRoadView: UIView {
     }
 
     /// Compact xADAS / qmpilot Frosted Driver-Assist Header Capsule (`🟢 Đang hỗ trợ lái | ANE`)
-    private func drawXAdasAssistHeader(ctx: CGContext, centerX: CGFloat, topY: CGFloat, snap: TelemetrySnapshot)
-        drawV42SmartOverlays(ctx: ctx, width: w, height: h, topInset: topInset, snap: snap) {
+    private func drawXAdasAssistHeader(ctx: CGContext, centerX: CGFloat, topY: CGFloat, snap: TelemetrySnapshot) {
         let statusText: String
         if snap.navTurnDirection != 0, let d = snap.navTurnDistanceMeters, d <= 250 {
             statusText = snap.navTurnDirection < 0 ? "Chuẩn bị chuyển làn trái • \(d)m" : "Chuẩn bị chuyển làn phải • \(d)m"
