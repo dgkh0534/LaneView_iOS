@@ -132,6 +132,20 @@ struct OsmSuperMapFeature: Codable, Equatable {
     var maxspeedKmh: Int? = nil
 }
 
+enum OsmAreaKind: String, Codable, Equatable {
+    case building
+    case water
+    case park
+}
+
+struct OsmAreaPolygon: Codable, Equatable {
+    let id: Int64
+    let coordinates: [OsmCoord]
+    let kind: OsmAreaKind
+    let heightMeters: Double
+    let name: String
+}
+
 struct AdjacentLaneSafetyInfo: Equatable {
     /// Closest vehicle distance in meters on left adjacent lane (`nil` if clear)
     var leftClosestMeters: Int? = nil
@@ -240,6 +254,7 @@ struct TelemetrySnapshot {
     var osmNodes: [OsmCameraNode] = []
     var osmRoadGeometries: [OsmRoadGeometry] = []
     var osmSuperMapFeatures: [OsmSuperMapFeature] = []
+    var osmAreaPolygons: [OsmAreaPolygon] = []
     var hdTiles: [PrecomputedHdTile] = []
     var hdTileRevision: Int = 0
     var snappedCoordinate: CLLocationCoordinate2D? = nil

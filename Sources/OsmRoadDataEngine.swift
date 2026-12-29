@@ -10,8 +10,9 @@ final class OsmRoadDataEngine {
     static let shared = OsmRoadDataEngine()
 
     private let endpoints = [
+        "https://overpass.kumi.systems/api/interpreter",
         "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter"
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
     ]
     private var endpointIndex = 0
     private let session: URLSession
@@ -36,6 +37,7 @@ final class OsmRoadDataEngine {
         var updatedAt: Date
         let roads: [OsmRoadGeometry]
         let features: [OsmSuperMapFeature]
+        var areas: [OsmAreaPolygon]? = nil
     }
 
     private struct CachedSuperMapStore: Codable {
@@ -117,8 +119,9 @@ final class OsmRoadDataEngine {
                 snap.osmDataReady = true
                 snap.osmRoadGeometries = hit.roads
                 snap.osmSuperMapFeatures = hit.features
+                snap.osmAreaPolygons = hit.areas ?? []
             }
-            LaneTileCacheManager.shared.buildAndCacheTilesAsync(roads: hit.roads, features: hit.features, center: coord, completeTileKeys: []) { built in
+            LaneTileCacheManager.shared.buildAndCacheTilesAsync(roads: hit.roads, features: hit.features, areas: hit.areas ?? [], center: coord, completeTileKeys: []) { built in
                 TelemetryStore.shared.update { snap in
                     var mergedByKey: [String: PrecomputedHdTile] = [:]
                     for t in snap.hdTiles { mergedByKey[t.tileKey] = t }
@@ -131,13 +134,13 @@ final class OsmRoadDataEngine {
         return true
     }
 
-    private func persistSuperMapTile(for coord: CLLocationCoordinate2D, roads: [OsmRoadGeometry], features: [OsmSuperMapFeature]) {
+    private func persistSuperMapTile(for coord: CLLocationCoordinate2D, roads: [OsmRoadGeometry], features: [OsmSuperMapFeature], areas: [OsmAreaPolygon]) {
         guard !roads.isEmpty else { return }
         let key = tileKey(for: coord)
         cacheLock.lock()
-        superMapTiles[key] = CachedSuperMapTile(key: key, updatedAt: Date(), roads: roads, features: features)
-        if superMapTiles.count > 48 {
-            let sortedKeys = superMapTiles.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(48).map { $0.key }
+        superMapTiles[key] = CachedSuperMapTile(key: key, updatedAt: Date(), roads: roads, features: features, areas: areas)
+        if superMapTiles.count > 64 {
+            let sortedKeys = superMapTiles.values.sorted { $0.updatedAt > $1.updatedAt }.prefix(64).map { $0.key }
             let keep = Set(sortedKeys)
             superMapTiles = superMapTiles.filter { keep.contains($0.key) }
         }
@@ -224,7 +227,7 @@ final class OsmRoadDataEngine {
         )
     }
 
-    private static func selectClosestTiles(_ tiles: [PrecomputedHdTile], around center: CLLocationCoordinate2D, maxCount: Int = 64) -> [PrecomputedHdTile] {
+    private static func selectClosestTiles(_ tiles: [PrecomputedHdTile], around center: CLLocationCoordinate2D, maxCount: Int = 80) -> [PrecomputedHdTile] {
         guard tiles.count > maxCount else {
             return tiles.sorted { $0.tileKey < $1.tileKey }
         }
@@ -361,17 +364,17 @@ final class OsmRoadDataEngine {
             applyCachedSuperMapTileIfAvailable(around: center)
         }
 
-        // Query missing Z15 tiles (up to 4 tiles per batch) and automatically chain until 100% of viewport is covered!
+        // Query missing Z15 tiles in fast 2-tile batches (~0.5s per raced query) and chain automatically until 100% covered!
         let cachedCompleteKeys = Set(cachedRegionTiles.filter { $0.isCompleteTile }.map { $0.tileKey })
         let missingKeys = neededKeys.filter { !cachedCompleteKeys.contains($0.tileKey) }
-        let fetchKeys = Array((missingKeys.isEmpty ? neededKeys : missingKeys).prefix(4))
-        guard let unionBox = SlippyTileKey.unionBoundingBox(for: fetchKeys, padDeg: 0.0012) else { return }
+        let fetchKeys = Array((missingKeys.isEmpty ? neededKeys : missingKeys).prefix(2))
+        guard let unionBox = SlippyTileKey.unionBoundingBox(for: fetchKeys, padDeg: 0.0014) else { return }
 
         let now = Date()
         let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
         stateLock.lock()
-        if isFetchingViewport || isFetching {
-            // Queue latest viewport bounds so it fires immediately when in-flight Overpass query finishes!
+        // Decoupled lock: GPS speed-limit ping (`isFetching`) NEVER blocks fast viewport Z15 tile streaming!
+        if isFetchingViewport {
             pendingViewportRequest = (south, west, north, east, cameraDistanceM)
             stateLock.unlock()
             return
@@ -384,7 +387,7 @@ final class OsmRoadDataEngine {
                 return
             }
         }
-        if now.timeIntervalSince(lastViewportTime) < 0.65 && missingKeys.isEmpty {
+        if now.timeIntervalSince(lastViewportTime) < 0.35 && missingKeys.isEmpty {
             stateLock.unlock()
             return
         }
@@ -493,36 +496,32 @@ final class OsmRoadDataEngine {
         let nonRoadFilter = "footway|path|steps|cycleway|pedestrian|track|construction|bridleway|corridor|proposed|platform|elevator"
 
         let ql: String
-        if let b = bbox, updateGpsMetadata {
+        if let b = bbox {
             let bStr = String(format: "%.6f,%.6f,%.6f,%.6f", b.s, b.w, b.n, b.e)
+            let extraSurv = updateGpsMetadata ? "node(around:900,\(lat),\(lon))[\"surveillance\"=\"traffic\"];" : ""
             ql = """
-            [out:json][timeout:12];
+            [out:json][timeout:9];
             (
               way["highway"]["highway"!~"\(nonRoadFilter)"](\(bStr));
               node["highway"~"crossing|traffic_signals|stop|give_way|mini_roundabout|speed_camera"](\(bStr));
-              node["traffic_calming"](\(bStr));
               node["enforcement"~"maxspeed|traffic_signals|red_light"](\(bStr));
               way["footway"="crossing"](\(bStr));
-              node(around:900,\(lat),\(lon))["surveillance"="traffic"];
-            );
-            out tags geom;
-            """
-        } else if let b = bbox {
-            let bStr = String(format: "%.6f,%.6f,%.6f,%.6f", b.s, b.w, b.n, b.e)
-            ql = """
-            [out:json][timeout:12];
-            (
-              way["highway"]["highway"!~"\(nonRoadFilter)"](\(bStr));
-              node["highway"~"crossing|traffic_signals|stop|give_way|mini_roundabout|speed_camera"](\(bStr));
-              node["traffic_calming"](\(bStr));
-              node["enforcement"~"maxspeed|traffic_signals|red_light"](\(bStr));
-              way["footway"="crossing"](\(bStr));
+              way["natural"="water"](\(bStr));
+              way["waterway"~"riverbank|river|canal"](\(bStr));
+              way["leisure"="park"](\(bStr));
+              way["building"]["name"](\(bStr));
+              way["building"]["building:levels"](\(bStr));
+              way["building"]["height"](\(bStr));
+              way["building"~"commercial|office|hotel|apartments|hospital|university|public|civic|retail|train_station|temple|church|cathedral"](\(bStr));
+              way["tourism"~"attraction|museum|monument"](\(bStr));
+              way["historic"](\(bStr));
+              \(extraSurv)
             );
             out tags geom;
             """
         } else if updateGpsMetadata {
             ql = """
-            [out:json][timeout:11];
+            [out:json][timeout:8];
             (
               way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"\(nonRoadFilter)"];
               node(around:\(geomRadius),\(lat),\(lon))["highway"="crossing"];
@@ -536,7 +535,7 @@ final class OsmRoadDataEngine {
             """
         } else {
             ql = """
-            [out:json][timeout:11];
+            [out:json][timeout:8];
             (
               way(around:\(geomRadius),\(lat),\(lon))["highway"]["highway"!~"\(nonRoadFilter)"];
               node(around:\(geomRadius),\(lat),\(lon))["highway"="crossing"];
@@ -547,65 +546,113 @@ final class OsmRoadDataEngine {
             """
         }
 
+        // Concurrent Dual-Mirror Overpass Racing: fires 2 mirrors simultaneously, commits fastest valid 200 JSON, cancels slower!
         stateLock.lock()
-        let urlStr = endpoints[endpointIndex % endpoints.count]
+        let idxA = endpointIndex % endpoints.count
+        let idxB = (endpointIndex + 1) % endpoints.count
         stateLock.unlock()
 
-        guard let url = URL(string: urlStr) else {
-            stateLock.lock()
-            if updateGpsMetadata { isFetching = false } else { isFetchingViewport = false }
-            stateLock.unlock()
-            return
-        }
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         var comps = URLComponents()
         comps.queryItems = [URLQueryItem(name: "data", value: ql)]
-        req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
+        let bodyData = comps.percentEncodedQuery?.data(using: .utf8)
 
-        session.dataTask(with: req) { [weak self] data, response, error in
-            guard let self = self else { return }
+        let raceLock = NSLock()
+        var settled = false
+        var remaining = 2
+        var tasks: [URLSessionDataTask] = []
+
+        func finalizeRace(winningData: Data?) {
             var queuedViewport: (south: Double, west: Double, north: Double, east: Double, cameraDistanceM: Double)? = nil
-            defer {
-                self.stateLock.lock()
-                if updateGpsMetadata {
-                    self.isFetching = false
+            self.stateLock.lock()
+            if updateGpsMetadata {
+                self.isFetching = false
+            } else {
+                self.isFetchingViewport = false
+            }
+            queuedViewport = self.pendingViewportRequest
+            self.pendingViewportRequest = nil
+            if winningData == nil {
+                self.endpointIndex += 1
+            }
+            self.stateLock.unlock()
+
+            if let data = winningData {
+                self.parseOverpassJson(data, centerCoord: coord, updateGpsMetadata: updateGpsMetadata, completeTileKeys: completeTileKeys)
+            }
+
+            if let nextVp = queuedViewport {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    self?.fetchViewportRoadsIfNeeded(
+                        south: nextVp.south,
+                        west: nextVp.west,
+                        north: nextVp.north,
+                        east: nextVp.east,
+                        cameraDistanceM: nextVp.cameraDistanceM
+                    )
+                }
+            }
+        }
+
+        for mirrorIdx in [idxA, idxB] {
+            guard let url = URL(string: endpoints[mirrorIdx]) else {
+                raceLock.lock()
+                remaining -= 1
+                let allFailed = (!settled && remaining == 0)
+                if allFailed { settled = true }
+                raceLock.unlock()
+                if allFailed { finalizeRace(winningData: nil) }
+                continue
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 8.5
+            req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = bodyData
+
+            let task = session.dataTask(with: req) { data, response, error in
+                let isValid: Bool
+                if error == nil,
+                   let http = response as? HTTPURLResponse,
+                   http.statusCode == 200,
+                   let d = data,
+                   d.count > 45,
+                   let prefixStr = String(data: d.prefix(96), encoding: .utf8),
+                   prefixStr.contains("{") {
+                    isValid = true
                 } else {
-                    self.isFetchingViewport = false
+                    isValid = false
                 }
-                queuedViewport = self.pendingViewportRequest
-                self.pendingViewportRequest = nil
-                self.stateLock.unlock()
 
-                if let nextVp = queuedViewport {
-                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                        self?.fetchViewportRoadsIfNeeded(
-                            south: nextVp.south,
-                            west: nextVp.west,
-                            north: nextVp.north,
-                            east: nextVp.east,
-                            cameraDistanceM: nextVp.cameraDistanceM
-                        )
-                    }
+                var won = false
+                var allFailed = false
+                var toCancel: [URLSessionDataTask] = []
+                raceLock.lock()
+                remaining -= 1
+                if isValid && !settled {
+                    settled = true
+                    won = true
+                    toCancel = tasks
+                } else if !settled && remaining <= 0 {
+                    settled = true
+                    allFailed = true
+                }
+                raceLock.unlock()
+
+                if won {
+                    self.stateLock.lock()
+                    self.endpointIndex = mirrorIdx
+                    self.stateLock.unlock()
+                    for t in toCancel where t.state == .running { t.cancel() }
+                    finalizeRace(winningData: data)
+                } else if allFailed {
+                    finalizeRace(winningData: nil)
                 }
             }
-
-            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                self.stateLock.lock()
-                self.endpointIndex += 1
-                self.stateLock.unlock()
-                return
-            }
-            guard error == nil, let data = data else {
-                self.stateLock.lock()
-                self.endpointIndex += 1
-                self.stateLock.unlock()
-                return
-            }
-            self.parseOverpassJson(data, centerCoord: coord, updateGpsMetadata: updateGpsMetadata, completeTileKeys: completeTileKeys)
-        }.resume()
+            raceLock.lock()
+            tasks.append(task)
+            raceLock.unlock()
+            task.resume()
+        }
     }
 
     private func parseOverpassJson(_ data: Data, centerCoord: CLLocationCoordinate2D, updateGpsMetadata: Bool, completeTileKeys: [SlippyTileKey]) {
@@ -619,6 +666,7 @@ final class OsmRoadDataEngine {
         var parsedTurnLanes: [String] = []
 
         var roadGeoms: [(OsmRoadGeometry, Double)] = []
+        var areaPolys: [(OsmAreaPolygon, Double)] = []
         var superMapFeaturesById: [Int64: (OsmSuperMapFeature, Double)] = [:]
         var cameras: [OsmCameraNode] = []
         var signals: [(OsmCameraNode, Double)] = []
@@ -630,6 +678,61 @@ final class OsmRoadDataEngine {
 
             if type == "way", let wayId = el["id"] as? Int64 {
                 let hw = (tags["highway"] as? String ?? "").lowercased()
+                let buildingTag = (tags["building"] as? String ?? "").lowercased()
+                let naturalTag = (tags["natural"] as? String ?? "").lowercased()
+                let waterwayTag = (tags["waterway"] as? String ?? "").lowercased()
+                let leisureTag = (tags["leisure"] as? String ?? "").lowercased()
+                let tourismTag = (tags["tourism"] as? String ?? "").lowercased()
+                let historicTag = (tags["historic"] as? String ?? "").lowercased()
+
+                // Capture 3D Buildings, Rivers/Lakes & Parks for Full-Map 3D Massing!
+                if hw.isEmpty {
+                    var polyCoords: [OsmCoord] = []
+                    if let geomArr = el["geometry"] as? [[String: Any]] {
+                        for pt in geomArr {
+                            if let pLat = pt["lat"] as? Double, let pLon = pt["lon"] as? Double {
+                                polyCoords.append(OsmCoord(latitude: pLat, longitude: pLon))
+                            }
+                        }
+                    }
+                    guard polyCoords.count >= 2 else { continue }
+                    let aName = (tags["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let dArea = minDistanceToPolylineMeters(lat: centerCoord.latitude, lon: centerCoord.longitude, coords: polyCoords)
+
+                    if (!buildingTag.isEmpty && buildingTag != "no") || !tourismTag.isEmpty || !historicTag.isEmpty {
+                        guard polyCoords.count >= 4 else { continue }
+                        let simp = simplifyCoords(polyCoords, maxPoints: 36)
+                        var hMeters = 0.0
+                        if let hRaw = tags["height"] as? String {
+                            let num = hRaw.replacingOccurrences(of: "m", with: "").trimmingCharacters(in: .whitespaces)
+                            if let v = Double(num), v >= 3.0 && v <= 480.0 { hMeters = v }
+                        }
+                        if hMeters <= 0, let lvRaw = tags["building:levels"] as? String, let lv = Double(lvRaw), lv >= 1 && lv <= 110 {
+                            hMeters = lv * 3.5
+                        }
+                        if hMeters <= 0 {
+                            switch buildingTag {
+                            case "office", "hotel", "commercial": hMeters = 28.0 + Double(abs(wayId) % 24)
+                            case "apartments", "hospital", "university": hMeters = 22.0 + Double(abs(wayId) % 16)
+                            case "church", "cathedral", "temple": hMeters = 16.0
+                            default: hMeters = 10.5 + Double(abs(wayId) % 10)
+                            }
+                        }
+                        areaPolys.append((OsmAreaPolygon(id: wayId, coordinates: simp, kind: .building, heightMeters: hMeters, name: aName), dArea))
+                    } else if naturalTag == "water" || waterwayTag == "riverbank" {
+                        guard polyCoords.count >= 4 else { continue }
+                        areaPolys.append((OsmAreaPolygon(id: wayId, coordinates: simplifyCoords(polyCoords, maxPoints: 72), kind: .water, heightMeters: 0, name: aName), dArea))
+                    } else if waterwayTag == "river" || waterwayTag == "canal" {
+                        // Store river/canal centerline with negative heightMeters encoding half-width (`-18m` river / `-7m` canal)
+                        let halfW = (waterwayTag == "river") ? -18.0 : -7.5
+                        areaPolys.append((OsmAreaPolygon(id: wayId, coordinates: simplifyCoords(polyCoords, maxPoints: 72), kind: .water, heightMeters: halfW, name: aName), dArea))
+                    } else if leisureTag == "park" || leisureTag == "garden" {
+                        guard polyCoords.count >= 4 else { continue }
+                        areaPolys.append((OsmAreaPolygon(id: wayId, coordinates: simplifyCoords(polyCoords, maxPoints: 56), kind: .park, heightMeters: 0, name: aName), dArea))
+                    }
+                    continue
+                }
+
                 let footwayTag = (tags["footway"] as? String ?? "").lowercased()
                 let crossingTag = tags["crossing"] as? String
 
@@ -704,20 +807,19 @@ final class OsmRoadDataEngine {
 
                 let minDist = minDistanceToPolylineMeters(lat: centerCoord.latitude, lon: centerCoord.longitude, coords: coords)
 
-                // Strict real-street filter: exclude private driveways, parking aisles, yards, bus guideways & non-road stubs
-                // so SuperMap NEVER invents extra/deviating roads inside buildings, malls, or parking lots!
+                // Preserve ALL drivable street & median U-turn connectors (only exclude private parking aisles & driveways!)
                 let isArea = ((tags["area"] as? String ?? "").lowercased() == "yes")
                 let accessTag = (tags["access"] as? String ?? "").lowercased()
                 let serviceTag = (tags["service"] as? String ?? "").lowercased()
-                let isPrivateOrRestricted = (accessTag == "private" || accessTag == "no" || accessTag == "customers" || accessTag == "delivery")
-                let nonStreetService = Set(["parking_aisle", "driveway", "yard", "spur", "siding", "emergency_access", "irrigation", "slipway"])
+                let isPrivateOnly = (accessTag == "private" || accessTag == "no")
+                let nonStreetService = Set(["parking_aisle", "driveway", "yard", "spur", "siding", "irrigation", "slipway"])
                 let nonDrivable = Set([
                     "footway", "path", "steps", "cycleway", "pedestrian", "track", "construction",
                     "bridleway", "corridor", "proposed", "platform", "elevator", "bus_guideway",
                     "raceway", "escape", "rest_area", "services", "abandoned", "razed", "planned"
                 ])
-                let isJunkService = (hw == "service") && (nonStreetService.contains(serviceTag) || isPrivateOrRestricted || (wayName.isEmpty && serviceTag != "alley" && coords.count <= 3))
-                let isDrivable = !hw.isEmpty && !isArea && !nonDrivable.contains(hw) && !isJunkService && !(isPrivateOrRestricted && wayName.isEmpty)
+                let isJunkService = (hw == "service") && (nonStreetService.contains(serviceTag) || isPrivateOnly)
+                let isDrivable = !hw.isEmpty && !isArea && !nonDrivable.contains(hw) && !isJunkService && !(isPrivateOnly && wayName.isEmpty)
                 if isDrivable {
                     let simplified = simplifyCoords(coords, maxPoints: 480)
                     let totalLanesForOverlay: Int
@@ -837,14 +939,14 @@ final class OsmRoadDataEngine {
             }
         }
 
-        // Keep up to 1,600 drivable ways across the full Z15 tile bbox so ZERO streets or alleys are ever missing!
+        // Keep up to 10,000 drivable ways across the full Z15 tile bbox so ZERO streets or connectors are EVER cut off!
         let prioritizedWays = roadGeoms.sorted { a, b in
             if a.0.isMajor != b.0.isMajor { return a.0.isMajor && !b.0.isMajor }
             let pa = highwayPriority(a.0.highwayType)
             let pb = highwayPriority(b.0.highwayType)
             if pa != pb { return pa > pb }
             return a.1 < b.1
-        }.prefix(1600).map { $0.0 }
+        }.prefix(10000).map { $0.0 }
         let orderedGeoms = prioritizedWays.sorted { a, b in
             if a.isTunnel != b.isTunnel { return a.isTunnel && !b.isTunnel }
             if a.layer != b.layer { return a.layer < b.layer }
@@ -854,8 +956,9 @@ final class OsmRoadDataEngine {
             if pa != pb { return pa < pb }
             return a.id < b.id
         }
-        let orderedFeatures = superMapFeaturesById.values.sorted { $0.1 < $1.1 }.prefix(260).map { $0.0 }
-        persistSuperMapTile(for: centerCoord, roads: orderedGeoms, features: orderedFeatures)
+        let orderedFeatures = superMapFeaturesById.values.sorted { $0.1 < $1.1 }.prefix(420).map { $0.0 }
+        let orderedAreas = areaPolys.sorted { $0.1 < $1.1 }.prefix(900).map { $0.0 }
+        persistSuperMapTile(for: centerCoord, roads: orderedGeoms, features: orderedFeatures, areas: orderedAreas)
 
         // Update GPS speed-limit, road name & camera alerts immediately (without prematurely replacing map geometries)
         if updateGpsMetadata {
@@ -882,10 +985,11 @@ final class OsmRoadDataEngine {
             }
         }
 
-        // Compile & cache COMPLETE Slippy Z15 HD tiles off-main-thread (`Task.detached`), publishing roads + tiles ATOMICALLY!
+        // Compile & cache COMPLETE Slippy Z15 HD tiles off-main-thread (`Task.detached`), publishing roads + 3D areas + tiles ATOMICALLY!
         LaneTileCacheManager.shared.buildAndCacheTilesAsync(
             roads: orderedGeoms,
             features: orderedFeatures,
+            areas: orderedAreas,
             center: centerCoord,
             completeTileKeys: completeTileKeys
         ) { builtTiles in
@@ -901,7 +1005,8 @@ final class OsmRoadDataEngine {
                 snap.osmDataReady = true
                 snap.osmRoadGeometries = orderedGeoms
                 snap.osmSuperMapFeatures = orderedFeatures
-                snap.hdTiles = Self.selectClosestTiles(Array(mergedByKey.values), around: anchor, maxCount: 64)
+                snap.osmAreaPolygons = orderedAreas
+                snap.hdTiles = Self.selectClosestTiles(Array(mergedByKey.values), around: anchor, maxCount: 80)
                 snap.hdTileRevision += 1
             }
         }
