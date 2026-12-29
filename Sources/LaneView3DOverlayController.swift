@@ -293,7 +293,7 @@ final class LaneView3DOverlayController: NSObject {
     }
 
     private func rebuildUrbanStructuresIfNeeded(snapshot: TelemetrySnapshot, egoCoord: CLLocationCoordinate2D?) {
-        let sig = snapshot.osmRoadGeometries.count ^ (snapshot.osmAreaPolygons.count << 8) ^ (isDarkTheme ? 1 : 0)
+        let sig = snapshot.osmRoadGeometries.count ^ (isDarkTheme ? 1 : 0)
         guard sig != lastStructureSignature else { return }
         lastStructureSignature = sig
 
@@ -318,23 +318,7 @@ final class LaneView3DOverlayController: NSObject {
             }
         }
 
-        // 2. Extrude nearby 3D buildings within 220m (capped at 28 for smooth 60/120Hz)
-        var bldgCount = 0
-        for area in snapshot.osmAreaPolygons where area.kind == .building && area.coordinates.count >= 3 {
-            if bldgCount >= 28 { break }
-            let first = projection.project(area.coordinates[0], altitude: 0.0)
-            let dist = hypot(first.x - egoLocal.x, first.z - egoLocal.z)
-            guard dist <= 220.0 else { continue }
-            let verts = area.coordinates.map { projection.project($0, altitude: 0.0) }
-            if let bEntity = LV3DAssetFactory.makeExtrudedBuildingEntity(
-                vertices: verts,
-                heightMeters: Float(area.heightMeters),
-                isDark: isDarkTheme
-            ) {
-                urbanStructuresRoot.addChild(bEntity)
-                bldgCount += 1
-            }
-        }
+        // 2. 3D buildings are rendered natively by MKMapView (elevationStyle: .realistic, showsBuildings = true)
     }
 
     // MARK: - 60/120Hz MKMapCamera Sync + X-Ray Fade (< 30m) + Chevron Scroll
