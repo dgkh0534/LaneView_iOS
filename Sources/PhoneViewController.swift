@@ -15,7 +15,6 @@ private enum SheetDetent: Equatable {
 final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSynthesizerDelegate, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
 
     private let mapView = MKMapView()
-    private var lane3DOverlayController: LaneView3DOverlayController?
     private let realtimeSignHud = LaneViewRealTimeSignHUD()
     private var signHudTopNormalConstraint: NSLayoutConstraint?
     private var signHudTopBelowGuidanceConstraint: NSLayoutConstraint?
@@ -426,7 +425,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         autoThemeTimer?.invalidate()
         UIApplication.shared.isIdleTimerDisabled = false
         adasRoadView.stopAnimation()
-        lane3DOverlayController?.stopSync()
         AdasVisionEngine.shared.stop()
         if let obs = telemetryObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -439,7 +437,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         view.window?.overrideUserInterfaceStyle = style
         drawerThemeControl.selectedSegmentIndex = AppTheme.mode.rawValue
         updateFloatingButtonBorders()
-        lane3DOverlayController?.applyTheme(isDark: style == .dark)
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -448,7 +445,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         adasRoadView.setNeedsDisplay()
         if let prev = previousTraitCollection, prev.userInterfaceStyle != traitCollection.userInterfaceStyle {
             syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: true)
-            lane3DOverlayController?.applyTheme(isDark: traitCollection.userInterfaceStyle == .dark)
         }
     }
 
@@ -480,7 +476,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         mapView.isZoomEnabled = true
         mapView.isScrollEnabled = true
 
-        mapView.showsBuildings = false
+        mapView.showsBuildings = true
         let mapTap = UITapGestureRecognizer(target: self, action: #selector(handleMapTapForAlternateRoute(_:)))
         mapTap.cancelsTouchesInView = false
         mapTap.delaysTouchesBegan = false
@@ -499,17 +495,13 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         ])
 
         let initCoord = CLLocationCoordinate2D(latitude: 10.8482, longitude: 106.7718)
-        let cam = MKMapCamera(lookingAtCenter: initCoord, fromDistance: 460, pitch: 60, heading: 0)
+        let cam = MKMapCamera(lookingAtCenter: initCoord, fromDistance: 210, pitch: 66, heading: 0)
         mapView.setCamera(cam, animated: false)
 
-        let overlay3D = LaneView3DOverlayController(mapView: mapView, initialOrigin: initCoord)
-        overlay3D.attach(to: view, above: mapView)
-        overlay3D.applyTheme(isDark: traitCollection.userInterfaceStyle == .dark)
-        self.lane3DOverlayController = overlay3D
     }
 
     private func applyMapConfiguration() {
-        let config = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: AppTheme.showLaneMarkings ? .muted : .default)
+        let config = MKStandardMapConfiguration(elevationStyle: .realistic, emphasisStyle: AppTheme.showLaneMarkings ? .muted : .default)
         config.showsTraffic = AppTheme.showTraffic
         if AppTheme.showDrivingPOIs {
             config.pointOfInterestFilter = MKPointOfInterestFilter(including: [
@@ -2135,7 +2127,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let snap = TelemetryStore.shared.snapshot
         let speed = snap.speedKmh ?? 0
         if !isAdasMode {
-            lane3DOverlayController?.update(snapshot: snap, routePolyline: activeRoutePolyline, isNavigating: isNavigating)
             let showBelowBanner = !laneGuidanceCard.isHidden
             signHudTopNormalConstraint?.isActive = !showBelowBanner
             signHudTopBelowGuidanceConstraint?.isActive = showBelowBanner
@@ -2489,7 +2480,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             let cam = MKMapCamera(
                 lookingAtCenter: loc.coordinate,
                 fromDistance: 420,
-                pitch: is3DMode ? 60 : 0,
+                pitch: is3DMode ? 68 : 0,
                 heading: max(0, snap.courseDeg)
             )
             animateMapCamera(cam, duration: 0.65)
@@ -2643,7 +2634,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             }, completion: { _ in
                 if self.isAdasMode {
                     self.mapView.isHidden = true
-                    self.lane3DOverlayController?.setVisible(false)
                     self.bottomSheet.isHidden = true
                     self.syncAdasViewportInsets()
                     let sDone = TelemetryStore.shared.snapshot
@@ -2652,7 +2642,6 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             })
         } else {
             mapView.isHidden = false
-            lane3DOverlayController?.setVisible(true)
             bottomSheet.isHidden = false
             bottomSheet.isUserInteractionEnabled = true
             syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: false)
@@ -2741,7 +2730,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         is3DMode.toggle()
         toggle3DBtn.setTitle(is3DMode ? "3D" : "2D", for: .normal)
         let cam = mapView.camera.copy() as! MKMapCamera
-        cam.pitch = is3DMode ? 58 : 0
+        cam.pitch = is3DMode ? 68 : 0
         animateMapCamera(cam, duration: 0.48)
     }
 
@@ -2767,7 +2756,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let cam = MKMapCamera(
             lookingAtCenter: coord,
             fromDistance: isNavigating ? 260 : 420,
-            pitch: is3DMode ? 58 : 0,
+            pitch: is3DMode ? 68 : 0,
             heading: is3DMode ? max(0, TelemetryStore.shared.snapshot.courseDeg) : 0
         )
         animateMapCamera(cam, duration: 0.55)
@@ -3608,7 +3597,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             let cam = MKMapCamera(
                 lookingAtCenter: loc.coordinate,
                 fromDistance: 240,
-                pitch: is3DMode ? 62 : 0,
+                pitch: is3DMode ? 68 : 0,
                 heading: max(0, TelemetryStore.shared.snapshot.courseDeg)
             )
             animateMapCamera(cam, duration: 0.55)
@@ -3735,7 +3724,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                     }
                     activeRoutePolyline = trimmedPoly
                     routeOverlays.append(trimmedPoly)
-                    mapView.addOverlay(trimmedPoly, level: .aboveLabels)
+                    mapView.addOverlay(trimmedPoly, level: .aboveRoads)
                     syncMiniMapRouteOverlay()
                 }
             }
@@ -3836,15 +3825,15 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             let lookAheadM: Double
             if currentManeuverDistM <= 120 {
                 // Approaching intersection: crisp 48° overhead tilt so crosswalks, stop bars & 3D signals are crystal clear
-                targetDist = 145
-                targetPitch = is3DMode ? 48 : 0
-                lookAheadM = 20.0
+                targetDist = 135
+                targetPitch = is3DMode ? 62 : 0
+                lookAheadM = 24.0
             } else {
                 // Smooth Dynamic Auto-Pitch: 46° in slow city (< 35 km/h) -> up to 68° on expressways (>= 70 km/h)
                 let speedT = max(0.0, min(1.0, (Double(spd) - 25.0) / 45.0))
-                targetDist = 155.0 + speedT * 150.0
-                targetPitch = is3DMode ? CGFloat(46.0 + speedT * 22.0) : 0
-                lookAheadM = 22.0 + speedT * 22.0
+                targetDist = 145.0 + speedT * 115.0
+                targetPitch = is3DMode ? CGFloat(64.0 + speedT * 8.0) : 0
+                lookAheadM = 26.0 + speedT * 22.0
             }
             let heading = (proj?.segmentBearingDeg ?? snap.courseDeg)
             let validHeading = heading >= 0 ? heading : max(0, mapView.camera.heading)
@@ -4784,14 +4773,14 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                     userCourseDeg: snap.courseDeg
                 )
                 superMapOverlay = hdOverlay
-                mapView.addOverlay(hdOverlay, level: .aboveLabels)
+                mapView.addOverlay(hdOverlay, level: .aboveRoads)
                 // Keep route polylines cleanly on top of the newly attached world overlay
                 if !routeOverlays.isEmpty {
                     mapView.removeOverlays(routeOverlays)
                     mapView.addOverlays(routeOverlays, level: .aboveLabels)
                 } else if let routePoly = activeRoutePolyline {
                     mapView.removeOverlay(routePoly)
-                    mapView.addOverlay(routePoly, level: .aboveLabels)
+                    mapView.addOverlay(routePoly, level: .aboveRoads)
                 }
             }
         } else if !roads.isEmpty {

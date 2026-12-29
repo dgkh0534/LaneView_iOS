@@ -522,7 +522,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         let isDark = geom.isDarkMode
         let invZoom: CGFloat = 1.0 / max(1e-6, CGFloat(zoomScale))
         // Road asphalt & major lanes stay LOCKED continuously across zoom; fine street furniture scales smoothly without clutter!
-        let showLocalStreets = (zoomLevel >= 13.8)
+        let showLocalStreets = (zoomLevel >= 15.2)
         let showDetailedLanes = (zoomLevel >= 13.4)
         let showCrosswalks = (zoomLevel >= 15.2)
         let showArrows = (zoomLevel >= 15.4)
@@ -536,13 +536,13 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
 
         let asphaltColor = isDark
             ? UIColor(red: 82/255, green: 93/255, blue: 112/255, alpha: surfaceAlpha).cgColor
-            : UIColor(red: 116/255, green: 126/255, blue: 142/255, alpha: surfaceAlpha).cgColor
+            : UIColor(red: 148/255, green: 158/255, blue: 172/255, alpha: surfaceAlpha).cgColor
         let outerCurbWhite = isDark
             ? UIColor(red: 148/255, green: 163/255, blue: 186/255, alpha: 0.62 * surfaceAlpha).cgColor
             : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.90 * surfaceAlpha).cgColor
         let bridgeShadowColor = UIColor(red: 8/255, green: 12/255, blue: 22/255, alpha: (isDark ? 0.52 : 0.28) * surfaceAlpha).cgColor
         let dashedWhite = UIColor(red: 226/255, green: 234/255, blue: 246/255, alpha: 0.58 * detailAlpha).cgColor
-        let centerYellow = UIColor(red: 234/255, green: 198/255, blue: 102/255, alpha: 0.78 * detailAlpha).cgColor
+        let centerYellow = UIColor(red: 234/255, green: 179/255, blue: 8/255, alpha: 0.90 * detailAlpha).cgColor
         let guideArcWhite = UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 0.45 * detailAlpha).cgColor
         let tunnelAsphalt = UIColor(red: 99/255, green: 102/255, blue: 241/255, alpha: 0.24 * surfaceAlpha).cgColor
         let tunnelDash = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.65 * surfaceAlpha).cgColor
@@ -579,7 +579,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 for surf in surfaces where (showLocalStreets || surf.isMajor) && intersectsTile(surf.mapPoints) {
                     let pts = toCG(surf.mapPoints)
                     guard pts.count >= 2 else { continue }
-                    let maskExtraM: CGFloat = (surf.isMajor || grade > 0) ? 5.6 : 3.4
+                    let maskExtraM: CGFloat = (surf.isMajor || grade > 0) ? 3.2 : 2.0
                     ctx.setLineWidth(max(1.8, (surf.widthM + maskExtraM) * ptsPerMeter))
                     strokePolyline(pts, in: ctx)
                 }
@@ -601,7 +601,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     ctx.translateBy(x: elevShiftX, y: elevShiftY)
                     ctx.setStrokeColor(UIColor(red: 4/255, green: 7/255, blue: 15/255, alpha: isDark ? 0.62 : 0.34).cgColor)
                     ctx.setLineJoin(.round)
-                    ctx.setLineCap(.butt)
+                    ctx.setLineCap(.round)
                     for surf in activeSurfaces {
                         let pts = toCG(surf.mapPoints)
                         guard pts.count >= 2 else { continue }
@@ -616,7 +616,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                         ? UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.92).cgColor
                         : UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.96).cgColor)
                     ctx.setLineJoin(.round)
-                    ctx.setLineCap(.butt)
+                    ctx.setLineCap(.round)
                     for surf in activeSurfaces {
                         let pts = toCG(surf.mapPoints)
                         guard pts.count >= 2 else { continue }
@@ -699,7 +699,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                     ctx.setStrokeColor(fillCol)
                     ctx.setFillColor(fillCol)
                     ctx.setLineJoin(.round)
-                    ctx.setLineCap(.butt)
+                    ctx.setLineCap(grade > 0 ? .round : .butt)
 
                     for surf in activeSurfaces {
                         let pts = toCG(surf.mapPoints)

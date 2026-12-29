@@ -18,10 +18,16 @@ final class WazeChevronPuckView: MKAnnotationView {
         displayPriority = .required
         zPriority = .max
 
-        // Soft circular radar halo
-        let haloPath = UIBezierPath(ovalIn: CGRect(x: 3, y: 3, width: 52, height: 52))
+        // Crisp white circular 3D puck disc with slate rim & soft drop shadow
+        let haloPath = UIBezierPath(ovalIn: CGRect(x: 6, y: 6, width: 46, height: 46))
         haloLayer.path = haloPath.cgPath
-        haloLayer.fillColor = UIColor(red: 0/255, green: 180/255, blue: 235/255, alpha: 0.22).cgColor
+        haloLayer.fillColor = UIColor.white.withAlphaComponent(0.97).cgColor
+        haloLayer.strokeColor = UIColor(red: 100/255, green: 116/255, blue: 139/255, alpha: 0.55).cgColor
+        haloLayer.lineWidth = 2.0
+        haloLayer.shadowColor = UIColor.black.cgColor
+        haloLayer.shadowOpacity = 0.28
+        haloLayer.shadowRadius = 5
+        haloLayer.shadowOffset = CGSize(width: 0, height: 2)
         layer.addSublayer(haloLayer)
 
         chevronContainer.frame = bounds
@@ -384,15 +390,16 @@ final class NavRoutePolylineRenderer: MKOverlayRenderer {
         let coreWidth = max(minScreenPt, min(maxScreenPt, 1.66 * ptsPerMeter))
         let casingWidth = coreWidth + max(1.3 * invZoom, min(2.6 * invZoom, 0.38 * ptsPerMeter))
 
+        // Urban 3D Emerald-Green Navigation Ribbon (100% pixel-locked to MKMapView road lane)
         let casingColor = isMoto
-            ? UIColor(red: 6/255, green: 78/255, blue: 59/255, alpha: 0.98).cgColor
-            : UIColor(red: 59/255, green: 7/255, blue: 100/255, alpha: 0.98).cgColor
+            ? UIColor(red: 4/255, green: 108/255, blue: 78/255, alpha: 0.98).cgColor
+            : UIColor(red: 4/255, green: 120/255, blue: 87/255, alpha: 0.98).cgColor
         let coreColor = isMoto
             ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 0.99).cgColor
-            : UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.99).cgColor
+            : UIColor(red: 34/255, green: 197/255, blue: 124/255, alpha: 0.99).cgColor
         let sheenColor = isMoto
-            ? UIColor(red: 110/255, green: 231/255, blue: 183/255, alpha: 0.55).cgColor
-            : UIColor(red: 196/255, green: 181/255, blue: 253/255, alpha: 0.55).cgColor
+            ? UIColor(red: 110/255, green: 231/255, blue: 183/255, alpha: 0.52).cgColor
+            : UIColor(red: 134/255, green: 239/255, blue: 172/255, alpha: 0.48).cgColor
 
         ctx.saveGState()
         ctx.setLineCap(.round)
@@ -417,11 +424,11 @@ final class NavRoutePolylineRenderer: MKOverlayRenderer {
         ctx.strokePath()
 
         // 3. Crisp White Directional Lane-Flow Chevrons (`❯`) every 17m along the lane & lane-change S-curves (Z14.0+)
-        if zoomLevel >= 14.0 && coreWidth >= 3.2 * invZoom {
-            let spacing = max(15.0 * invZoom, 17.5 * ptsPerMeter)
-            let chevHalfW = coreWidth * 0.31
-            let chevLen = coreWidth * 0.34
-            let chevStroke = max(0.95 * invZoom, coreWidth * 0.185)
+        if zoomLevel >= 13.8 && coreWidth >= 3.0 * invZoom {
+            let spacing = max(12.0 * invZoom, 12.5 * ptsPerMeter)
+            let chevHalfW = coreWidth * 0.32
+            let chevLen = coreWidth * 0.36
+            let chevStroke = max(1.05 * invZoom, coreWidth * 0.205)
 
             ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.95).cgColor)
             ctx.setLineWidth(chevStroke)
