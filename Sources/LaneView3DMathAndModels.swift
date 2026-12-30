@@ -67,6 +67,38 @@ enum LV3DSignKind: Equatable {
     case gantry(String)
     case speedCamera
     case noEntry
+    case noTurn(Bool)       // true = no left turn, false = no right turn
+    case noUTurn
+    case noMoto
+    case noStopping
+    case stop
+    case giveWay
+    case sharpCurve(Bool)   // true = left curve, false = right curve
+
+    static func fromMapSign(_ kind: MapVnSignKind) -> LV3DSignKind {
+        switch kind {
+        case .speedLimit(let kmh): return .speedLimit(kmh)
+        case .noEntry: return .noEntry
+        case .noLeftTurn: return .noTurn(true)
+        case .noRightTurn: return .noTurn(false)
+        case .noUTurn: return .noUTurn
+        case .noMoto, .noCars: return .noMoto
+        case .noStopping: return .noStopping
+        case .stop: return .stop
+        case .giveWay: return .giveWay
+        case .roundabout: return .roundabout
+        case .laneAllocation: return .laneAllocation("LÀN Ô TÔ\nXE MÁY")
+        case .pedestrianCrossing: return .laneAllocation("ĐI BỘ")
+        case .sharpCurveLeft: return .sharpCurve(true)
+        case .sharpCurveRight: return .sharpCurve(false)
+        case .intersectionAhead, .speedBump: return .sharpCurve(false)
+        case .speedCamera(let lim):
+            if let l = lim, l > 0 { return .speedLimit(l) }
+            return .speedCamera
+        case .redLightCamera:
+            return .speedCamera
+        }
+    }
 }
 
 struct LV3DSignBadgeModel: Equatable {
@@ -96,7 +128,7 @@ struct LV3DRoadSideSignPlacement {
 /// Computes a smooth, Vietnam right-hand-traffic compliant lane guidance path in local ENU meters.
 /// Shifts early into the turn lane (before QCVN 41 solid line 2.2) and never crosses into oncoming lanes.
 enum LV3DLaneRibbonSolver {
-    static let standardLaneWidth: Float = 3.5
+    static let standardLaneWidth: Float = 3.20
 
     /// Computes lateral offset (in meters to the right of road centerline) for right-hand traffic.
     static func targetLateralOffsetMeters(

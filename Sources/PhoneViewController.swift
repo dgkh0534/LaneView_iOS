@@ -15,6 +15,8 @@ private enum SheetDetent: Equatable {
 final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSynthesizerDelegate, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
 
     private let mapView = MKMapView()
+    private var reality3DOverlay: LaneView3DOverlayController?
+    private var lastViewportStreamTimestamp: CFTimeInterval = 0
     private let realtimeSignHud = LaneViewRealTimeSignHUD()
     private var signHudTopNormalConstraint: NSLayoutConstraint?
     private var signHudTopBelowGuidanceConstraint: NSLayoutConstraint?
@@ -424,6 +426,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         mapAutoRecenterTimer?.invalidate()
         autoThemeTimer?.invalidate()
         UIApplication.shared.isIdleTimerDisabled = false
+        reality3DOverlay?.stopSync()
         adasRoadView.stopAnimation()
         AdasVisionEngine.shared.stop()
         if let obs = telemetryObserver {
@@ -437,12 +440,20 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         view.window?.overrideUserInterfaceStyle = style
         drawerThemeControl.selectedSegmentIndex = AppTheme.mode.rawValue
         updateFloatingButtonBorders()
+        let effectiveDark: Bool
+        switch style {
+        case .dark: effectiveDark = true
+        case .light: effectiveDark = false
+        default: effectiveDark = (traitCollection.userInterfaceStyle == .dark)
+        }
+        reality3DOverlay?.applyTheme(isDark: effectiveDark)
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         updateFloatingButtonBorders()
         adasRoadView.setNeedsDisplay()
+        reality3DOverlay?.applyTheme(isDark: traitCollection.userInterfaceStyle == .dark)
         if let prev = previousTraitCollection, prev.userInterfaceStyle != traitCollection.userInterfaceStyle {
             syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: true)
         }
@@ -498,6 +509,12 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         let cam = MKMapCamera(lookingAtCenter: initCoord, fromDistance: 210, pitch: 66, heading: 0)
         mapView.setCamera(cam, animated: false)
 
+        // Attach Full-Map 60/120Hz RealityKit 3D World Engine directly above `mapView` (below all HUD controls & sheets!)
+        let overlay3D = LaneView3DOverlayController(mapView: mapView, initialOrigin: initCoord)
+        overlay3D.attach(to: view, above: mapView)
+        overlay3D.applyTheme(isDark: traitCollection.userInterfaceStyle == .dark)
+        overlay3D.setVisible(AppTheme.showLaneMarkings && !isAdasMode)
+        reality3DOverlay = overlay3D
     }
 
     private func applyMapConfiguration() {
@@ -2131,8 +2148,21 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
             signHudTopNormalConstraint?.isActive = !showBelowBanner
             signHudTopBelowGuidanceConstraint?.isActive = showBelowBanner
             realtimeSignHud.update(from: snap)
+            if AppTheme.showLaneMarkings {
+                reality3DOverlay?.setVisible(true)
+                reality3DOverlay?.update(
+                    snapshot: snap,
+                    routePolyline: activeRoutePolyline,
+                    isNavigating: isNavigating,
+                    destinationCoord: currentDestAnnotation?.coordinate,
+                    tappedCoord: tappedPlaceAnnotation?.coordinate
+                )
+            } else {
+                reality3DOverlay?.setVisible(false)
+            }
         } else {
             realtimeSignHud.isHidden = true
+            reality3DOverlay?.setVisible(false)
         }
         let limit = snap.speedLimitKmh
         let overspeed = speed > limit && speed > 0
@@ -2559,6 +2589,7 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
     @objc private func toggleAdasMode() {
         isAdasMode.toggle()
+        reality3DOverlay?.setVisible(AppTheme.showLaneMarkings && !isAdasMode)
         styleAdasToggleButton()
 
         if !isAdasMode && isHudMirrorMode {
@@ -4684,6 +4715,18 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
 
     @objc private func toggleLaneMarkingsOverlay() {
         AppTheme.showLaneMarkings = drawerLaneMarkingsSwitch.isOn
+        reality3DOverlay?.setVisible(AppTheme.showLaneMarkings && !isAdasMode)
+        if AppTheme.showLaneMarkings && !isAdasMode {
+            let snap = TelemetryStore.shared.snapshot
+            reality3DOverlay?.update(
+                snapshot: snap,
+                routePolyline: activeRoutePolyline,
+                isNavigating: isNavigating,
+                destinationCoord: currentDestAnnotation?.coordinate,
+                tappedCoord: tappedPlaceAnnotation?.coordinate
+            )
+            triggerViewportHdTileFetch()
+        }
         applyMapConfiguration()
         syncLaneMarkingOverlays(from: TelemetryStore.shared.snapshot.osmRoadGeometries, force: true)
     }
@@ -4735,7 +4778,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                 navTurnDirection: snap.navTurnDirection,
                 navTurnDistanceMeters: snap.navTurnDistanceMeters,
                 userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
-                userCourseDeg: snap.courseDeg
+                userCourseDeg: snap.courseDeg,
+                cameraHeadingDeg: mapView.camera.heading,
+                cameraPitchDeg: Double(mapView.camera.pitch)
             )
             return
         }
@@ -4757,7 +4802,9 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
                     navTurnDirection: snap.navTurnDirection,
                     navTurnDistanceMeters: snap.navTurnDistanceMeters,
                     userCoordinate: snap.snappedCoordinate ?? snap.currentLocation?.coordinate,
-                    userCourseDeg: snap.courseDeg
+                    userCourseDeg: snap.courseDeg,
+                    cameraHeadingDeg: mapView.camera.heading,
+                    cameraPitchDeg: Double(mapView.camera.pitch)
                 ) {
                     (mapView.renderer(for: existing) as? SuperMapHdOverlayRenderer)?.setNeedsDisplay(dirtyRect)
                 } else if force {
@@ -4921,9 +4968,28 @@ final class PhoneViewController: UIViewController, MKMapViewDelegate, AVSpeechSy
         }
     }
 
+    func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
+        guard mapView === self.mapView else { return }
+        let now = CACurrentMediaTime()
+        if now - lastViewportStreamTimestamp >= 0.22 {
+            lastViewportStreamTimestamp = now
+            triggerViewportHdTileFetch()
+        }
+    }
+
     func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
         guard mapView === self.mapView else { return }
         triggerViewportHdTileFetch()
+        if AppTheme.showLaneMarkings && !isAdasMode {
+            let snap = TelemetryStore.shared.snapshot
+            reality3DOverlay?.update(
+                snapshot: snap,
+                routePolyline: activeRoutePolyline,
+                isNavigating: isNavigating,
+                destinationCoord: currentDestAnnotation?.coordinate,
+                tappedCoord: tappedPlaceAnnotation?.coordinate
+            )
+        }
     }
 
     func mapView(_ mapView: MKMapView, didChange mode: MKUserTrackingMode, animated: Bool) {

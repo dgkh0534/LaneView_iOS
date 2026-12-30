@@ -16,6 +16,8 @@ final class SuperMapHdOverlay: NSObject, MKOverlay {
         var navTurnDistanceMeters: Int?
         var userCoordinate: CLLocationCoordinate2D?
         var userCourseDeg: Double
+        var cameraHeadingDeg: Double = 0
+        var cameraPitchDeg: Double = 45
         var version: Int
     }
 
@@ -60,7 +62,9 @@ final class SuperMapHdOverlay: NSObject, MKOverlay {
         navTurnDirection: Int,
         navTurnDistanceMeters: Int?,
         userCoordinate: CLLocationCoordinate2D?,
-        userCourseDeg: Double
+        userCourseDeg: Double,
+        cameraHeadingDeg: Double = 0,
+        cameraPitchDeg: Double = 45
     ) -> MKMapRect? {
         let newKeySet = Set(tiles.map { $0.tileKey })
         let newGuideActive = (navTurnDirection != 0) && ((navTurnDistanceMeters ?? 999) <= 200)
@@ -76,9 +80,11 @@ final class SuperMapHdOverlay: NSObject, MKOverlay {
         let guideIdentical = (newGuideBucket == prevGuideBucket)
 
         if keysIdentical && themeIdentical && guideIdentical {
-            // Keep latest user coordinate smoothly without invalidating rasterized map tiles
+            // Keep latest user coordinate & camera basis smoothly without invalidating rasterized map tiles
             _state.userCoordinate = userCoordinate
             _state.userCourseDeg = userCourseDeg
+            _state.cameraHeadingDeg = cameraHeadingDeg
+            _state.cameraPitchDeg = cameraPitchDeg
             stateLock.unlock()
             return nil
         }
@@ -92,6 +98,8 @@ final class SuperMapHdOverlay: NSObject, MKOverlay {
             navTurnDistanceMeters: navTurnDistanceMeters,
             userCoordinate: userCoordinate,
             userCourseDeg: userCourseDeg,
+            cameraHeadingDeg: cameraHeadingDeg,
+            cameraPitchDeg: cameraPitchDeg,
             version: nextVersion
         )
         stateLock.unlock()
@@ -212,10 +220,18 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         let isBridge: Bool
     }
 
+    private struct RenderLandArea {
+        let mapPoints: [MKMapPoint]
+        let isWater: Bool
+        let isRibbon: Bool
+        let ribbonWidthM: CGFloat
+    }
+
     private struct CompiledGeometry {
         let version: Int
         let isDarkMode: Bool
         let sortedLayerBuckets: [Int]
+        let landAreas: [RenderLandArea]
         let surfacesByLayer: [Int: [RenderSurface]]
         let dividersByLayer: [Int: [RenderDivider]]
         let arrowsByLayer: [Int: [RenderArrow]]
@@ -263,6 +279,8 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         var seenSignIds = Set<String>()
         var seenLabelIds = Set<Int64>()
         var seenCenterlineKeys = Set<String>()
+        var seenAreaIds = Set<Int64>()
+        var landAreasOut: [RenderLandArea] = []
 
         var surfMap: [Int: [RenderSurface]] = [:]
         var divMap: [Int: [RenderDivider]] = [:]
@@ -284,6 +302,16 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
 
         for tile in state.tiles {
             var tileAcceptedRoadIds = Set<Int64>()
+
+            for la in tile.landAreas where seenAreaIds.insert(la.id).inserted && la.coordinates.count >= 2 {
+                let mps = la.coordinates.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+                landAreasOut.append(RenderLandArea(
+                    mapPoints: mps,
+                    isWater: la.isWater,
+                    isRibbon: la.isRibbon,
+                    ribbonWidthM: CGFloat(max(4.0, la.ribbonWidthM))
+                ))
+            }
 
             for s in tile.roadSurfaces where s.coordinates.count >= 2 {
                 if !seenSurfaceIds.insert(s.roadId).inserted { continue }
@@ -442,6 +470,7 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             version: state.version,
             isDarkMode: state.isDarkMode,
             sortedLayerBuckets: allLayers.sorted(),
+            landAreas: landAreasOut,
             surfacesByLayer: surfMap,
             dividersByLayer: divMap,
             arrowsByLayer: arrMap,
@@ -529,21 +558,21 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
         let detailAlpha: CGFloat = CGFloat(min(1.0, max(0.0, (zoomLevel - 13.2) / 0.9)))
         let surfaceAlpha: CGFloat = 1.0
 
-        // Refined GOFA+ Midnight-Slate & Steel-Blue Cartographic Palette (high road/land separation, zero harsh neon-white borders)
+        // Unified Soft Light-Gray Studio Palette matching RealityKit 3D World 1:1 (zero Apple Maps bleed-through!)
         let landMaskColor = isDark
-            ? UIColor(red: 28/255, green: 34/255, blue: 49/255, alpha: surfaceAlpha).cgColor
-            : UIColor(red: 245/255, green: 246/255, blue: 241/255, alpha: surfaceAlpha).cgColor
+            ? UIColor(red: 26/255, green: 32/255, blue: 44/255, alpha: surfaceAlpha).cgColor
+            : UIColor(red: 221/255, green: 228/255, blue: 238/255, alpha: surfaceAlpha).cgColor
 
         let asphaltColor = isDark
-            ? UIColor(red: 82/255, green: 93/255, blue: 112/255, alpha: surfaceAlpha).cgColor
-            : UIColor(red: 148/255, green: 158/255, blue: 172/255, alpha: surfaceAlpha).cgColor
+            ? UIColor(red: 124/255, green: 135/255, blue: 150/255, alpha: surfaceAlpha).cgColor
+            : UIColor(red: 218/255, green: 223/255, blue: 231/255, alpha: surfaceAlpha).cgColor
         let outerCurbWhite = isDark
-            ? UIColor(red: 148/255, green: 163/255, blue: 186/255, alpha: 0.62 * surfaceAlpha).cgColor
-            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 0.90 * surfaceAlpha).cgColor
+            ? UIColor(red: 58/255, green: 70/255, blue: 88/255, alpha: 0.96 * surfaceAlpha).cgColor
+            : UIColor(red: 148/255, green: 163/255, blue: 184/255, alpha: 0.96 * surfaceAlpha).cgColor
         let bridgeShadowColor = UIColor(red: 8/255, green: 12/255, blue: 22/255, alpha: (isDark ? 0.52 : 0.28) * surfaceAlpha).cgColor
-        let dashedWhite = UIColor(red: 226/255, green: 234/255, blue: 246/255, alpha: 0.58 * detailAlpha).cgColor
-        let centerYellow = UIColor(red: 234/255, green: 179/255, blue: 8/255, alpha: 0.90 * detailAlpha).cgColor
-        let guideArcWhite = UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 0.45 * detailAlpha).cgColor
+        let dashedWhite = UIColor(red: 241/255, green: 245/255, blue: 249/255, alpha: 0.52 * detailAlpha).cgColor
+        let centerYellow = UIColor(red: 245/255, green: 196/255, blue: 66/255, alpha: 0.66 * detailAlpha).cgColor
+        let guideArcWhite = UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 0.42 * detailAlpha).cgColor
         let tunnelAsphalt = UIColor(red: 99/255, green: 102/255, blue: 241/255, alpha: 0.24 * surfaceAlpha).cgColor
         let tunnelDash = UIColor(red: 139/255, green: 92/255, blue: 246/255, alpha: 0.65 * surfaceAlpha).cgColor
 
@@ -567,25 +596,38 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
             mps.map { point(for: $0) }
         }
 
-        // STAGE 0A: Tight Corridor Land-Matched Base Road Mask across ALL ground & bridge corridors (drawn FIRST below everything!)
-        // Erases Apple Maps' duplicate labels, shields & ghost edges while fitting snugly inside street corridors!
-        if zoomLevel >= 12.8 {
-            ctx.saveGState()
-            ctx.setStrokeColor(landMaskColor)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            for grade in geom.sortedLayerBuckets where grade >= 0 {
-                guard let surfaces = geom.surfacesByLayer[grade] else { continue }
-                for surf in surfaces where (showLocalStreets || surf.isMajor) && intersectsTile(surf.mapPoints) {
-                    let pts = toCG(surf.mapPoints)
-                    guard pts.count >= 2 else { continue }
-                    let maskExtraM: CGFloat = (surf.isMajor || grade > 0) ? 3.2 : 2.0
-                    ctx.setLineWidth(max(1.8, (surf.widthM + maskExtraM) * ptsPerMeter))
+        // STAGE 0A: Full-Canvas Opaque Studio Terrain Ground + Water/Parks (100% covers old Apple Maps at overview zoom & MiniMap!)
+        let fullTileRect = rect(for: mapRect)
+        ctx.saveGState()
+        ctx.setFillColor(landMaskColor)
+        ctx.fill(fullTileRect)
+
+        if !geom.landAreas.isEmpty {
+            let waterFill = isDark
+                ? UIColor(red: 14/255, green: 68/255, blue: 115/255, alpha: 1.0).cgColor
+                : UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 1.0).cgColor
+            let parkFill = isDark
+                ? UIColor(red: 21/255, green: 62/255, blue: 53/255, alpha: 1.0).cgColor
+                : UIColor(red: 187/255, green: 247/255, blue: 208/255, alpha: 1.0).cgColor
+            for area in geom.landAreas where intersectsTile(area.mapPoints) {
+                let pts = toCG(area.mapPoints)
+                if area.isWater && area.isRibbon && pts.count >= 2 {
+                    ctx.setStrokeColor(waterFill)
+                    ctx.setLineCap(.round)
+                    ctx.setLineJoin(.round)
+                    ctx.setLineWidth(max(2.0 * invZoom, area.ribbonWidthM * ptsPerMeter))
                     strokePolyline(pts, in: ctx)
+                } else if pts.count >= 3 {
+                    ctx.setFillColor(area.isWater ? waterFill : parkFill)
+                    ctx.beginPath()
+                    ctx.move(to: pts[0])
+                    for i in 1..<pts.count { ctx.addLine(to: pts[i]) }
+                    ctx.closePath()
+                    ctx.fillPath()
                 }
             }
-            ctx.restoreGState()
         }
+        ctx.restoreGState()
 
         // Strict Bottom-to-Top Z-Index by OSM `layer` / `bridge=yes`
         for grade in geom.sortedLayerBuckets {
@@ -972,6 +1014,23 @@ final class SuperMapHdOverlayRenderer: MKOverlayRenderer {
                 }
             }
         }
+
+        // Render 31 Iconic Vietnamese 3D Landmarks at city & overview zoom levels!
+        let snapNow = hdOverlay.currentState()
+        let basis = Map3DCameraBasis(
+            cameraHeadingDeg: snapNow.cameraHeadingDeg,
+            cameraPitchDeg: snapNow.cameraPitchDeg,
+            ptsPerMeter: ptsPerMeter,
+            invZoom: invZoom,
+            isDark: isDark
+        )
+        Vietnam3DLandmarks.renderVisibleLandmarks(
+            in: ctx,
+            visibleRect: visibleRect,
+            zoomLevel: zoomLevel,
+            basis: basis,
+            pointForMapPoint: { self.point(for: $0) }
+        )
     }
 
     private func fillQuadStrip(_ quadPts: [CGPoint], in ctx: CGContext) {

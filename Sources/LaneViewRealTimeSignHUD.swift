@@ -193,10 +193,19 @@ final class LaneViewRealTimeSignHUD: UIView {
             lbl.font = UIFont.systemFont(ofSize: 10.5, weight: .heavy)
             lbl.textColor = .white
 
-        case .noEntry:
+        case .noEntry, .noTurn, .noUTurn, .noMoto, .noStopping, .stop:
             iconBox.backgroundColor = UIColor(red: 220/255, green: 38/255, blue: 38/255, alpha: 1.0)
             iconBox.layer.cornerRadius = 19
             iconBox.layer.borderWidth = 2.0
+            iconBox.layer.borderColor = UIColor.white.cgColor
+            lbl.text = badge.title
+            lbl.font = UIFont.systemFont(ofSize: 10, weight: .heavy)
+            lbl.textColor = .white
+
+        case .giveWay, .sharpCurve:
+            iconBox.backgroundColor = UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1.0)
+            iconBox.layer.cornerRadius = 10
+            iconBox.layer.borderWidth = 1.5
             iconBox.layer.borderColor = UIColor.white.cgColor
             lbl.text = badge.title
             lbl.font = UIFont.systemFont(ofSize: 10, weight: .heavy)

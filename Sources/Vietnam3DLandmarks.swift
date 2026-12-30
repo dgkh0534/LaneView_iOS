@@ -2,6 +2,8 @@ import UIKit
 import MapKit
 import CoreLocation
 import CoreText
+import RealityKit
+import simd
 
 // MARK: - Camera-Upright 3D Map Extrusion Basis (100% Thread-Safe CoreGraphics + CoreText)
 /// Projects vertical 3D world heights (`+Z` meters above ground) directly along the live screen-UP direction
@@ -519,5 +521,291 @@ enum Vietnam3DLandmarks {
                 in: ctx
             )
         }
+    }
+
+    // MARK: - Native RealityKit 3D PBR Vietnamese Landmark Monument Builder (`Danh lam thắng cảnh VN 3D`)
+    private static var plaqueTextureCache: [String: TextureResource] = [:]
+
+    private static func makeLandmarkPlaqueTexture(title: String) -> TextureResource? {
+        if let hit = plaqueTextureCache[title] { return hit }
+        let size = CGSize(width: 384, height: 68)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let img = renderer.image { uictx in
+            let ctx = uictx.cgContext
+            let rect = CGRect(origin: .zero, size: size)
+            ctx.clear(rect)
+            let pill = UIBezierPath(roundedRect: rect.insetBy(dx: 4, dy: 6), cornerRadius: 28)
+            ctx.setFillColor(UIColor(red: 15/255, green: 23/255, blue: 42/255, alpha: 0.92).cgColor)
+            ctx.addPath(pill.cgPath)
+            ctx.fillPath()
+            ctx.setStrokeColor(UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 0.95).cgColor)
+            ctx.setLineWidth(3.5)
+            ctx.addPath(pill.cgPath)
+            ctx.strokePath()
+
+            let label = "★ \(title)" as NSString
+            let para = NSMutableParagraphStyle()
+            para.alignment = .center
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 23, weight: .heavy),
+                .foregroundColor: UIColor(red: 254/255, green: 240/255, blue: 138/255, alpha: 1.0),
+                .paragraphStyle: para
+            ]
+            let sz = label.size(withAttributes: attrs)
+            label.draw(
+                in: CGRect(x: 12, y: (size.height - sz.height) * 0.5, width: size.width - 24, height: sz.height + 4),
+                withAttributes: attrs
+            )
+        }
+        guard let cg = img.cgImage,
+              let tex = try? TextureResource.generate(from: cg, withName: "lm_plaque_\(title)", options: .init(semantic: .color)) else {
+            return nil
+        }
+        if plaqueTextureCache.count > 40 { plaqueTextureCache.removeAll(keepingCapacity: true) }
+        plaqueTextureCache[title] = tex
+        return tex
+    }
+
+    static func makeRealityKitEntity(
+        for lm: Vietnam3DLandmark,
+        projection: LV3DENUProjection,
+        isDark: Bool
+    ) -> Entity {
+        let root = Entity()
+        root.name = "LV3D_VNLandmark_\(lm.id)"
+        let pos = projection.project(CLLocationCoordinate2D(latitude: lm.latitude, longitude: lm.longitude), altitude: 0.0)
+        root.position = pos
+        let yawRad = -Float(lm.orientationDeg * .pi / 180.0)
+        root.orientation = simd_quatf(angle: yawRad, axis: SIMD3<Float>(0, 1, 0))
+
+        let w = Float(lm.baseWidthM)
+        let d = Float(lm.baseDepthM)
+        // Scale tall skyline towers slightly to look balanced in street-level 3D camera
+        let h = min(Float(lm.heightM), 115.0)
+
+        func pbr(_ color: UIColor, metallic: Float = 0.25, roughness: Float = 0.42, emissive: UIColor? = nil, emissiveIntensity: Float = 0.0) -> PhysicallyBasedMaterial {
+            var m = PhysicallyBasedMaterial()
+            m.baseColor = .init(tint: color)
+            m.metallic = .init(floatLiteral: metallic)
+            m.roughness = .init(floatLiteral: roughness)
+            if let em = emissive, emissiveIntensity > 0 {
+                m.emissiveColor = .init(color: em)
+                m.emissiveIntensity = emissiveIntensity
+            }
+            return m
+        }
+
+        // Ground podium plaza pad
+        let padMat = pbr(isDark ? UIColor(red: 51/255, green: 65/255, blue: 85/255, alpha: 1.0) : UIColor(red: 226/255, green: 232/255, blue: 240/255, alpha: 1.0), metallic: 0.08, roughness: 0.80)
+        let pad = ModelEntity(mesh: .generateBox(width: w * 1.12, height: 0.45, depth: d * 1.12, cornerRadius: 0.18), materials: [padMat])
+        pad.position = SIMD3<Float>(0, 0.22, 0)
+        root.addChild(pad)
+
+        switch lm.style {
+        case .steppedSupertallSpire:
+            let glass = pbr(
+                UIColor(red: 56/255, green: 152/255, blue: 242/255, alpha: 1.0),
+                metallic: 0.72,
+                roughness: 0.18,
+                emissive: isDark ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1.0) : nil,
+                emissiveIntensity: isDark ? 0.32 : 0.0
+            )
+            let crownMat = pbr(UIColor(red: 186/255, green: 230/255, blue: 253/255, alpha: 1.0), metallic: 0.8, roughness: 0.15, emissive: UIColor(red: 125/255, green: 211/255, blue: 252/255, alpha: 1.0), emissiveIntensity: 0.65)
+
+            let h1 = h * 0.45
+            let t1 = ModelEntity(mesh: .generateBox(width: w, height: h1, depth: d, cornerRadius: 0.6), materials: [glass])
+            t1.position = SIMD3<Float>(0, h1 * 0.5, 0)
+            root.addChild(t1)
+
+            let h2 = h * 0.33
+            let t2 = ModelEntity(mesh: .generateBox(width: w * 0.68, height: h2, depth: d * 0.68, cornerRadius: 0.5), materials: [glass])
+            t2.position = SIMD3<Float>(0, h1 + h2 * 0.5, 0)
+            root.addChild(t2)
+
+            let h3 = h * 0.22
+            let t3 = ModelEntity(mesh: .generateBox(width: w * 0.40, height: h3, depth: d * 0.40, cornerRadius: 0.4), materials: [glass])
+            t3.position = SIMD3<Float>(0, h1 + h2 + h3 * 0.5, 0)
+            root.addChild(t3)
+
+            let spireH = h * 0.18
+            let spire = ModelEntity(mesh: .generateCylinder(height: spireH, radius: max(0.55, w * 0.035)), materials: [crownMat])
+            spire.position = SIMD3<Float>(0, h + spireH * 0.5, 0)
+            root.addChild(spire)
+
+        case .lotusHelipadTower:
+            let glass = pbr(
+                UIColor(red: 37/255, green: 145/255, blue: 238/255, alpha: 1.0),
+                metallic: 0.70,
+                roughness: 0.20,
+                emissive: isDark ? UIColor(red: 56/255, green: 189/255, blue: 248/255, alpha: 1.0) : nil,
+                emissiveIntensity: isDark ? 0.28 : 0.0
+            )
+            let goldMat = pbr(UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 1.0), metallic: 0.65, roughness: 0.28, emissive: UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 1.0), emissiveIntensity: 0.35)
+
+            let mainBody = ModelEntity(mesh: .generateCylinder(height: h, radius: w * 0.42), materials: [glass])
+            mainBody.scale = SIMD3<Float>(1.0, 1.0, max(0.68, d / max(1.0, w)))
+            mainBody.position = SIMD3<Float>(0, h * 0.5, 0)
+            root.addChild(mainBody)
+
+            let heli = ModelEntity(mesh: .generateCylinder(height: 2.2, radius: w * 0.30), materials: [goldMat])
+            heli.position = SIMD3<Float>(w * 0.34, h * 0.68, 0)
+            root.addChild(heli)
+
+        case .clockTowerMarket:
+            let creamMat = pbr(UIColor(red: 254/255, green: 243/255, blue: 199/255, alpha: 1.0), metallic: 0.05, roughness: 0.72)
+            let terraMat = pbr(UIColor(red: 194/255, green: 65/255, blue: 45/255, alpha: 1.0), metallic: 0.08, roughness: 0.65)
+            let clockMat = pbr(.white, metallic: 0.1, roughness: 0.2, emissive: .white, emissiveIntensity: 0.55)
+
+            let hallH = h * 0.42
+            let hall = ModelEntity(mesh: .generateBox(width: w, height: hallH, depth: d, cornerRadius: 0.4), materials: [creamMat])
+            hall.position = SIMD3<Float>(0, hallH * 0.5, 0)
+            root.addChild(hall)
+
+            let roof = ModelEntity(mesh: .generateBox(width: w * 1.04, height: 2.2, depth: d * 1.04, cornerRadius: 0.3), materials: [terraMat])
+            roof.position = SIMD3<Float>(0, hallH + 1.1, 0)
+            root.addChild(roof)
+
+            let towH = h * 0.54
+            let towW = w * 0.24
+            let tower = ModelEntity(mesh: .generateBox(width: towW, height: towH, depth: towW, cornerRadius: 0.25), materials: [creamMat])
+            tower.position = SIMD3<Float>(0, hallH + towH * 0.5, 0)
+            root.addChild(tower)
+
+            let cap = ModelEntity(mesh: .generateBox(width: towW * 1.12, height: 2.4, depth: towW * 1.12, cornerRadius: 0.3), materials: [terraMat])
+            cap.position = SIMD3<Float>(0, hallH + towH + 1.2, 0)
+            root.addChild(cap)
+
+            let dial = ModelEntity(mesh: .generateCylinder(height: 0.35, radius: towW * 0.28), materials: [clockMat])
+            dial.orientation = simd_quatf(angle: .pi / 2.0, axis: SIMD3<Float>(1, 0, 0))
+            dial.position = SIMD3<Float>(0, hallH + towH * 0.68, towW * 0.51)
+            root.addChild(dial)
+
+        case .twinSpireCathedral:
+            let brickMat = pbr(UIColor(red: 204/255, green: 108/255, blue: 84/255, alpha: 1.0), metallic: 0.06, roughness: 0.74)
+            let spireMat = pbr(UIColor(red: 203/255, green: 213/255, blue: 225/255, alpha: 1.0), metallic: 0.52, roughness: 0.32)
+
+            let naveH = h * 0.44
+            let nave = ModelEntity(mesh: .generateBox(width: w * 0.72, height: naveH, depth: d, cornerRadius: 0.35), materials: [brickMat])
+            nave.position = SIMD3<Float>(0, naveH * 0.5, 0)
+            root.addChild(nave)
+
+            let bellW = w * 0.26
+            let bellH = h * 0.68
+            let spireH = h * 0.34
+            for side: Float in [-1.0, 1.0] {
+                let bx = side * (w * 0.28)
+                let bz = d * 0.36
+                let bell = ModelEntity(mesh: .generateBox(width: bellW, height: bellH, depth: bellW, cornerRadius: 0.2), materials: [brickMat])
+                bell.position = SIMD3<Float>(bx, bellH * 0.5, bz)
+                root.addChild(bell)
+
+                let sp = ModelEntity(mesh: .generateCylinder(height: spireH, radius: bellW * 0.24), materials: [spireMat])
+                sp.position = SIMD3<Float>(bx, bellH + spireH * 0.5, bz)
+                root.addChild(sp)
+            }
+
+        case .heritagePalaceGate:
+            let stoneMat = pbr(UIColor(red: 241/255, green: 236/255, blue: 222/255, alpha: 1.0), metallic: 0.08, roughness: 0.68)
+            let goldRoofMat = pbr(UIColor(red: 217/255, green: 155/255, blue: 56/255, alpha: 1.0), metallic: 0.42, roughness: 0.36)
+
+            let pH = h * 0.54
+            let podium = ModelEntity(mesh: .generateBox(width: w, height: pH, depth: d, cornerRadius: 0.35), materials: [stoneMat])
+            podium.position = SIMD3<Float>(0, pH * 0.5, 0)
+            root.addChild(podium)
+
+            let uH = h * 0.38
+            let upper = ModelEntity(mesh: .generateBox(width: w * 0.58, height: uH, depth: d * 0.60, cornerRadius: 0.3), materials: [stoneMat])
+            upper.position = SIMD3<Float>(0, pH + uH * 0.5, 0)
+            root.addChild(upper)
+
+            let roof = ModelEntity(mesh: .generateBox(width: w * 0.66, height: 2.4, depth: d * 0.68, cornerRadius: 0.35), materials: [goldRoofMat])
+            roof.position = SIMD3<Float>(0, pH + uH + 1.2, 0)
+            root.addChild(roof)
+
+        case .tieredPagodaTower:
+            let ochreMat = pbr(UIColor(red: 234/255, green: 196/255, blue: 138/255, alpha: 1.0), metallic: 0.10, roughness: 0.65)
+            let crimsonRoof = pbr(UIColor(red: 185/255, green: 56/255, blue: 42/255, alpha: 1.0), metallic: 0.15, roughness: 0.52)
+
+            let tierH = h / 3.0
+            for tier in 0..<3 {
+                let sc: Float = 1.0 - Float(tier) * 0.22
+                let y0 = Float(tier) * tierH
+                let body = ModelEntity(mesh: .generateCylinder(height: tierH * 0.82, radius: w * 0.42 * sc), materials: [ochreMat])
+                body.position = SIMD3<Float>(0, y0 + tierH * 0.41, 0)
+                root.addChild(body)
+
+                let eave = ModelEntity(mesh: .generateCylinder(height: tierH * 0.20, radius: w * 0.52 * sc), materials: [crimsonRoof])
+                eave.position = SIMD3<Float>(0, y0 + tierH * 0.90, 0)
+                root.addChild(eave)
+            }
+
+        case .iconicBridgeMonument:
+            let isDragon = (lm.id == "vn_caurong" || lm.id == "vn_cauvang")
+            let mainMat = pbr(
+                isDragon ? UIColor(red: 250/255, green: 204/255, blue: 21/255, alpha: 1.0) : UIColor(red: 241/255, green: 245/255, blue: 249/255, alpha: 1.0),
+                metallic: isDragon ? 0.62 : 0.45,
+                roughness: 0.26,
+                emissive: isDragon ? UIColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1.0) : nil,
+                emissiveIntensity: isDragon ? 0.35 : 0.0
+            )
+            if isDragon {
+                // Undulating Golden Dragon Arch / Golden Bridge Monument
+                for k in -3...3 {
+                    let frac = Float(k) / 3.0
+                    let archY = max(4.0, h * (1.0 - frac * frac * 0.72))
+                    let seg = ModelEntity(mesh: .generateCylinder(height: d * 0.18, radius: 2.2), materials: [mainMat])
+                    seg.orientation = simd_quatf(angle: .pi / 2.0, axis: SIMD3<Float>(1, 0, 0))
+                    seg.position = SIMD3<Float>(0, archY * 0.55 + 4.0, frac * d * 0.42)
+                    root.addChild(seg)
+                }
+            } else {
+                // Soaring Cable-Stayed A-Pylon (Cầu Ba Son / Cầu Nhật Tân / Cầu Cần Thơ)
+                let pylon = ModelEntity(mesh: .generateCylinder(height: h, radius: max(1.8, w * 0.10)), materials: [mainMat])
+                pylon.position = SIMD3<Float>(0, h * 0.5, 0)
+                root.addChild(pylon)
+
+                for side: Float in [-1.0, 1.0] {
+                    let cableLen = hypot(h * 0.78, d * 0.45)
+                    let cable = ModelEntity(mesh: .generateCylinder(height: cableLen, radius: 0.32), materials: [mainMat])
+                    let tilt = atan2(side * d * 0.45, h * 0.78)
+                    cable.orientation = simd_quatf(angle: tilt, axis: SIMD3<Float>(1, 0, 0))
+                    cable.position = SIMD3<Float>(0, h * 0.52, side * d * 0.22)
+                    root.addChild(cable)
+                }
+            }
+
+        case .domeCoastalMonument:
+            let isEmerald = (lm.id == "vn_lamviendalat")
+            let domeMat = pbr(
+                isEmerald ? UIColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1.0) : UIColor(red: 248/255, green: 250/255, blue: 252/255, alpha: 1.0),
+                metallic: isEmerald ? 0.55 : 0.18,
+                roughness: 0.25,
+                emissive: isEmerald ? UIColor(red: 52/255, green: 211/255, blue: 153/255, alpha: 1.0) : nil,
+                emissiveIntensity: isEmerald ? 0.28 : 0.0
+            )
+            let d1 = ModelEntity(mesh: .generateCylinder(height: h * 0.56, radius: w * 0.38), materials: [domeMat])
+            d1.position = SIMD3<Float>(0, h * 0.28, 0)
+            root.addChild(d1)
+
+            let d2 = ModelEntity(mesh: .generateCylinder(height: h * 0.44, radius: w * 0.23), materials: [domeMat])
+            d2.position = SIMD3<Float>(0, h * 0.56 + h * 0.22, 0)
+            root.addChild(d2)
+        }
+
+        // Floating Double-Sided 3D Gold-Rimmed Landmark Name Plaque
+        if let tex = makeLandmarkPlaqueTexture(title: lm.name) {
+            let plaqueW: Float = max(18.0, min(34.0, w * 0.62))
+            let plaqueH: Float = plaqueW * (68.0 / 384.0)
+            var pMat = UnlitMaterial()
+            pMat.color = .init(tint: .white, texture: .init(tex))
+            pMat.blending = .transparent(opacity: 0.98)
+            pMat.faceCulling = .none
+            let plaque = ModelEntity(mesh: .generatePlane(width: plaqueW, height: plaqueH), materials: [pMat])
+            plaque.name = "LV3D_Billboard"
+            plaque.position = SIMD3<Float>(0, h + 8.5, 0)
+            root.addChild(plaque)
+        }
+
+        return root
     }
 }
